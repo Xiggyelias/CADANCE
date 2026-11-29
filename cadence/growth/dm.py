@@ -24,6 +24,7 @@ Guards, because this is the part that touches real people:
 """
 from __future__ import annotations
 
+import random
 import re
 from typing import Any
 
@@ -31,9 +32,25 @@ from .. import flags
 from ..db import ex, log_event, now, q, q1
 from ..funnel import links as flinks
 from ..instagram import for_account
-from ..instagram.ratelimit import check, human_delay, record
+from ..instagram.ratelimit import check, human_delay, note_failure, record
 
-DEFAULT_PUBLIC_REPLY = "Just sent it to your DMs ✅"
+PUBLIC_REPLY_VARIANTS = (
+    "Just sent it to your DMs ✅",
+    "Sent it straight to your inbox!",
+    "Dropped it in your DMs — check requests if you don't see it ✅",
+    "Just sent the link over to your DMs.",
+    "Check your inbox — sent it right over ✅",
+    "On its way to your DMs now!",
+)
+DEFAULT_PUBLIC_REPLY = PUBLIC_REPLY_VARIANTS[0]
+
+
+def _pick_public_reply(configured: str) -> str:
+    """Rotate varied natural comment replies so public threads never look bot-identical."""
+    text = (configured or "").strip()
+    if not text or text == DEFAULT_PUBLIC_REPLY:
+        return random.choice(PUBLIC_REPLY_VARIANTS)
+    return text
 
 
 def create_rule(
@@ -260,7 +277,10 @@ def process_comment(
             body += f"\n{flinks.short_url(link['slug'])}"
 
     sent = adapter.private_reply(comment_id, body)
-    record(account_id, "dm", ok=sent, detail=rule["keyword"])
+    if sent:
+        record(account_id, "dm", ok=True, detail=rule["keyword"])
+    else:
+        note_failure(account_id, "dm", detail=f"DM reply failed on {rule['keyword']}")
 
     ex(
         """INSERT OR IGNORE INTO dm_log(account_id,rule_id,comment_id,ig_user,
@@ -274,8 +294,8 @@ def process_comment(
         if rule.get("public_reply"):
             okc, _ = check(account_id, "comment_reply")
             if okc:
-                human_delay(2.0)
-                if adapter.reply_to_comment(comment_id, rule["public_reply"]):
+                human_delay(2.2, 0.8)
+                if adapter.reply_to_comment(comment_id, _pick_public_reply(rule["public_reply"])):
                     record(account_id, "comment_reply", detail="funnel ack")
         log_event(
             f"DM funnel fired on “{rule['keyword']}” for @{comment.get('from_user','?')}",

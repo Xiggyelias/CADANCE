@@ -30,7 +30,7 @@ from .funnel import links as flinks
 from .growth import dm, engage
 from .instagram import effective_capabilities, for_account
 from .instagram.base import AuthError, MediaSpec, PublishError
-from .instagram.ratelimit import check, record
+from .instagram.ratelimit import check, note_failure, record
 from .memory import headroom_ok, reclaim
 
 RENDER_LEAD_S = 4 * 3600       # render well ahead to sustain 10-15 Reels/day
@@ -412,7 +412,7 @@ def publish_post(post_id: int) -> bool:
         return False
     except PublishError as exc:
         _fail(post_id, str(exc), retryable=exc.retryable, retry_status="approved")
-        record(account_id, "publish", ok=False, detail=str(exc)[:120])
+        note_failure(account_id, "publish", str(exc)[:120], code=exc.code)
         return False
     except Exception as exc:
         _fail(post_id, f"unexpected: {exc}\n{traceback.format_exc()[:300]}",

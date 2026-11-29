@@ -18,12 +18,11 @@ from __future__ import annotations
 
 import random
 import time
+from typing import Any
 
-from ..db import ex, now, q1
+from ..db import ex, jdump, jload, log_event, now, q1
 
-# kind -> (max_actions, window_seconds)
-# Meta Graph API caps container publishing at 50-100 posts per rolling 24h;
-# 50 supports 10-15/day comfortably (even across multi-day spikes) safely below cap.
+# kind -> (max_actions, rolling_24h_window_seconds)
 LIMITS: dict[str, tuple[int, int]] = {
     "publish":       (50, 24 * 3600),
     "dm":            (120, 24 * 3600),   # private replies; Meta's own cap is higher
@@ -32,19 +31,80 @@ LIMITS: dict[str, tuple[int, int]] = {
     "like":          (300, 24 * 3600),   # private adapter only
 }
 
-# Minimum gap between two actions of the same kind, in seconds.
+# Short-window burst limits prevent cluster spikes that trigger spam filters.
+BURST_LIMITS: dict[str, tuple[int, int]] = {
+    "publish":       (4, 3 * 3600),
+    "dm":            (20, 3600),
+    "comment_reply": (25, 3600),
+}
+
+# Minimum human gap between two actions of the same kind, in seconds.
 MIN_GAP: dict[str, int] = {
-    "publish": 30 * 60,
-    "dm": 25,
-    "comment_reply": 40,
+    "publish": 40 * 60,
+    "dm": 30,
+    "comment_reply": 45,
     "follow": 90,
     "like": 20,
 }
+
+SPAM_SIGNALS = (
+    "spam", "wait a few minutes", "action blocked", "temporarily blocked",
+    "challenge", "too many", "rate limit", "try again later", "restricted",
+)
+
+
+def _cooldown_key(account_id: int, kind: str) -> str:
+    return f"cooldown:{account_id}:{kind}"
+
+
+def active_cooldown(account_id: int, kind: str) -> tuple[int, str]:
+    """Return `(until_ts, reason)` if an anti-spam cooldown is currently active."""
+    row = q1("SELECT value FROM meta WHERE key=?", (_cooldown_key(account_id, kind),))
+    if not row or not row["value"]:
+        return 0, ""
+    data = jload(row["value"], {})
+    until = int(data.get("until") or 0)
+    if until <= now():
+        ex("DELETE FROM meta WHERE key=?", (_cooldown_key(account_id, kind),))
+        return 0, ""
+    return until, str(data.get("reason") or "anti-spam cooldown")
+
+
+def trigger_cooldown(
+    account_id: int, kind: str, reason: str, *, minutes: int = 120
+) -> int:
+    """Pause `kind` actions for `minutes` after repeated errors or spam signals."""
+    until = now() + max(15, int(minutes)) * 60
+    payload = jdump({"until": until, "reason": reason[:200], "set_at": now()})
+    ex(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+        (_cooldown_key(account_id, kind), payload),
+    )
+    log_event(
+        f"anti-spam shield paused {kind} for {minutes}m: {reason[:140]}",
+        level="warn", scope="ratelimit", account_id=account_id,
+    )
+    return until
+
+
+def clear_cooldown(account_id: int, kind: str = "") -> None:
+    if kind:
+        ex("DELETE FROM meta WHERE key=?", (_cooldown_key(account_id, kind),))
+    else:
+        ex("DELETE FROM meta WHERE key LIKE ?", (f"cooldown:{account_id}:%",))
 
 
 def count_in_window(account_id: int, kind: str, window_s: int) -> int:
     row = q1(
         "SELECT COUNT(*) AS n FROM actions WHERE account_id=? AND kind=? AND ok=1 AND ts > ?",
+        (account_id, kind, now() - window_s),
+    )
+    return int(row["n"]) if row else 0
+
+
+def count_failures(account_id: int, kind: str, window_s: int = 7200) -> int:
+    row = q1(
+        "SELECT COUNT(*) AS n FROM actions WHERE account_id=? AND kind=? AND ok=0 AND ts > ?",
         (account_id, kind, now() - window_s),
     )
     return int(row["n"]) if row else 0
@@ -60,11 +120,23 @@ def last_action_ts(account_id: int, kind: str) -> int:
 
 def check(account_id: int, kind: str) -> tuple[bool, str]:
     """Can we do this now? Returns (allowed, reason_if_not)."""
+    until, reason = active_cooldown(account_id, kind)
+    if until > now():
+        mins = max(1, (until - now()) // 60)
+        return False, f"anti-spam cooldown ({mins}m left: {reason})"
+
     cap, window = LIMITS.get(kind, (1000, 3600))
     used = count_in_window(account_id, kind, window)
     if used >= cap:
         hrs = window // 3600
         return False, f"{kind} cap reached ({used}/{cap} in {hrs}h)"
+
+    burst = BURST_LIMITS.get(kind)
+    if burst:
+        bcap, bwin = burst
+        bused = count_in_window(account_id, kind, bwin)
+        if bused >= bcap:
+            return False, f"{kind} burst guard ({bused}/{bcap} in {max(1, bwin // 3600)}h)"
 
     gap = MIN_GAP.get(kind, 0)
     if gap:
@@ -82,6 +154,108 @@ def record(account_id: int, kind: str, ok: bool = True, detail: str = "") -> Non
     # The ledger only needs ~8 days of history for any window we enforce.
     if random.random() < 0.02:
         ex("DELETE FROM actions WHERE ts < ?", (now() - 9 * 24 * 3600,))
+
+
+def note_failure(
+    account_id: int, kind: str, detail: str = "", *, code: str = ""
+) -> int:
+    """Record a failed action and engage cooldown on spam/rate-limit patterns."""
+    record(account_id, kind, ok=False, detail=detail)
+    low = detail.lower()
+    is_spam_hit = code == "ratelimit" or any(sig in low for sig in SPAM_SIGNALS)
+    fails = count_failures(account_id, kind, 7200)
+    if is_spam_hit:
+        return trigger_cooldown(account_id, kind, detail or "Meta rate-limit signal", minutes=180)
+    if fails >= 3:
+        return trigger_cooldown(account_id, kind, f"{fails} recent failures in 2h", minutes=120)
+    return 0
+
+
+def health_status(account_id: int) -> dict[str, Any]:
+    """Snapshot of anti-spam guardrails, velocity caps, and cooldown state."""
+    from ..db import q
+
+    u = usage(account_id)
+    pub_24 = u["publish"]
+    pub_3h_cap, pub_3h_win = BURST_LIMITS["publish"]
+    pub_3h_used = count_in_window(account_id, "publish", pub_3h_win)
+    dm_1h_cap, dm_1h_win = BURST_LIMITS["dm"]
+    dm_1h_used = count_in_window(account_id, "dm", dm_1h_win)
+
+    cd_pub_until, cd_pub_reason = active_cooldown(account_id, "publish")
+    cd_dm_until, cd_dm_reason = active_cooldown(account_id, "dm")
+    fails_2h = count_failures(account_id, "publish", 7200) + count_failures(account_id, "dm", 7200)
+
+    acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
+    latest_m = q1(
+        "SELECT followers FROM account_metrics WHERE account_id=? ORDER BY captured_at DESC LIMIT 1",
+        (account_id,),
+    )
+    followers = int(latest_m["followers"]) if latest_m else 0
+    target_ppd = float(acct["posts_per_day"] if acct else 1.5)
+    recommended_cap = 5 if followers < 100 else (8 if followers < 1000 else 15)
+
+    # Check consecutive duplicate risks in upcoming posts
+    dupe_rows = q(
+        "SELECT COUNT(*) n, COUNT(DISTINCT COALESCE(NULLIF(story_fp,''), title)) u "
+        "FROM posts WHERE account_id=? AND status NOT IN ('failed','skipped')",
+        (account_id,),
+    )
+    tot_posts = int(dupe_rows[0]["n"]) if dupe_rows else 0
+    uniq_posts = int(dupe_rows[0]["u"]) if dupe_rows else 0
+
+    status = "healthy"
+    if cd_pub_until or cd_dm_until:
+        status = "cooldown"
+    elif fails_2h > 0 or pub_3h_used >= pub_3h_cap - 1 or target_ppd > recommended_cap:
+        status = "caution"
+
+    last_pub = last_action_ts(account_id, "publish")
+    return {
+        "status": status,
+        "cooldown_until": max(cd_pub_until, cd_dm_until),
+        "cooldown_reason": cd_pub_reason or cd_dm_reason,
+        "publish_24h": pub_24,
+        "publish_3h": {"used": pub_3h_used, "cap": pub_3h_cap, "remaining": max(0, pub_3h_cap - pub_3h_used)},
+        "dm_24h": u["dm"],
+        "dm_1h": {"used": dm_1h_used, "cap": dm_1h_cap, "remaining": max(0, dm_1h_cap - dm_1h_used)},
+        "min_gap_minutes": MIN_GAP["publish"] // 60,
+        "last_publish_ts": last_pub,
+        "failures_2h": fails_2h,
+        "target_posts_per_day": target_ppd,
+        "recommended_daily_cap": recommended_cap,
+        "followers": followers,
+        "unique_scripts": {"unique": uniq_posts, "total": tot_posts},
+        "guards": [
+            {
+                "name": "3h Burst Guard",
+                "state": "warn" if pub_3h_used >= pub_3h_cap - 1 else "ok",
+                "detail": f"{pub_3h_used}/{pub_3h_cap} posts in rolling 3h",
+            },
+            {
+                "name": "Human Spacing + Jitter",
+                "state": "ok",
+                "detail": f">={MIN_GAP['publish'] // 60}m gap · irregular minutes · night blackout 23:00–05:59",
+            },
+            {
+                "name": "DM Reply Variation",
+                "state": "ok",
+                "detail": f"6 rotated public acks · {dm_1h_used}/{dm_1h_cap} DMs/hr",
+            },
+            {
+                "name": "No-Duplicate Fingerprints",
+                "state": "ok" if tot_posts == uniq_posts else "warn",
+                "detail": f"{uniq_posts}/{tot_posts} unique hooks & voiceover scripts",
+            },
+            {
+                "name": "Error Circuit Breaker",
+                "state": "err" if (cd_pub_until or cd_dm_until) else ("warn" if fails_2h else "ok"),
+                "detail": (cd_pub_reason or cd_dm_reason)
+                if (cd_pub_until or cd_dm_until)
+                else ("Armed · auto-pauses 2–3h on rate limits" if not fails_2h else f"{fails_2h} recent failure(s)"),
+            },
+        ],
+    }
 
 
 def usage(account_id: int) -> dict[str, dict[str, int]]:

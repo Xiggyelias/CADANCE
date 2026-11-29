@@ -35,6 +35,7 @@ const S = {
   view: 'overview',
   accountId: null,
   overview: null,
+  studio: null,
   system: null,
   posts: [],
   links: null,
@@ -48,10 +49,13 @@ const S = {
   events: [],
   loading: true,
   expanded: new Set(),
+  rawLog: false,
+  carouselSlide: 0,
 };
 
 const VIEWS = [
-  { id: 'overview',  label: 'Overview',  sub: 'Where every account stands right now.' },
+  { id: 'overview',  label: 'Studio Overview', sub: 'Live autonomous production stage, timing brain, and safety shield.' },
+  { id: 'brain',     label: 'Brain & Safety',  sub: '24-hour audience attention curve, anti-spam guardrails, and bandit memory.' },
   { id: 'queue',     label: 'Queue',     sub: 'What is scheduled, waiting, and live.' },
   { id: 'library',   label: 'Library',   sub: 'The content the blog has been turned into.' },
   { id: 'funnel',    label: 'Funnel',    sub: 'Links, DM triggers and the comments that need you.' },
@@ -337,6 +341,14 @@ function renderHeader() {
   } else if (S.view === 'library' && a) {
     actions = `<button class="btn ghost sm" onclick="UI.runJob('ingest')">Poll blog</button>
       <button class="btn sm" onclick="UI.atomise()">Re-atomise</button>`;
+  } else if (S.view === 'overview' && a) {
+    actions = `<button class="btn ghost sm" onclick="UI.runJob('render')">Render next</button>
+      <button class="btn ghost sm" onclick="UI.optimizeTimes()">Optimize times</button>
+      <button class="btn sm" onclick="UI.refresh()">Refresh</button>`;
+  } else if (S.view === 'brain' && a) {
+    actions = `<button class="btn primary sm" onclick="UI.optimizeTimes()">Optimize posting times</button>
+      <button class="btn ghost sm" onclick="UI.runJob('learn')">Run learner</button>
+      <button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
   } else if (S.view === 'overview') {
     actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
   }
@@ -345,6 +357,228 @@ function renderHeader() {
 
 /* ── views ────────────────────────────────────────────────────────────── */
 const V = {};
+
+/* ── shared studio components ─────────────────────────────────────────── */
+function findPost(id) {
+  return (S.studio?.pipeline?.showcase || []).find((x) => x.id === id)
+    || (S.posts || []).find((x) => x.id === id)
+    || null;
+}
+
+function pipelineStrip(st, a, o) {
+  const counts = st?.pipeline?.counts || {};
+  const planned = counts.planned || 0;
+  const rendering = counts.rendering || 0;
+  const ready = (counts.ready || 0) + (counts.approved || 0) + (counts.awaiting_approval || 0);
+  const live = counts.published || 0;
+  const sh = st?.shield || {};
+  const shStatus = sh.status || a?.shield?.status || 'healthy';
+  const shCls = shStatus === 'cooldown' ? 'err' : shStatus === 'caution' ? 'wait' : 'ok';
+  const shText = shStatus === 'cooldown' ? 'Cooldown active'
+    : shStatus === 'caution' ? 'Pacing watch' : 'Shield Protected';
+  const ringCls = !o?.scheduler?.running ? 'off' : shStatus === 'cooldown' ? 'warn' : '';
+  const nextIso = st?.pipeline?.next_runs?.publish || st?.pipeline?.next_runs?.render;
+  const nextTick = nextIso ? when(Math.floor(Date.parse(nextIso) / 1000)) : 'active';
+  const nextPost = a?.next_publish_at ? when(a.next_publish_at) : 'none queued';
+
+  return `<div class="studio-strip">
+    <div class="studio-pulse">
+      <span class="live-ring ${ringCls}" aria-hidden="true"></span>
+      <div>
+        <div style="font-size:13px;font-weight:620;letter-spacing:-.01em">
+          @${esc(a.handle)} · ${o?.dry_run ? 'Studio Dry Run' : 'Autonomous Live'}
+          <span class="tag ${shCls}" style="margin-left:6px">${esc(shText)}</span>
+        </div>
+        <div class="hint" style="margin-top:2px">
+          Timezone <b style="color:var(--text)">${esc(st?.timezone || a.timezone || 'UTC')}</b> ·
+          Next upload <b style="color:var(--sage)">${esc(nextPost)}</b> ·
+          Worker pulse ${esc(nextTick)}
+        </div>
+      </div>
+    </div>
+    <div class="stage-track" aria-label="Production pipeline stages">
+      <span class="stage-node ${planned ? 'active' : ''}">Planned <b>${planned}</b></span>
+      <span class="stage-arrow">&rarr;</span>
+      <span class="stage-node ${rendering ? 'active' : ''}">Rendering <b>${rendering}</b></span>
+      <span class="stage-arrow">&rarr;</span>
+      <span class="stage-node ${ready ? 'active' : ''}">Ready / Approved <b>${ready}</b></span>
+      <span class="stage-arrow">&rarr;</span>
+      <span class="stage-node ${live ? 'active' : ''}">Live on IG <b>${live}</b></span>
+    </div>
+  </div>`;
+}
+
+function attentionChartCard(st, compact = true) {
+  const br = st?.brain;
+  if (!br) return `<div class="card skel" style="height:260px"></div>`;
+  const hours = br.hours || [];
+  const wins = br.best_windows || [];
+  const conf = br.confidence || 'Warming Up';
+  const trials = br.total_trials || 0;
+
+  return `<div class="card">
+    <h3>
+      <span>Audience Attention Curve &amp; Optimal Windows</span>
+      <span style="display:flex;gap:7px;align-items:center">
+        <span class="tag violet">${esc(conf)} · ${trials} trials</span>
+        ${compact ? `<button class="btn ghost sm" onclick="UI.go('brain')">Inspect</button>` : ''}
+        <button class="btn ghost sm" onclick="UI.optimizeTimes()" title="Align upcoming queue onto peak attention hours">Optimize times</button>
+      </span>
+    </h3>
+    <div class="hint">
+      Blends human Instagram scroll peaks with Thompson bandit feedback (${esc(st.timezone)}).
+      Hatched bars (23:00–05:00) stay in overnight anti-spam blackout; gold pips mark scheduled slots.
+    </div>
+    <div class="attn-bars" role="img" aria-label="24-hour audience attention curve">
+      ${hours.map((h) => {
+        const pinned = h.pinned || [];
+        const tip = `${h.label} (${h.pct}% attention · ${h.tier})` +
+          (pinned.length ? `\nScheduled: ${pinned.map((p) => `${p.time} ${p.format} — ${p.title}`).join('; ')}` : '');
+        const click = pinned.length ? `onclick="UI.inspectPost(${pinned[0].id})" style="cursor:pointer"` : '';
+        return `<div class="attn-col" title="${esc(tip)}" ${click}>
+          ${pinned.length ? `<span class="attn-pip">${pinned.length}</span>` : ''}
+          <div class="attn-bar ${esc(h.tier)}" style="height:${Math.max(8, Math.round(h.pct * 0.96))}%"></div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="attn-lbls">
+      ${hours.map((h) => `<span>${h.hour % 3 === 0 ? String(h.hour).padStart(2, '0') : ''}</span>`).join('')}
+    </div>
+    <div class="win-row">
+      ${wins.map((w, i) => `<div class="win-chip">
+        <div class="wh">#${i + 1} · ${esc(w.label)} (${w.pct}%)</div>
+        <div class="wl">${esc(w.window)}</div>
+      </div>`).join('')}
+    </div>
+  </div>`;
+}
+
+function shieldCard(st, detailed = false) {
+  const sh = st?.shield;
+  if (!sh) return `<div class="card skel" style="height:260px"></div>`;
+  const badgeCls = sh.status === 'cooldown' ? 'err' : sh.status === 'caution' ? 'wait' : 'ok';
+  const badgeLbl = sh.status === 'cooldown' ? 'Paused · Cooldown'
+    : sh.status === 'caution' ? 'Caution · Watch Pace' : 'Protected · Human Pace';
+
+  const meters = [
+    ['Publish Burst (3h)', sh.publish_3h],
+    ['Publishes (24h)', sh.publish_24h],
+    ['DM Sends (1h)', sh.dm_1h],
+    ['DM Sends (24h)', sh.dm_24h],
+  ];
+  const cdMins = sh.cooldown_until > Math.floor(Date.now() / 1000)
+    ? Math.max(1, Math.round((sh.cooldown_until - Date.now() / 1000) / 60))
+    : 0;
+  const guards = sh.guards || [];
+
+  return `<div class="card">
+    <h3>
+      <span>Anti-Spam Shield</span>
+      <span class="tag ${badgeCls}">${esc(badgeLbl)}</span>
+    </h3>
+    <div class="hint">
+      Rolling burst caps, non-round minute jitter, and auto-cooldown keep Instagram spam filters green.
+    </div>
+    ${cdMins ? `<div class="banner danger" style="margin:12px 0 6px;padding:10px 12px">
+      <div style="flex:1">
+        <b>Cooldown active (${cdMins}m left)</b>
+        <div style="font-size:11.5px;margin-top:3px">${esc(sh.cooldown_reason || '')}</div>
+      </div>
+      <button class="btn ghost sm" onclick="UI.clearShield()">Clear</button>
+    </div>` : ''}
+    ${(sh.target_posts_per_day || 0) > (sh.recommended_daily_cap || 99) ? `<div class="banner" style="margin:12px 0 6px;padding:9px 12px">
+      <div>Cadence target is <b>${sh.target_posts_per_day}/day</b> (recommended ramp for ${fmt(sh.followers || 0)} followers: &le; ${sh.recommended_daily_cap}/day — burst guard keeps hourly velocity safe).</div>
+    </div>` : ''}
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px">
+      ${meters.map(([label, m]) => {
+        const used = m?.used || 0, cap = Math.max(1, m?.cap || 1);
+        const pctUsed = Math.min(100, Math.round((used / cap) * 100));
+        return `<div style="background:var(--bg);border:1px solid var(--line);border-radius:var(--r-sm);padding:9px 11px">
+          <div style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.07em;font-weight:600">${esc(label)}</div>
+          <div style="font-size:17px;font-weight:620;font-variant-numeric:tabular-nums;margin:4px 0">
+            ${used} <span style="color:var(--faint);font-size:12px">/ ${cap}</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill ${pctUsed >= 75 ? 'gold' : ''}" style="width:${pctUsed}%"></div></div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+      <span class="tag idle">Min gap: ${sh.min_gap_minutes || 40}m</span>
+      <span class="tag idle">6-variant DM spintax</span>
+      <span class="tag idle">23:00–05:59 blackout</span>
+      ${detailed ? `<span class="tag idle">Recent errs: ${sh.failures_2h || 0}</span>` : ''}
+    </div>
+    ${(detailed && guards.length) ? `<div style="margin-top:12px;display:flex;flex-direction:column;gap:6px">
+      ${guards.map((g) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:var(--r-sm);background:var(--bg);border:1px solid var(--line)">
+        <span style="font-size:12px;font-weight:580">${esc(g.name)}</span>
+        <span class="tag ${g.state === 'err' ? 'err' : g.state === 'warn' ? 'wait' : 'ok'}">${esc(g.detail)}</span>
+      </div>`).join('')}
+    </div>` : ''}
+  </div>`;
+}
+
+function filmstripCard(p) {
+  const [cls, label] = STATUS[p.status] || ['idle', p.status];
+  const vid = (p.media || []).find((m) => String(m).endsWith('.mp4'));
+  const img = p.gif_url || (p.media || []).find((m) => !String(m).endsWith('.mp4'));
+  let stage;
+  if (vid) {
+    stage = `<video src="${esc(vid)}" muted loop playsinline autoplay preload="metadata"></video>
+      <span class="stage-play">&#9654; Screen</span>`;
+  } else if (img) {
+    stage = `<img src="${esc(img)}" alt="" loading="lazy">
+      <span class="stage-play">${p.slides?.length > 1 ? `${p.slides.length} slides` : 'Preview'}</span>`;
+  } else {
+    const hook = p.slides?.[0]?.headline || p.slides?.[0]?.text || p.title || '';
+    stage = `<div class="stage-ph">
+      <span class="tag idle" style="align-self:flex-start">${esc(p.topic || p.format)}</span>
+      <div class="hook">${esc(hook.slice(0, 74))}</div>
+      <span class="hint" style="font-size:10.5px">Click to inspect script &rarr;</span>
+    </div>`;
+  }
+  return `<article class="studio-card" onclick="UI.inspectPost(${p.id})" tabindex="0"
+    onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();UI.inspectPost(${p.id})}">
+    <div class="stage">
+      ${stage}
+      <div class="stage-top">
+        <span class="tag ${cls}">${esc(label)}</span>
+        ${p.slot_pct ? `<span class="tag ok" title="${esc(p.slot_window)}">${p.slot_pct}% window</span>` : ''}
+      </div>
+    </div>
+    <div class="meta">
+      <div class="ttl">${esc(p.title)}</div>
+      <div class="foot">
+        <span class="fmt">${esc(p.format)}</span>
+        <span>${p.local_time ? esc(`${p.local_day} · ${p.local_time}`) : esc(when(p.scheduled_at))}</span>
+      </div>
+    </div>
+  </article>`;
+}
+
+const SCOPE_META = {
+  strategy: ['brain', 'BRAIN'],
+  render:   ['studio', 'STUDIO'],
+  audio:    ['studio', 'AUDIO'],
+  publish:  ['studio', 'IG LIVE'],
+  ratelimit:['shield', 'SHIELD'],
+  dm:       ['brain', 'DM FUNNEL'],
+  ingest:   ['idle', 'BLOG'],
+  atomizer: ['idle', 'LIBRARY'],
+  ads:      ['brain', 'META ADS'],
+};
+
+function studioFeed(events) {
+  if (!events?.length) return '<div class="hint">Studio telemetry will stream here once autonomous tasks run.</div>';
+  return `<div class="feed-list">${events.slice(0, 18).map((e) => {
+    const [bCls, bLbl] = SCOPE_META[e.scope] || ['idle', String(e.scope || 'SYS').toUpperCase()];
+    const cls = (e.level === 'error' || e.level === 'warn') ? 'err' : bCls;
+    return `<div class="feed-item">
+      <span class="feed-time">${clock(e.ts)}</span>
+      <span class="feed-badge ${cls}">${esc(bLbl)}</span>
+      <span class="feed-msg">${esc(e.message)}</span>
+    </div>`;
+  }).join('')}</div>`;
+}
 
 V.overview = () => {
   const o = S.overview;
@@ -358,62 +592,72 @@ V.overview = () => {
     </div>`;
   }
 
-  let html = '';
+  const a = account() || o.accounts[0];
+  const st = S.studio;
+  let html = setupStrip(o);
+  html += pipelineStrip(st, a, o);
 
-  html += setupStrip(o);
-
-  const totals = o.accounts.reduce((t, a) => ({
-    followers: t.followers + a.followers,
-    delta: t.delta + a.followers_delta_7d,
-    reach: t.reach + a.reach_28d,
-    revenue: t.revenue + (a.revenue?.revenue || 0),
-    clicks: t.clicks + (a.revenue?.clicks || 0),
-    queued: t.queued + a.queued,
-    pending: t.pending + a.awaiting_approval,
-    posted: t.posted + a.published_7d,
-  }), { followers: 0, delta: 0, reach: 0, revenue: 0, clicks: 0, queued: 0, pending: 0, posted: 0 });
+  const totals = o.accounts.reduce((t, x) => ({
+    followers: t.followers + x.followers,
+    delta: t.delta + x.followers_delta_7d,
+    reach: t.reach + x.reach_28d,
+    revenue: t.revenue + (x.revenue?.revenue || 0),
+    clicks: t.clicks + (x.revenue?.clicks || 0),
+    queued: t.queued + x.queued,
+    ready: t.ready + (x.rendered_ready || 0),
+    posted: t.posted + x.published_7d,
+  }), { followers: 0, delta: 0, reach: 0, revenue: 0, clicks: 0, queued: 0, ready: 0, posted: 0 });
 
   html += `<div class="grid c4">
     ${statCard('Followers', fmt(totals.followers),
       `${totals.delta >= 0 ? '+' : ''}${fmt(totals.delta)} in 7d`, 'sage')}
     ${statCard('Revenue (30d)', money(totals.revenue),
       `${totals.clicks} link clicks`, 'gold')}
-    ${statCard('Reach (28d)', fmt(totals.reach), `${totals.posted} posts in 7d`)}
-    ${statCard('Queue', fmt(totals.queued),
-      totals.pending ? `${totals.pending} awaiting approval`
-        : totals.queued ? 'all approved'
-        : 'nothing scheduled')}
+    ${statCard('Reach (28d)', fmt(totals.reach), `${totals.posted} published in 7d`)}
+    ${statCard('Production Queue', fmt(totals.queued),
+      `${totals.ready} rendered ready to post`, 'sage')}
   </div>`;
 
-  html += `<div class="section-hd"><h2>Accounts</h2>
-    <span class="note">Runway is how long the content library lasts at the current rate.</span></div>`;
+  const showcase = st?.pipeline?.showcase || [];
+  html += `<div class="section-hd">
+    <h2>Studio Screening Filmstrip</h2>
+    <span class="note">Click any Reel or Carousel card to open the Screening Room &amp; inspect voiceover + timing rationale.</span>
+  </div>`;
+  html += showcase.length
+    ? `<div class="filmstrip">${showcase.map(filmstripCard).join('')}</div>`
+    : `<div class="card"><div class="hint">Nothing rendered or queued yet. Click <b>Queue &rarr; Generate</b> to fill the stage.</div></div>`;
 
-  html += o.accounts.map((a) => {
-    const lib = a.library || {};
-    const rev = a.revenue || {};
+  html += `<div class="studio-grid">
+    ${attentionChartCard(st, true)}
+    ${shieldCard(st, false)}
+  </div>`;
+
+  html += `<div class="section-hd"><h2>Accounts &amp; Runway</h2>
+    <span class="note">Runway shows how long your evergreen atom bank lasts at the active daily cadence.</span></div>`;
+
+  html += o.accounts.map((acc) => {
+    const lib = acc.library || {};
+    const rev = acc.revenue || {};
     const runway = lib.runway_days || 0;
-    // An account with no content source hasn't "run out" — it was never set
-    // up. Showing it as a red 0-day runway made a new account look broken.
     const noLibrary = !lib.atoms_total;
-    const runwayTag = noLibrary ? 'idle'
-      : runway > 14 ? 'ok' : runway > 5 ? 'wait' : 'err';
+    const runwayTag = noLibrary ? 'idle' : runway > 14 ? 'ok' : runway > 5 ? 'wait' : 'err';
     const runwayLabel = noLibrary ? 'no blog connected' : `${runway}d runway`;
-    return `<div class="card" style="margin-bottom:12px">
+    return `<div class="card" style="margin-bottom:10px">
       <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">
         <div class="av" style="width:36px;height:36px;border-radius:9px;flex:0 0 36px;
              display:grid;place-items:center;font-weight:700;color:#0A0B0D;
-             background:${avatarColor(a.handle)}">${esc(a.handle[0].toUpperCase())}</div>
+             background:${avatarColor(acc.handle)}">${esc(acc.handle[0].toUpperCase())}</div>
         <div style="flex:1;min-width:200px">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <strong style="font-size:14.5px;letter-spacing:-.015em">@${esc(a.handle)}</strong>
-            <span class="tag ${a.status === 'active' ? 'ok' : a.status === 'error' ? 'err' : 'idle'}">${esc(a.status)}</span>
-            <span class="tag ${a.autopilot ? 'violet' : 'idle'}">${a.autopilot ? 'Autopilot' : 'Manual approval'}</span>
-            <span class="tag idle">${esc(a.adapter)}</span>
+            <strong style="font-size:14.5px;letter-spacing:-.015em">@${esc(acc.handle)}</strong>
+            <span class="tag ${acc.status === 'active' ? 'ok' : acc.status === 'error' ? 'err' : 'idle'}">${esc(acc.status)}</span>
+            <span class="tag ${acc.autopilot ? 'violet' : 'idle'}">${acc.autopilot ? 'Autopilot' : 'Manual approval'}</span>
+            <span class="tag idle">${esc(acc.timezone || 'UTC')}</span>
           </div>
-          <div class="hint">${fmt(a.followers)} followers ·
-            ${fmt(a.reach_28d)} reach (28d) · ${a.published_7d} posts this week ·
-            ${a.posts_per_day}/day target</div>
-          ${a.last_error ? `<div class="hint" style="color:var(--danger)">${esc(a.last_error)}</div>` : ''}
+          <div class="hint">${fmt(acc.followers)} followers ·
+            ${fmt(acc.reach_28d)} reach (28d) · ${acc.published_7d} posts this week ·
+            ${acc.posts_per_day}/day target</div>
+          ${acc.last_error ? `<div class="hint" style="color:var(--danger)">${esc(acc.last_error)}</div>` : ''}
         </div>
         <div style="display:flex;gap:24px;flex-wrap:wrap">
           <div><div class="k" style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.08em;font-weight:600">Revenue</div>
@@ -427,9 +671,61 @@ V.overview = () => {
     </div>`;
   }).join('');
 
-  html += `<div class="section-hd"><h2>Activity</h2>
-    <span class="note">Live log from the scheduler.</span></div>
-    <div class="card">${renderLog()}</div>`;
+  const feedEvents = (st?.pipeline?.events?.length ? st.pipeline.events : S.events) || [];
+  html += `<div class="section-hd">
+    <h2>Live Autonomous Activity</h2>
+    <button class="btn ghost sm" onclick="UI.toggleRawLog()">${S.rawLog ? 'Studio stream' : 'Technical log'}</button>
+  </div>
+  <div class="card">${S.rawLog ? renderLog() : studioFeed(feedEvents)}</div>`;
+
+  return html;
+};
+
+V.brain = () => {
+  const a = account();
+  if (!a) return noAccount();
+  const st = S.studio;
+  if (!st) return skeleton();
+  const br = st.brain || {};
+  const wins = br.best_windows || [];
+  const arms = br.top_arms || [];
+  const mix = br.format_mix || {};
+
+  let html = `<div class="grid c4">
+    ${statCard('Prime Window', wins.length ? wins[wins.length - 1].label : '19:00',
+      wins.length ? `${wins[wins.length - 1].pct}% attention score` : 'Circadian prior', 'sage')}
+    ${statCard('Brain Confidence', esc(br.confidence || 'Warming Up'),
+      `${br.total_trials || 0} scored post trials`, 'violet')}
+    ${statCard('Shield Status', esc((st.shield?.status || 'healthy').toUpperCase()),
+      `${st.shield?.publish_3h?.used || 0}/${st.shield?.publish_3h?.cap || 4} in 3h burst`, 'gold')}
+    ${statCard('Reels Share', Math.round((mix.reel || 0) * 100) + '%',
+      `${Math.round((mix.carousel || 0) * 100)}% carousels in queue`)}
+  </div>`;
+
+  html += `<div style="margin-top:14px">${attentionChartCard(st, false)}</div>`;
+
+  html += `<div class="studio-grid">
+    ${shieldCard(st, true)}
+    <div class="card">
+      <h3>What the Bandit Learned</h3>
+      <div class="hint">Top topic × format × hook × window arms ranked by posterior conversion &amp; save rate.</div>
+      <div style="margin-top:14px">
+        ${arms.length ? arms.map((arm) => `<div class="bar-row">
+          <div class="lbl" style="width:170px;flex:0 0 170px">${esc(arm.topic)} · ${esc(arm.format)} (${esc(arm.hook_style)})</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.round((arm.est || 0.5) * 100)}%"></div></div>
+          <div class="val">${Math.round((arm.est || 0.5) * 100)}%</div>
+        </div>`).join('') : `<div class="hint">Posts need ~20h live metrics before arms move from prior exploration into exploitation.</div>`}
+      </div>
+      <div style="border-top:1px solid var(--line);margin-top:14px;padding-top:12px">
+        <div class="hint" style="margin-bottom:8px">Active Format Mix</div>
+        ${Object.entries(mix).map(([f, share]) => `<div class="bar-row">
+          <div class="lbl">${esc(f)}</div>
+          <div class="bar-track"><div class="bar-fill gold" style="width:${Math.round((share || 0) * 100)}%"></div></div>
+          <div class="val">${Math.round((share || 0) * 100)}%</div>
+        </div>`).join('')}
+      </div>
+    </div>
+  </div>`;
 
   return html;
 };
@@ -490,11 +786,12 @@ function postCard(p) {
   const m = p.metrics || {};
   const open = S.expanded.has(p.id);
   const previewSrc = p.gif_url || (p.media?.length && !String(p.media[0]).endsWith('.mp4') ? p.media[0] : '');
-  const thumb = previewSrc
+  const thumbInner = previewSrc
     ? `<img class="thumb" src="${esc(previewSrc)}" alt="" loading="lazy">`
     : (p.media?.length && String(p.media[0]).endsWith('.mp4')
       ? `<video class="thumb" src="${esc(p.media[0])}" muted loop playsinline autoplay></video>`
       : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'not<br>rendered'}</div>`);
+  const thumb = `<div onclick="UI.inspectPost(${p.id})" style="cursor:pointer" title="Open in Studio Screening Room">${thumbInner}</div>`;
 
   const metrics = p.status === 'published' ? `<div class="mx">
       <div><b>${fmt(m.reach || 0)}</b> reach</div>
@@ -522,6 +819,7 @@ function postCard(p) {
   } else if (p.status === 'published' && p.permalink) {
     acts = `<a class="btn ghost sm" href="${esc(safeUrl(p.permalink))}" target="_blank" rel="noopener">View</a>`;
   }
+  acts = `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Screen</button>` + acts;
   acts += `<button class="btn ghost sm" onclick="UI.editPost(${p.id})">Edit</button>`;
 
   return `<article class="post">
@@ -1170,6 +1468,13 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+function rawModal(bodyHtml, wide = false) {
+  _modalReturnFocus = document.activeElement;
+  $('#modal-root').innerHTML = `<div class="modal-bg" onclick="if(event.target===this)UI.closeModal()">
+    <div class="modal${wide ? ' wide' : ''}" role="dialog" aria-modal="true">${bodyHtml}</div>
+  </div>`;
+}
+
 function modal(title, hint, bodyHtml, onSubmit, submitLabel = 'Save') {
   _modalReturnFocus = document.activeElement;
   const root = $('#modal-root');
@@ -1209,7 +1514,13 @@ const field = (name, label, opts = {}) => `<label class="f"><span>${esc(label)}<
 const UI = {
   go(view) { S.view = view; render(); UI.loadView(); },
 
-  pick(id) { S.accountId = id; localStorage.setItem('cadence.account', id); UI.loadView(); render(); },
+  pick(id) {
+    S.accountId = id;
+    S.studio = null;
+    localStorage.setItem('cadence.account', id);
+    UI.loadView();
+    render();
+  },
 
   toggle(id) {
     S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id);
@@ -1231,8 +1542,15 @@ const UI = {
   async loadView() {
     const id = S.accountId;
     try {
-      if (S.view === 'queue' && id) {
-        S.posts = (await API.get(`/api/accounts/${id}/posts?limit=60`)).posts;
+      if ((S.view === 'overview' || S.view === 'brain') && id) {
+        S.studio = await API.get(`/api/accounts/${id}/studio`);
+      } else if (S.view === 'queue' && id) {
+        const [postsRes, studioRes] = await Promise.all([
+          API.get(`/api/accounts/${id}/posts?limit=60`),
+          S.studio ? Promise.resolve(S.studio) : API.get(`/api/accounts/${id}/studio`),
+        ]);
+        S.posts = postsRes.posts;
+        S.studio = studioRes;
       } else if (S.view === 'library' && id) {
         const [src, atoms] = await Promise.all([
           API.get(`/api/accounts/${id}/sources`),
@@ -1312,8 +1630,144 @@ const UI = {
     UI.loadView();
   },
 
+  toggleRawLog() { S.rawLog = !S.rawLog; render(); },
+
+  async optimizeTimes() {
+    if (!S.accountId) return;
+    toast('Aligning scheduled posts onto peak attention windows…');
+    const r = await act(() => API.post(`/api/accounts/${S.accountId}/brain/optimize-times`, {}));
+    toast(`Brain aligned ${r.rebalanced || 0} slot(s) onto optimal times`);
+    await loadCore();
+    await UI.loadView();
+  },
+
+  async clearShield(kind = '') {
+    if (!S.accountId) return;
+    await act(() => API.post(`/api/accounts/${S.accountId}/shield/clear`, { kind }), 'Anti-spam cooldown cleared');
+    await loadCore();
+    await UI.loadView();
+  },
+
+  inspectPost(id, slideIdx = 0) {
+    const p = findPost(id);
+    if (!p) return;
+    const [cls, label] = STATUS[p.status] || ['idle', p.status];
+    const media = p.media || [];
+    const slides = p.slides || [];
+    const vids = media.filter((m) => String(m).endsWith('.mp4'));
+    const imgs = media.filter((m) => !String(m).endsWith('.mp4'));
+    const totalSlides = Math.max(imgs.length, slides.length);
+    const idx = totalSlides ? ((slideIdx % totalSlides) + totalSlides) % totalSlides : 0;
+    S.carouselSlide = idx;
+
+    let stageHtml = '';
+    const isFourFive = (p.format === 'carousel' || p.format === 'image');
+    if (vids.length) {
+      stageHtml = `<div class="phone-frame">
+        <video src="${esc(vids[0])}" controls autoplay playsinline loop></video>
+      </div>`;
+    } else if (imgs.length) {
+      stageHtml = `<div class="phone-frame ratio-4x5">
+        <img src="${esc(imgs[Math.min(idx, imgs.length - 1)])}" alt="">
+      </div>`;
+    } else {
+      const cur = slides[idx] || {};
+      const heading = cur.headline || cur.heading || p.title || '';
+      const body = cur.voiceover || cur.spoken || cur.body || cur.text || '';
+      stageHtml = `<div class="phone-frame ${isFourFive ? 'ratio-4x5' : ''}">
+        <div class="phone-ph">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span class="tag violet">${esc(p.format)} storyboard</span>
+            ${totalSlides ? `<span class="hint mono">${idx + 1}/${totalSlides}</span>` : ''}
+          </div>
+          <div>
+            <div style="font-size:17px;font-weight:650;line-height:1.28;color:var(--text)">${esc(heading)}</div>
+            ${body ? `<div style="font-size:13px;color:var(--muted);margin-top:10px;line-height:1.5">${esc(body)}</div>` : ''}
+          </div>
+          <div class="hint">Pending render — voiceover, captions, and visual cuts generate automatically 4h before publish.</div>
+        </div>
+      </div>`;
+    }
+
+    const pager = totalSlides > 1 ? `<div class="slide-nav">
+      <button type="button" class="btn ghost sm" onclick="UI.inspectPost(${p.id}, ${idx - 1})">&larr; Prev</button>
+      <span class="hint mono">Slide ${idx + 1} / ${totalSlides}</span>
+      <button type="button" class="btn ghost sm" onclick="UI.inspectPost(${p.id}, ${idx + 1})">Next &rarr;</button>
+    </div>` : '';
+
+    // Resolve attention window rationale even if opened from Queue
+    let slotPct = p.slot_pct || 0;
+    let slotWin = p.slot_window || '';
+    if (!slotPct && p.scheduled_at && S.studio?.brain?.hours) {
+      const d = new Date(p.scheduled_at * 1000);
+      const hr = S.studio.brain.hours.find((x) => x.hour === d.getHours());
+      if (hr) { slotPct = hr.pct; slotWin = hr.window; }
+    }
+
+    const audio = p.audio || {};
+    const audioLine = audio.source && audio.source !== 'silent'
+      ? `${audio.title || audio.preview_title || audio.audio_id}${audio.artist ? ' — ' + audio.artist : ''} (${audio.mix_mode || 'voice_bed'})`
+      : 'Voiceover / Clean studio bed';
+
+    const beatsHtml = slides.length
+      ? `<div class="beat-list">${slides.map((s, i) => `<div class="beat">
+          <div class="bh">${i === 0 ? 'Hook Beat' : i === slides.length - 1 ? 'CTA Beat' : `Beat ${i + 1}`} ${s.headline || s.heading ? '· ' + esc(s.headline || s.heading) : ''}</div>
+          ${(s.voiceover || s.spoken) ? `<div class="bt">"${esc(s.voiceover || s.spoken)}"</div>` : ''}
+          ${(s.body || s.text || s.visual) ? `<div class="bv">${esc(s.body || s.text || s.visual)}</div>` : ''}
+        </div>`).join('')}</div>`
+      : '<div class="hint">Single-frame caption post (no multi-beat slide deck).</div>';
+
+    let actionBtns = `<button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.editPost(${p.id})">Edit</button>`;
+    if (p.status === 'planned' || p.status === 'failed') {
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.rerender(${p.id})">Render MP4 now</button>` + actionBtns;
+    } else if (p.status === 'awaiting_approval') {
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.approve(${p.id})">Approve</button>` + actionBtns;
+    } else if (p.status === 'ready' || p.status === 'approved') {
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.publishNow(${p.id})">Publish now</button>` + actionBtns;
+    }
+
+    rawModal(`<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:16px">
+        <div>
+          <h2>${esc(p.title)}</h2>
+          <div class="hint" style="display:flex;gap:7px;flex-wrap:wrap;margin-top:6px">
+            <span class="tag ${cls}">${esc(label)}</span>
+            <span class="fmt">${esc(p.format)}</span>
+            <span class="tag idle">${esc(String(p.topic || '').replace(/_/g, ' '))}</span>
+            ${p.hook_style ? `<span class="tag idle">${esc(p.hook_style)} hook</span>` : ''}
+            ${p.cta_keyword ? `<span class="tag violet">DM: ${esc(p.cta_keyword)}</span>` : ''}
+          </div>
+        </div>
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal()">Close</button>
+      </div>
+      <div class="screen-room">
+        <div>
+          ${stageHtml}
+          ${pager}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;justify-content:center">${actionBtns}</div>
+        </div>
+        <div>
+          <div class="beat" style="border-color:rgba(111,216,168,.28);background:rgba(111,216,168,.05);margin-bottom:12px">
+            <div class="bh">Timing Brain &amp; Anti-Spam Slot</div>
+            <div class="bt">
+              Scheduled <b>${p.local_time ? esc(`${p.local_day} at ${p.local_time}`) : esc(when(p.scheduled_at))}</b>
+              ${slotPct ? ` · <span style="color:var(--sage)">${slotPct}% attention (${esc(slotWin || 'Peak Window')})</span>` : ''}
+            </div>
+            <div class="bv">Enforces &ge; 40m gap, max 4 publishes per 3h burst, overnight 23:00–05:59 blackout &amp; jittered minutes.</div>
+          </div>
+          <div class="beat" style="margin-bottom:12px">
+            <div class="bh">Audio &amp; Mix</div>
+            <div class="bt">&#9834; ${esc(audioLine)}</div>
+          </div>
+          <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);margin-top:14px">Voiceover &amp; Storyboard</div>
+          ${beatsHtml}
+          <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);margin-top:14px">Instagram Caption</div>
+          <pre style="white-space:pre-wrap;font-family:inherit;font-size:12.5px;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 12px;margin-top:6px;max-height:170px;overflow-y:auto;line-height:1.5">${esc(p.caption || '')}</pre>
+        </div>
+      </div>`, true);
+  },
+
   editPost(id) {
-    const p = S.posts.find((x) => x.id === id);
+    const p = findPost(id);
     if (!p) return;
     modal('Edit post',
       'Changing the caption takes effect immediately. Changing slide text sends the post back for a re-render.',
@@ -1621,7 +2075,7 @@ async function loadCore() {
     // unsaved edits, so only the sidebar chrome refreshes here.
     if (S.view === 'settings') { renderRail(); return; }
 
-    if (S.view === 'overview' || S.view === 'queue') await UI.loadView();
+    if (S.view === 'overview' || S.view === 'brain' || S.view === 'queue') await UI.loadView();
     else render();
   }, 30000);
 })();

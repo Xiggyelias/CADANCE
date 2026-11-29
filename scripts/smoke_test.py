@@ -319,6 +319,10 @@ check("same comment never DM'd twice", status2 == "skipped_dupe", status2)
 status3 = dm.process_comment(
     account_row, {"ig_comment": "c_2", "text": "nice post", "from_user": "x"}, adapter)
 check("non-matching comment ignored", status3 == "no_match", status3)
+pub_replies = {dm._pick_public_reply(dm.DEFAULT_PUBLIC_REPLY) for _ in range(24)}
+check("public DM replies rotate spintax variants to avoid spam flags",
+      len(pub_replies) >= 3 and dm._pick_public_reply("Custom reply!") == "Custom reply!",
+      str(pub_replies))
 
 section("Comment triage")
 
@@ -344,6 +348,24 @@ check("publish allowed initially", ok)
 record(account_id, "publish", ok=True)
 ok2, reason = rl_check(account_id, "publish")
 check("minimum gap enforced after publishing", not ok2, reason)
+
+from cadence.instagram import ratelimit as rl_mod   # noqa: E402
+rl_mod.note_failure(account_id, "dm", "Action blocked: try again later", code="ratelimit")
+cd_until, _ = rl_mod.active_cooldown(account_id, "dm")
+check("spam signal auto-triggers anti-spam cooldown", cd_until > now())
+ok_cd, cd_reason = rl_check(account_id, "dm")
+check("active cooldown blocks DM sends", not ok_cd and "cooldown" in cd_reason, cd_reason)
+rl_mod.clear_cooldown(account_id, "dm")
+rl_mod.trigger_cooldown(account_id, "follow", "Burst test", minutes=20)
+ok_f_cd, _ = rl_check(account_id, "follow")
+rl_mod.clear_cooldown(account_id, "follow")
+ok_after_clear, _ = rl_check(account_id, "follow")
+check("clear_cooldown lifts shield block cleanly",
+      not ok_f_cd and ok_after_clear and rl_mod.active_cooldown(account_id, "dm")[0] == 0)
+hs = rl_mod.health_status(account_id)
+check("health_status reports structured burst & shield telemetry",
+      hs["status"] in ("healthy", "caution", "cooldown") and len(hs.get("guards", [])) >= 4,
+      str(hs))
 
 section("Strategy & learner")
 
@@ -416,6 +438,23 @@ check("'general' dropped when real topics exist",
       str(strategy.active_topics(account_id)))
 
 check("hour bucketing", strategy.hour_bucket(7) == 1 and strategy.hour_bucket(20) == 5)
+
+curve = strategy.hour_attention_scores(account_id)
+check("attention curve covers all 24 hours with overnight blackout",
+      len(curve) == 24 and all(not curve[h]["allowed"] and curve[h]["tier"] == "blackout" for h in range(6)),
+      str([c["tier"] for c in curve[:6]]))
+check("peak evening hours outscore afternoon slump",
+      curve[19]["score"] > curve[15]["score"], f"19h={curve[19]['score']} vs 15h={curve[15]['score']}")
+
+slots = strategy.next_slots(account_id, days=3, per_day=6.0)
+tz_acc = strategy._account_tz(account_id)
+check("attention scheduler picks multi-day slots inside active hours",
+      len(slots) >= 6 and all(__import__("datetime").datetime.fromtimestamp(s, tz=tz_acc).hour in strategy.CANDIDATE_HOURS for s in slots),
+      str(len(slots)))
+gaps_ok = all(slots[i + 1] - slots[i] >= rl_mod.MIN_GAP["publish"] for i in range(len(slots) - 1))
+check("scheduled slots enforce anti-spam minimum gap", gaps_ok)
+burst_ok = not any(slots[i + 3] - slots[i] < 3 * 3600 for i in range(len(slots) - 3))
+check("scheduled slots keep rolling 3h burst cap safe", burst_ok)
 
 section("Audio")
 

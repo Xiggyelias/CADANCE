@@ -32,6 +32,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..db import ex, jdump, jload, log_event, now, q, q1
+from ..instagram import ratelimit
 from . import atomizer, captions, hashtags, story
 from .brand import HOOK_STYLES, Brand
 
@@ -46,8 +47,30 @@ FORMAT_BANDS: dict[str, tuple[float, float]] = {
 }
 
 # Candidate posting hours (local). Full 6 AM - 10 PM window supports both calm
-# 1-3/day pacing and high-frequency 10-15/day Reels automation cleanly.
+# 1-3/day pacing and high-frequency 10-15/day Reels automation cleanly, while
+# enforcing an overnight 23:00-05:59 anti-spam blackout.
 CANDIDATE_HOURS = tuple(range(6, 23))
+
+# Circadian human attention prior by local hour (0..23). Peaks sit on morning
+# commute (07-08), lunch break (12-13), and evening scroll (18-20).
+ATTENTION_PRIOR: tuple[float, ...] = (
+    0.12, 0.09, 0.08, 0.08, 0.11, 0.19,
+    0.58, 0.76, 0.84, 0.66, 0.59, 0.77,
+    0.91, 0.85, 0.61, 0.56, 0.68, 0.86,
+    0.95, 0.97, 0.92, 0.79, 0.54, 0.25,
+)
+
+_WINDOW_NAMES: dict[int, str] = {
+    0: "Overnight Blackout",
+    1: "Early Morning Scroll",
+    2: "Morning Commute & Midday",
+    3: "Lunch & Early Afternoon",
+    4: "Evening Ramp & Prime",
+    5: "Prime Night Wind-Down",
+}
+
+# Natural non-robotic minute offsets avoiding :00/:15/:30/:45 round-clock spikes.
+_ORGANIC_MINUTES: tuple[int, ...] = (6, 13, 21, 28, 36, 43, 51, 56)
 
 
 def hour_bucket(hour: int) -> int:
@@ -291,26 +314,160 @@ def leaderboard(account_id: int, limit: int = 12) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-# ── scheduling ──────────────────────────────────────────────────────────────
-def next_slots(account_id: int, days: int = 3, per_day: float = 1.5) -> list[int]:
-    """Timestamps for the next unscheduled slots, in the account's timezone."""
+# ── scheduling & timing brain ───────────────────────────────────────────────
+def _account_tz(account_id: int) -> ZoneInfo:
     acct = q1("SELECT timezone FROM accounts WHERE id=?", (account_id,))
     tzname = (acct["timezone"] if acct else "UTC") or "UTC"
     try:
-        tz = ZoneInfo(tzname)
+        return ZoneInfo(tzname)
     except Exception:
-        tz = ZoneInfo("UTC")
+        return ZoneInfo("UTC")
 
-    taken = {
-        int(r["scheduled_at"])
-        for r in q(
-            """SELECT scheduled_at FROM posts
-                WHERE account_id=? AND status NOT IN ('published','failed','skipped')""",
-            (account_id,),
+
+def hour_attention_scores(account_id: int) -> list[dict[str, Any]]:
+    """24-hour attention curve blending circadian prior with Thompson posteriors."""
+    rows = q(
+        """SELECT hour_bucket,
+                  COALESCE(SUM(alpha), 0) AS a,
+                  COALESCE(SUM(beta), 0) AS b,
+                  COALESCE(SUM(trials), 0) AS t
+             FROM arms WHERE account_id=? GROUP BY hour_bucket""",
+        (account_id,),
+    )
+    buckets = {int(r["hour_bucket"]): dict(r) for r in rows}
+
+    curve: list[dict[str, Any]] = []
+    for h in range(24):
+        prior = ATTENTION_PRIOR[h]
+        allowed = h in CANDIDATE_HOURS
+        b = hour_bucket(h)
+        st = buckets.get(b)
+        trials = int(st["t"] or 0) if st else 0
+        if st and trials > 0:
+            mean = float(st["a"]) / max(0.01, float(st["a"]) + float(st["b"]))
+            learned = max(0.18, min(0.99, mean * 1.15))
+            weight = min(0.65, trials / (trials + 16.0))
+        else:
+            learned = prior
+            weight = 0.0
+
+        score = (prior * (1.0 - weight) + learned * weight) if allowed else min(prior, 0.25)
+        score = max(0.05, min(0.99, score))
+        tier = (
+            "blackout"
+            if not allowed
+            else "peak"
+            if score >= 0.84
+            else "good"
+            if score >= 0.65
+            else "offpeak"
         )
-    }
+        curve.append(
+            {
+                "hour": h,
+                "label": f"{h:02d}:00",
+                "bucket": b,
+                "window": _WINDOW_NAMES.get(b, ""),
+                "score": round(score, 3),
+                "pct": int(round(score * 100)),
+                "prior": round(prior, 3),
+                "learned": round(learned, 3),
+                "trials": trials,
+                "allowed": allowed,
+                "tier": tier,
+            }
+        )
+    return curve
 
+
+def best_posting_windows(account_id: int, limit: int = 3) -> list[dict[str, Any]]:
+    """Top non-overlapping peak attention windows in the account's local timezone."""
+    curve = [h for h in hour_attention_scores(account_id) if h["allowed"]]
+    ranked = sorted(curve, key=lambda h: h["score"], reverse=True)
+    picked: list[dict[str, Any]] = []
+    for item in ranked:
+        if any(abs(item["hour"] - p["hour"]) < 3 for p in picked):
+            continue
+        picked.append(item)
+        if len(picked) >= limit:
+            break
+    return sorted(picked, key=lambda h: h["hour"])
+
+
+def _fits_anti_spam_slot(
+    ts: int,
+    taken: set[int],
+    min_gap_s: int,
+    burst_cap: int,
+    burst_win_s: int,
+) -> bool:
+    """Enforce minimum post spacing and rolling short-window burst cap."""
+    if any(abs(ts - t) < min_gap_s for t in taken):
+        return False
+    near = sorted([t for t in taken if abs(t - ts) <= burst_win_s] + [ts])
+    if len(near) <= burst_cap:
+        return True
+    return not any(
+        near[i + burst_cap] - near[i] < burst_win_s
+        for i in range(len(near) - burst_cap)
+    )
+
+
+def _find_slot_in_hour(
+    date: dt.date,
+    hour: int,
+    tz: ZoneInfo,
+    taken: set[int],
+    earliest_ts: int,
+    min_gap_s: int,
+    burst_cap: int,
+    burst_win_s: int,
+) -> int | None:
+    mins = list(_ORGANIC_MINUTES)
+    random.shuffle(mins)
+    for m in mins:
+        sec = random.randint(4, 49)
+        ts = int(dt.datetime(date.year, date.month, date.day, hour, m, sec, tzinfo=tz).timestamp())
+        if ts <= earliest_ts:
+            continue
+        if _fits_anti_spam_slot(ts, taken, min_gap_s, burst_cap, burst_win_s):
+            return ts
+    return None
+
+
+def next_slots(
+    account_id: int,
+    days: int = 3,
+    per_day: float = 1.5,
+    *,
+    ignore_post_ids: set[int] | None = None,
+) -> list[int]:
+    """Attention-weighted, anti-spam guarded posting timestamps in account timezone."""
+    tz = _account_tz(account_id)
+    rows = q(
+        """SELECT id, scheduled_at FROM posts
+            WHERE account_id=? AND status NOT IN ('published','failed','skipped')""",
+        (account_id,),
+    )
+    skip_ids = ignore_post_ids or set()
+    taken = {int(r["scheduled_at"]) for r in rows if int(r["id"]) not in skip_ids}
+
+    cooldown_until, _ = ratelimit.active_cooldown(account_id, "publish")
     local_now = dt.datetime.now(tz)
+    earliest_ts = max(int(local_now.timestamp()) + 600, cooldown_until + 300)
+
+    curve = {h["hour"]: h["score"] for h in hour_attention_scores(account_id)}
+    burst_max, burst_win_s = ratelimit.BURST_LIMITS.get("publish", (4, 3 * 3600))
+    # Leave a 1-post cushion under burst_max unless high-frequency pacing needs the full ceiling.
+    safe_burst = max(2, burst_max - 1) if per_day <= 12.0 else burst_max
+
+    if per_day <= 4.0:
+        min_gap_s = max(ratelimit.MIN_GAP["publish"], 3 * 3600)
+    elif per_day <= 8.0:
+        min_gap_s = max(ratelimit.MIN_GAP["publish"], 90 * 60)
+    else:
+        min_gap_s = max(ratelimit.MIN_GAP["publish"], 46 * 60)
+
     slots: list[int] = []
     whole, frac = int(per_day), per_day - int(per_day)
 
@@ -320,38 +477,86 @@ def next_slots(account_id: int, days: int = 3, per_day: float = 1.5) -> list[int
         if count <= 0:
             continue
 
-        if count > 8:
-            # High-volume Reels mode (e.g. 10-15/day): evenly partition 06:00 -> 21:00 (15h)
-            # in account timezone with natural jitter, always keeping >= 48 min spacing.
-            day_start = dt.datetime(date.year, date.month, date.day, 6, 0, tzinfo=tz).timestamp()
-            span_s = 15.0 * 3600
-            step_s = span_s / count
-            min_gap_s = max(48 * 60, int(step_s * 0.72))
-            jitter_max = min(240, max(90, int(step_s * 0.08)))
-            cand_timestamps = [
-                int(day_start + (idx + 0.5) * step_s + random.randint(-jitter_max, jitter_max))
-                for idx in range(count)
-            ]
-        else:
-            min_gap_s = 3 * 3600 if per_day <= 5 else max(50 * 60, int(14 * 3600 / max(1, count)))
-            hours = random.sample(CANDIDATE_HOURS, min(count, len(CANDIDATE_HOURS)))
-            cand_timestamps = [
-                int(dt.datetime(
-                    date.year, date.month, date.day, hour,
-                    random.choice((3, 11, 17, 24, 38, 42, 51)), tzinfo=tz,
-                ).timestamp())
-                for hour in sorted(hours)
-            ]
+        ranked_hours = sorted(
+            CANDIDATE_HOURS,
+            key=lambda h: curve.get(h, 0.5) * random.uniform(0.90, 1.10),
+            reverse=True,
+        )
+        day_slots: list[int] = []
+        for hour in ranked_hours:
+            if len(day_slots) >= count:
+                break
+            ts = _find_slot_in_hour(
+                date, hour, tz, taken, earliest_ts, min_gap_s, safe_burst, burst_win_s
+            )
+            if ts is not None:
+                taken.add(ts)
+                day_slots.append(ts)
 
-        for ts in sorted(cand_timestamps):
-            if ts <= int(local_now.timestamp()) + 600:
-                continue
-            if any(abs(ts - t) < min_gap_s for t in taken):
-                continue
-            taken.add(ts)
-            slots.append(ts)
+        # If safe_burst cushion left slots short at extreme frequency, retry up to burst_max.
+        if len(day_slots) < count and safe_burst < burst_max:
+            for hour in ranked_hours:
+                if len(day_slots) >= count:
+                    break
+                ts = _find_slot_in_hour(
+                    date, hour, tz, taken, earliest_ts, min_gap_s, burst_max, burst_win_s
+                )
+                if ts is not None:
+                    taken.add(ts)
+                    day_slots.append(ts)
+
+        slots.extend(sorted(day_slots))
 
     return sorted(slots)
+
+
+def rebalance_schedule(account_id: int) -> dict[str, Any]:
+    """Realign upcoming queued posts onto peak attention windows and safe spacing."""
+    cutoff = now() + 2700  # keep posts starting within 45 minutes locked
+    rows = q(
+        """SELECT id, scheduled_at FROM posts
+            WHERE account_id=?
+              AND status IN ('planned','ready','awaiting_approval','approved')
+              AND scheduled_at > ?
+            ORDER BY scheduled_at ASC, id ASC""",
+        (account_id, cutoff),
+    )
+    if not rows:
+        return {"rebalanced": 0, "windows": best_posting_windows(account_id)}
+
+    acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
+    per_day = float(acct["posts_per_day"] if acct else 1.5)
+    target = len(rows)
+    days = max(3, int(target / max(1.0, per_day)) + 4)
+    ignore_ids = {int(r["id"]) for r in rows}
+    slots = next_slots(
+        account_id, days=days, per_day=max(per_day, 2.0), ignore_post_ids=ignore_ids
+    )
+    if len(slots) < target:
+        slots = next_slots(
+            account_id, days=days + 10, per_day=max(per_day, 4.0), ignore_post_ids=ignore_ids
+        )
+
+    tz = _account_tz(account_id)
+    moved = 0
+    for row, slot in zip(rows, slots):
+        if int(row["scheduled_at"]) != int(slot):
+            ex("UPDATE posts SET scheduled_at=? WHERE id=?", (int(slot), int(row["id"])))
+            moved += 1
+
+    log_event(
+        f"brain aligned {moved} queued post(s) onto peak attention hours",
+        scope="strategy",
+        account_id=account_id,
+    )
+    return {
+        "rebalanced": moved,
+        "total_checked": target,
+        "first_slot": slots[0] if slots else 0,
+        "last_slot": slots[min(target, len(slots)) - 1] if slots else 0,
+        "timezone": str(tz),
+        "windows": best_posting_windows(account_id),
+    }
 
 
 def active_topics(account_id: int) -> list[str]:
@@ -852,13 +1057,14 @@ def plan_ahead(account_id: int, brand: Brand, days: int = 3,
     if already >= target:
         return 0
 
+    tz = _account_tz(account_id)
     topics = active_topics(account_id)
     created = 0
     for slot in next_slots(account_id, days=days, per_day=rate):
         if already + created >= target:
             break
         bucket = hour_bucket(
-            dt.datetime.fromtimestamp(slot).hour
+            dt.datetime.fromtimestamp(slot, tz=tz).hour
         )
         fmts = allowed_formats(account_id)
         arm = sample_arm(account_id, topics, fmts, bucket)
@@ -896,6 +1102,7 @@ def generate_batch(
     topics = active_topics(account_id) or ["nutrition"]
     slots = next_slots(account_id, days=max(span_days + 5, 10), per_day=slot_rate)
 
+    tz = _account_tz(account_id)
     post_ids: list[int] = []
     formats_created: dict[str, int] = {}
     attempts = 0
@@ -903,7 +1110,7 @@ def generate_batch(
         if len(post_ids) >= target or attempts >= target * 3:
             break
         attempts += 1
-        bucket = hour_bucket(dt.datetime.fromtimestamp(slot).hour)
+        bucket = hour_bucket(dt.datetime.fromtimestamp(slot, tz=tz).hour)
         if mode == "carousel":
             fmts = ["carousel"]
         elif mode == "mixed":

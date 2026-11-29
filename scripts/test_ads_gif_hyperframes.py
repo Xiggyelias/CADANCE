@@ -362,6 +362,29 @@ def main() -> int:
     check("POST /api/accounts/{aid}/sync-catalog wires links and DM triggers",
           r_cat.status_code == 200 and r_cat.json().get("ok") is True)
 
+    # ── 11. Studio Observatory, Timing Brain & Anti-Spam Shield APIs ────────
+    r_st = client_http.get(f"/api/accounts/{aid}/studio")
+    st_json = r_st.json()
+    check("GET /api/accounts/{aid}/studio returns brain, shield, and showcase",
+          r_st.status_code == 200
+          and len(st_json.get("brain", {}).get("hours", [])) == 24
+          and len(st_json.get("brain", {}).get("best_windows", [])) >= 1
+          and st_json.get("shield", {}).get("status") in ("healthy", "caution")
+          and len(st_json.get("pipeline", {}).get("showcase", [])) >= 1,
+          f"keys={list(st_json.keys())}")
+
+    r_opt = client_http.post(f"/api/accounts/{aid}/brain/optimize-times", json={})
+    check("POST /api/accounts/{aid}/brain/optimize-times rebalances slots cleanly",
+          r_opt.status_code == 200 and r_opt.json().get("ok") is True)
+
+    from cadence.instagram import ratelimit as _rl  # noqa: E402
+    _rl.trigger_cooldown(aid, "publish", "Too many requests", minutes=30)
+    check("/studio reports cooldown state when shield pauses publishing",
+          client_http.get(f"/api/accounts/{aid}/studio").json().get("shield", {}).get("status") == "cooldown")
+    r_clr = client_http.post(f"/api/accounts/{aid}/shield/clear", json={})
+    check("POST /api/accounts/{aid}/shield/clear resets cooldown back to healthy",
+          r_clr.status_code == 200 and r_clr.json().get("shield", {}).get("status") in ("healthy", "caution"))
+
     print(f"\nAds/GIF/HyperFrames checks: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

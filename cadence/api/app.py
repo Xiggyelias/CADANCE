@@ -11,6 +11,7 @@ Route groups:
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -36,9 +37,8 @@ from ..db import (
 )
 from ..funnel import links as flinks
 from ..growth import dm, engage
-from ..instagram import effective_capabilities, for_account, invalidate
+from ..instagram import effective_capabilities, for_account, invalidate, ratelimit
 from ..instagram.base import AuthError
-from ..instagram.ratelimit import usage
 from ..pipeline import brand_for, publish_post, render_post
 
 app = FastAPI(title="Cadence", docs_url=None, redoc_url=None, openapi_url=None)
@@ -400,6 +400,19 @@ def api_overview(_: bool = Auth) -> Any:
             """SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='published'
                 AND published_at > ?""", (aid, now() - 7 * 86400),
         )
+        rendered_ready = q1(
+            """SELECT COUNT(*) n FROM posts WHERE account_id=?
+                AND status IN ('ready','awaiting_approval','approved')
+                AND media_json IS NOT NULL AND media_json != '' AND media_json != '[]'""",
+            (aid,),
+        )
+        next_pub = q1(
+            """SELECT MIN(scheduled_at) t FROM posts WHERE account_id=?
+                AND status IN ('planned','rendering','ready','awaiting_approval','approved')
+                AND scheduled_at > 0""",
+            (aid,),
+        )
+        shield = ratelimit.health_status(aid)
         followers = int(latest["followers"]) if latest else 0
         expires = int(a.get("token_expires_at") or 0)
         token_days = round((expires - now()) / 86400) if expires else None
@@ -413,6 +426,14 @@ def api_overview(_: bool = Auth) -> Any:
             "queued": int(queued["n"]) if queued else 0,
             "awaiting_approval": int(pending["n"]) if pending else 0,
             "published_7d": int(published_7d["n"]) if published_7d else 0,
+            "rendered_ready": int(rendered_ready["n"]) if rendered_ready else 0,
+            "next_publish_at": int(next_pub["t"] or 0) if next_pub else 0,
+            "shield": {
+                "status": shield["status"],
+                "cooldown_until": shield["cooldown_until"],
+                "publish_burst": shield["publish_3h"],
+                "publish_day": shield["publish_24h"],
+            },
             "library": atomizer.library_stats(aid),
             "revenue": flinks.revenue_summary(aid),
             "capabilities": effective_capabilities(a),
@@ -940,8 +961,164 @@ def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
         "format_mix": strategy.current_format_mix(account_id),
         "revenue": flinks.revenue_summary(account_id, days),
         "top_posts": flinks.top_earning_posts(account_id),
-        "rate_limits": usage(account_id),
+        "rate_limits": ratelimit.usage(account_id),
     }
+
+
+def _hydrate_studio_post(row: Any, tz: Any, curve_map: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    post = dict(row)
+    post["hashtags"] = jload(post.pop("hashtags_json", ""), [])
+    post["slides"] = jload(post.pop("slides_json", ""), [])
+    post["audio"] = jload(post.pop("audio_json", ""), {})
+    media = jload(post.pop("media_json", ""), [])
+    post["media"] = [f"/m/{pathlib.Path(m).name}" for m in media]
+    gp = str(post.get("gif_path") or "")
+    post["gif_url"] = f"/m/{pathlib.Path(gp).name}" if gp else ""
+    sched = int(post.get("scheduled_at") or 0)
+    if sched > 0:
+        local_dt = dt.datetime.fromtimestamp(sched, tz=tz)
+        h = local_dt.hour
+        slot_info = curve_map.get(h, {})
+        post["local_hour"] = h
+        post["local_time"] = local_dt.strftime("%H:%M")
+        post["local_day"] = local_dt.strftime("%a %b %d")
+        post["slot_pct"] = int(slot_info.get("pct", 70))
+        post["slot_tier"] = str(slot_info.get("tier", "good"))
+        post["slot_window"] = str(slot_info.get("window", ""))
+    else:
+        post["local_hour"] = None
+        post["local_time"] = ""
+        post["local_day"] = ""
+        post["slot_pct"] = 0
+        post["slot_tier"] = "offpeak"
+        post["slot_window"] = ""
+    return post
+
+
+@app.get("/api/accounts/{account_id}/studio")
+def api_studio(account_id: int, _: bool = Auth) -> Any:
+    acct = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not acct:
+        raise HTTPException(404, "no such account")
+
+    tz = strategy._account_tz(account_id)
+    hours = strategy.hour_attention_scores(account_id)
+    curve_map = {int(h["hour"]): h for h in hours}
+
+    # Count upcoming scheduled posts pinned on each local hour (next 48h + active queue)
+    sched_rows = q(
+        """SELECT id, title, format, status, scheduled_at
+             FROM posts
+            WHERE account_id=?
+              AND status IN ('planned','rendering','ready','awaiting_approval','approved','publishing')
+            ORDER BY scheduled_at ASC LIMIT 40""",
+        (account_id,),
+    )
+    pinned_by_hour: dict[int, list[dict[str, Any]]] = {h: [] for h in range(24)}
+    for r in sched_rows:
+        ts = int(r["scheduled_at"] or 0)
+        if ts <= 0:
+            continue
+        ldt = dt.datetime.fromtimestamp(ts, tz=tz)
+        pinned_by_hour[ldt.hour].append({
+            "id": int(r["id"]),
+            "title": r["title"],
+            "format": r["format"],
+            "status": r["status"],
+            "time": ldt.strftime("%H:%M"),
+            "day": ldt.strftime("%b %d"),
+        })
+    for h in hours:
+        h["pinned"] = pinned_by_hour.get(int(h["hour"]), [])
+
+    counts_rows = q(
+        "SELECT status, COUNT(*) n FROM posts WHERE account_id=? GROUP BY status",
+        (account_id,),
+    )
+    counts = {str(r["status"]): int(r["n"]) for r in counts_rows}
+
+    rendered_rows = q(
+        """SELECT * FROM posts
+            WHERE account_id=? AND status IN ('ready','awaiting_approval','approved','published')
+              AND media_json IS NOT NULL AND media_json != '' AND media_json != '[]'
+            ORDER BY CASE WHEN status='published' THEN 1 ELSE 0 END ASC,
+                     scheduled_at ASC LIMIT 12""",
+        (account_id,),
+    )
+    upcoming_rows = q(
+        """SELECT * FROM posts
+            WHERE account_id=? AND status IN ('planned','rendering','publishing')
+            ORDER BY scheduled_at ASC LIMIT 8""",
+        (account_id,),
+    )
+    seen_ids: set[int] = set()
+    showcase: list[dict[str, Any]] = []
+    for row in list(rendered_rows) + list(upcoming_rows):
+        pid = int(row["id"])
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        showcase.append(_hydrate_studio_post(row, tz, curve_map))
+
+    trials_row = q1("SELECT COALESCE(SUM(trials),0) t FROM arms WHERE account_id=?", (account_id,))
+    total_trials = int(trials_row["t"] or 0) if trials_row else 0
+    confidence = (
+        "Locked In" if total_trials >= 25 else "Exploring" if total_trials >= 5 else "Warming Up"
+    )
+
+    raw_events = rows_to_dicts(q("SELECT * FROM events ORDER BY id DESC LIMIT 60"))
+    events: list[dict[str, Any]] = []
+    for e in raw_events:
+        d = jload(e["data"], {})
+        if isinstance(d, dict) and d.get("account_id") not in (None, account_id):
+            continue
+        e["data"] = d
+        events.append(e)
+        if len(events) >= 25:
+            break
+
+    sched_status = scheduler.status()
+    return {
+        "account": {k: acct[k] for k in ("id", "handle", "display_name", "timezone", "posts_per_day", "autopilot", "status")},
+        "timezone": str(tz),
+        "brain": {
+            "hours": hours,
+            "best_windows": strategy.best_posting_windows(account_id, limit=3),
+            "top_arms": strategy.leaderboard(account_id, limit=8),
+            "format_mix": strategy.current_format_mix(account_id),
+            "total_trials": total_trials,
+            "confidence": confidence,
+        },
+        "shield": ratelimit.health_status(account_id),
+        "pipeline": {
+            "counts": counts,
+            "showcase": showcase,
+            "next_runs": sched_status.get("next_runs", {}),
+            "running": sched_status.get("running", False),
+            "events": events,
+        },
+    }
+
+
+@app.post("/api/accounts/{account_id}/brain/optimize-times")
+def api_optimize_times(account_id: int, _: bool = Auth) -> Any:
+    if not q1("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+        raise HTTPException(404, "no such account")
+    return {"ok": True, **strategy.rebalance_schedule(account_id)}
+
+
+@app.post("/api/accounts/{account_id}/shield/clear")
+def api_clear_shield(account_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
+    if not q1("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+        raise HTTPException(404, "no such account")
+    kind = str((payload or {}).get("kind") or "").strip()
+    ratelimit.clear_cooldown(account_id, kind=kind)
+    log_event(
+        f"anti-spam cooldown cleared{' for ' + kind if kind else ''}",
+        scope="ratelimit",
+        account_id=account_id,
+    )
+    return {"ok": True, "shield": ratelimit.health_status(account_id)}
 
 
 # ── system ──────────────────────────────────────────────────────────────────
