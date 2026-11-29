@@ -1,0 +1,110 @@
+"""Memory guard.
+
+On a 1 GB VPS the thing that kills a scheduler is not steady-state usage, it
+is a spike — a reel render and a feed backfill landing in the same minute, the
+OOM killer picking the Python process, and the queue silently stopping.
+
+So: before any expensive job, ask whether there is headroom. If not, defer it
+to the next tick rather than risk the process. Deferral is always safe here —
+every job is idempotent and the queue is in SQLite, not in memory.
+"""
+from __future__ import annotations
+
+import gc
+import os
+import threading
+from typing import Any
+
+from .config import settings
+from .db import log_event
+
+_lock = threading.Lock()
+_warned_at = 0.0
+
+
+def rss_mb() -> float:
+    try:
+        import psutil
+
+        return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+    except Exception:
+        try:
+            with open("/proc/self/statm") as fh:
+                pages = int(fh.read().split()[1])
+            return pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+        except Exception:
+            return 0.0
+
+
+def system_memory() -> dict[str, float]:
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        return {
+            "total_mb": round(vm.total / 1048576, 1),
+            "available_mb": round(vm.available / 1048576, 1),
+            "percent": vm.percent,
+            "swap_total_mb": round(sw.total / 1048576, 1),
+            "swap_used_mb": round(sw.used / 1048576, 1),
+        }
+    except Exception:
+        return {}
+
+
+def headroom_ok(need_mb: int = 60) -> bool:
+    """Is it safe to start a job that may allocate `need_mb`?"""
+    global _warned_at
+    ceiling = settings().max_rss_mb
+    current = rss_mb()
+
+    if current + need_mb > ceiling:
+        gc.collect()
+        current = rss_mb()
+        if current + need_mb > ceiling:
+            import time
+
+            if time.time() - _warned_at > 300:
+                _warned_at = time.time()
+                log_event(
+                    f"deferring work: RSS {current:.0f} MB + {need_mb} MB would pass "
+                    f"the {ceiling} MB ceiling",
+                    level="warn", scope="memory",
+                )
+            return False
+
+    sysmem = system_memory()
+    if sysmem and sysmem.get("available_mb", 10_000) < need_mb * 1.5:
+        log_event(
+            f"deferring work: only {sysmem['available_mb']:.0f} MB free on the host",
+            level="warn", scope="memory",
+        )
+        return False
+
+    return True
+
+
+def reclaim() -> float:
+    """Drop caches we can rebuild, then collect. Returns MB freed."""
+    before = rss_mb()
+    with _lock:
+        try:
+            from .content import brand
+
+            brand._font_cache.clear()
+        except Exception:
+            pass
+        gc.collect()
+    freed = before - rss_mb()
+    if freed > 1:
+        log_event(f"reclaimed {freed:.1f} MB", scope="memory")
+    return freed
+
+
+def snapshot() -> dict[str, Any]:
+    return {
+        "rss_mb": round(rss_mb(), 1),
+        "ceiling_mb": settings().max_rss_mb,
+        "system": system_memory(),
+    }

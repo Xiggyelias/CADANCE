@@ -1,0 +1,15 @@
+{
+  "_comment": "Describe every local music file here. See README.md. Cadence refuses any track without a 'licence' field — if you can't say why you may use it, it doesn't get published. Delete the example below once you add real files.",
+  "tracks": [
+    {
+      "file": "example-replace-me.mp3",
+      "title": "Example Track",
+      "artist": "Example Artist",
+      "licence": "CC0",
+      "source": "https://pixabay.com/music/",
+      "attribution": "",
+      "topics": ["wellbeing", "skincare", "energy"],
+      "volume": 70
+    }
+  ]
+}

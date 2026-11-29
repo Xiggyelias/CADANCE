@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""End-to-end smoke test. No network, no Instagram, no API keys.
+
+    python scripts/smoke_test.py
+
+Runs against a throwaway database in the system temp directory, so it never
+touches your real data. Exercises the parts that are easy to break and hard to
+notice: claim scrubbing, attribution, keyword matching, the reward function,
+and the retry routing between pipeline stages.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import random
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+for _stream in (sys.stdout, sys.stderr):     # Windows consoles default to cp1252
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except (AttributeError, ValueError):
+        pass
+
+# Point at a scratch database BEFORE anything imports settings.
+_tmp = pathlib.Path(tempfile.mkdtemp(prefix="cadence-smoke-"))
+os.environ["CADENCE_DB_PATH"] = str(_tmp / "test.db")
+os.environ["CADENCE_MEDIA_DIR"] = str(_tmp / "media")
+os.environ["CADENCE_DRY_RUN"] = "true"
+os.environ["CADENCE_LLM_PROVIDER"] = "offline"
+os.environ["CADENCE_SECRET_KEY"] = "smoke-test-key-not-a-real-secret"
+os.environ["CADENCE_PUBLIC_URL"] = "https://example.test"
+
+PASS, FAIL = 0, 0
+FAILURES: list[str] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if condition:
+        PASS += 1
+        print(f"  ok    {name}")
+    else:
+        FAIL += 1
+        FAILURES.append(f"{name} — {detail}" if detail else name)
+        print(f"  FAIL  {name}  {detail}")
+
+
+def section(title: str) -> None:
+    print(f"\n{title}")
+
+
+# ── setup ───────────────────────────────────────────────────────────────────
+from cadence.config import decrypt, encrypt, settings            # noqa: E402
+from cadence.content import atomizer, captions, hashtags, ingest, strategy  # noqa: E402
+from cadence.content.brand import Brand, PALETTES                # noqa: E402
+from cadence.db import ex, init_db, jdump, now, q, q1            # noqa: E402
+from cadence.funnel import links as flinks                       # noqa: E402
+from cadence.growth import dm, engage                            # noqa: E402
+from cadence.instagram import for_account                        # noqa: E402
+from cadence.instagram.base import MediaSpec                     # noqa: E402
+from cadence.instagram.ratelimit import check as rl_check, record  # noqa: E402
+
+init_db()
+
+ARTICLE = """
+How to Build a Simple Nighttime Skincare Routine
+
+A good evening routine does not need ten steps. Wash your face with a gentle,
+fragrance-free cleanser to remove the day without stripping the barrier.
+Apply moisturizer to damp skin, because a humectant needs water to hold onto.
+Most people make the mistake of over-exfoliating, which damages the barrier
+they are trying to repair. Contrary to what many believe, a tingling sensation
+is not a sign that a product is working.
+Aim for 7 to 9 hours of sleep, since skin repair happens overnight.
+
+How long does it take for a damaged skin barrier to heal?
+Most barriers recover within two to four weeks of consistent gentle care,
+though individual timelines vary quite a lot.
+
+As an Amazon Associate, this blog earns from qualifying purchases.
+Look for: durable ceramic material, adjustable settings, and clear markings.
+Educational content, not medical advice.
+"""
+
+section("Ingest & atomiser")
+
+check("feed URL normalisation (blogspot)",
+      ingest.normalise_feed_url("balancebodyblueprint.blogspot.com")
+      == "https://balancebodyblueprint.blogspot.com/feeds/posts/default?alt=rss")
+
+topic = ingest.classify_topic(ARTICLE)
+check("topic classification", topic == "skincare", f"got {topic!r}")
+
+offers = ingest.extract_offers(
+    'Grab <a href="https://selar.com/abc123">Clear Skin Reset</a> for $12.99 today. '
+    'Also see <a href="https://selar.com/m/store">See all guides</a>.'
+)
+check("offer detection", len(offers) == 2, f"got {len(offers)}")
+product = next((o for o in offers if "abc123" in o["url"]), None)
+check("product price parsed", product and product["price"] == 12.99,
+      str(product.get("price") if product else None))
+storefront = next((o for o in offers if "/m/" in o["url"]), None)
+check("storefront classified separately",
+      storefront and storefront["kind"] == "storefront")
+
+account_id = ex(
+    """INSERT INTO accounts(handle,display_name,adapter,timezone,posts_per_day,
+           brand_json,status,created_at)
+       VALUES('smoketest','Smoke Test','mock','UTC',1.5,?,'active',?)""",
+    (jdump(Brand(name="Smoke Test", handle="smoketest").to_json()), now()),
+)
+source_id = ex(
+    "INSERT INTO sources(account_id,kind,url,label,active) VALUES(?,'rss','https://x.test/feed','t',1)",
+    (account_id,),
+)
+article_id = ex(
+    """INSERT INTO articles(source_id,guid,url,title,published_at,text,excerpt,
+           topic,word_count,fetched_at)
+       VALUES(?,'g1','https://x.test/1','How to Build a Simple Nighttime Skincare Routine',
+              ?,?,'',?,?,?)""",
+    (source_id, now(), ARTICLE, "skincare", len(ARTICLE.split()), now()),
+)
+
+made = atomizer.atomise_article(
+    dict(q1("SELECT * FROM articles WHERE id=?", (article_id,))), account_id
+)
+check("atomiser produced atoms", made >= 5, f"got {made}")
+
+kinds = {r["kind"] for r in q("SELECT DISTINCT kind FROM atoms WHERE account_id=?", (account_id,))}
+check("found tips", "tip" in kinds, str(kinds))
+check("found a myth", "myth" in kinds, str(kinds))
+check("found a mistake", "mistake" in kinds, str(kinds))
+check("found an FAQ", "faq" in kinds, str(kinds))
+
+texts = [r["text"] for r in q("SELECT text FROM atoms WHERE account_id=?", (account_id,))]
+check("affiliate disclosure filtered out",
+      not any("Amazon Associate" in t for t in texts))
+check("product-spec filler filtered out",
+      not any(t.lower().startswith("look for") for t in texts))
+check("disclaimer filtered out",
+      not any("not medical advice" in t.lower() for t in texts))
+
+faq = q1("SELECT * FROM atoms WHERE account_id=? AND kind='faq'", (account_id,))
+check("FAQ carries its answer", bool(faq and faq["support"]),
+      "support was empty")
+
+section("Sensitive-subject guard")
+
+check("addiction in the title is held",
+      ingest.is_sensitive("general wellness body text", title="Sex Addiction"))
+check("addiction via a label is held",
+      ingest.is_sensitive("body text", labels=["Addiction"], title="Breaking Free"))
+check("eating disorder in the title is held",
+      ingest.is_sensitive("body", title="Recovering from an Eating Disorder"))
+check("passing mention does NOT trip the filter",
+      not ingest.is_sensitive(
+          "Binge eating is one pattern people notice. Eat regular meals instead.",
+          title="How to Eat Healthy Without Giving Up Your Favourite Foods"),
+      "healthy-eating article was wrongly held")
+check("two body markers do trip it",
+      ingest.is_sensitive(
+          "Relapse is common in recovery. Substance abuse support helps.",
+          title="A Note on Recovery"))
+check("sensitive classification wins over topic",
+      ingest.classify_topic("skincare routine moisturizer cleanser",
+                            title="Plastic Surgery Addiction") == "sensitive")
+
+sens_article = ex(
+    """INSERT INTO articles(source_id,guid,url,title,published_at,text,excerpt,
+           topic,word_count,fetched_at)
+       VALUES(?,'gs','https://x.test/s','Sex Addiction',?,?,'','sensitive',200,?)""",
+    (source_id, now(), ARTICLE + " addiction recovery support", now()),
+)
+check("sensitive article is never atomised",
+      atomizer.atomise_article(
+          dict(q1("SELECT * FROM articles WHERE id=?", (sens_article,))), account_id) == 0)
+check("sensitive topic never offered to the planner",
+      "sensitive" not in strategy.active_topics(account_id),
+      str(strategy.active_topics(account_id)))
+
+section("Coherence")
+
+other_article = ex(
+    """INSERT INTO articles(source_id,guid,url,title,published_at,text,excerpt,
+           topic,word_count,fetched_at)
+       VALUES(?,'g2','https://x.test/2','Unrelated Fitness Post',?,
+              'Warm up before you train. Keep your core tight and braced throughout.',
+              '','skincare',12,?)""",
+    (source_id, now(), now()),
+)
+ex("""INSERT INTO atoms(article_id,account_id,kind,text,support,topic,quality,
+         fingerprint,created_at)
+      VALUES(?,?,'tip','Warm up properly before every single training session you do.',
+             '','skincare',0.9,'unrelatedfp',?)""",
+   (other_article, account_id, now()))
+
+picked = atomizer.pick_atoms(account_id, count=5, article_id=article_id)
+check("same-article selection stays in article",
+      all(p["article_id"] == article_id for p in picked),
+      f"{[p['article_id'] for p in picked]}")
+
+section("Captions")
+
+clean, changed = captions.scrub_claims(
+    "This miracle routine will cure your acne overnight, guaranteed."
+)
+check("health claims softened", "cure" not in clean.lower()
+      and "guaranteed" not in clean.lower() and "miracle" not in clean.lower(), clean)
+check("scrub reports what it changed", len(changed) >= 3, str(changed))
+
+copy = captions.compose_offline(
+    brand=Brand(name="Smoke", handle="smoketest"),
+    topic="skincare", hook_style="question",
+    headline="How to Build a Simple Nighttime Skincare Routine",
+    points=["Cleanse gently", "Moisturise on damp skin",
+            "How long does a barrier take to heal?"],
+    cta_keyword="RESET", seed=7,
+)
+check("caption generated", len(copy["caption"]) > 120)
+check("caption within Instagram's limit", len(copy["caption"]) <= 2200,
+      str(len(copy["caption"])))
+check("hook fits the pre-'more' window", len(copy["hook"]) <= 125,
+      str(len(copy["hook"])))
+check("CTA keyword present", "RESET" in copy["caption"])
+check("disclaimer present", "not medical advice" in copy["caption"].lower())
+check("no stray '?.'", "?." not in copy["caption"], copy["caption"])
+check("has a send prompt",
+      any(w in copy["caption"].lower() for w in ("send", "tag", "share", "save")))
+
+hooked = captions.build_hook("question", subject="Morning vs Evening Workouts",
+                             topic="fitness")
+check("title casing preserved in hook", "morning vs" not in hooked, hooked)
+
+section("Hashtags")
+
+tags = hashtags.select("skincare", count=5, seed=3)
+check("hashtag count", len(tags) == 5, str(tags))
+check("hashtags formatted", all(t.startswith("#") for t in tags))
+dirty = hashtags.sanitize(["#skincare", "#followforfollow", "#l4l", "#skincare", "#gentle"])
+check("engagement-bait hashtags stripped",
+      dirty == ["#skincare", "#gentle"], str(dirty))
+
+section("Brand & palettes")
+
+check("palettes load", len(PALETTES) >= 4)
+b = Brand(name="x", handle="y", palette="auto")
+check("auto palette maps topic → palette",
+      b.palette_for("skincare").name == "clay", b.palette_for("skincare").name)
+b2 = Brand(name="x", handle="y", palette="slate")
+check("explicit palette wins", b2.palette_for("skincare").name == "slate")
+
+section("Secrets")
+
+secret = "EAAG-super-secret-token"
+check("encrypt/decrypt round-trips", decrypt(encrypt(secret)) == secret)
+check("ciphertext is not the plaintext", encrypt(secret) != secret)
+check("garbage decrypts to empty, not a crash", decrypt("not-valid-ciphertext") == "")
+
+section("Links & attribution")
+
+link = flinks.create_link(account_id, "https://selar.com/abc123",
+                          label="Clear Skin Reset", product="Clear Skin Reset",
+                          price=12.99, in_bio=True)
+check("link created", bool(link["slug"]))
+check("short url uses public url",
+      link["url"].startswith("https://example.test/l/"), link["url"])
+
+hit = flinks.record_click(link["slug"], ip="203.0.113.7", ua="smoke/1.0")
+check("click recorded", hit is not None)
+check("utm appended to destination", "utm_source=instagram" in hit["destination"],
+      hit["destination"])
+flinks.record_click(link["slug"], ip="203.0.113.7", ua="smoke/1.0")
+clicks = q1("SELECT COUNT(*) n FROM clicks WHERE link_id=?", (link["id"],))
+check("duplicate click de-duplicated", int(clicks["n"]) == 1, str(clicks["n"]))
+
+conv = flinks.record_conversion(account_id, value=12.99, product="Clear Skin Reset",
+                                external_ref="order-1", slug=link["slug"])
+check("conversion attributed to the link", conv["link_id"] == link["id"])
+again = flinks.record_conversion(account_id, value=12.99, product="Clear Skin Reset",
+                                 external_ref="order-1")
+check("duplicate sale ignored on ref", again.get("duplicate") is True)
+
+fallback = flinks.record_conversion(account_id, value=12.99,
+                                    product="Clear Skin Reset", external_ref="order-2")
+check("fallback attribution via recent click", fallback["link_id"] == link["id"])
+
+summary = flinks.revenue_summary(account_id)
+check("revenue summed", summary["revenue"] == 25.98, str(summary["revenue"]))
+
+token = flinks.conversion_token(account_id)
+check("conversion token resolves back", flinks.account_for_token(token) == account_id)
+check("wrong token rejected", flinks.account_for_token("deadbeef" * 3) is None)
+
+section("Comment-to-DM funnel")
+
+rule_id = dm.create_rule(account_id, "RESET", reply_text="Here you go: link",
+                         link_id=link["id"])
+check("rule created", rule_id > 0)
+check("exact keyword matches", dm._matches("RESET", "RESET please"))
+check("case-insensitive match", dm._matches("RESET", "reset"))
+check("punctuation tolerated", dm._matches("RESET", "RESET!"))
+check("substring does NOT match", not dm._matches("RESET", "resetting my routine"))
+check("word inside another word does NOT match",
+      not dm._matches("PLAN", "planning ahead"))
+
+account_row = dict(q1("SELECT * FROM accounts WHERE id=?", (account_id,)))
+adapter = for_account(account_row)
+status = dm.process_comment(
+    account_row, {"ig_comment": "c_1", "text": "RESET", "from_user": "someone"}, adapter)
+check("DM sent on keyword", status == "sent", status)
+status2 = dm.process_comment(
+    account_row, {"ig_comment": "c_1", "text": "RESET", "from_user": "someone"}, adapter)
+check("same comment never DM'd twice", status2 == "skipped_dupe", status2)
+status3 = dm.process_comment(
+    account_row, {"ig_comment": "c_2", "text": "nice post", "from_user": "x"}, adapter)
+check("non-matching comment ignored", status3 == "no_match", status3)
+
+section("Comment triage")
+
+check("medical question flagged",
+      engage.classify("I have PCOS, should I stop taking my medication?") == "medical")
+check("another medical phrasing flagged",
+      engage.classify("is this safe for me while pregnant?") == "medical")
+check("spam detected", engage.classify("DM me for cheap followers") == "spam")
+check("praise detected", engage.classify("Love this, so helpful") == "praise")
+check("question detected", engage.classify("How often should I exfoliate?") == "question")
+
+brand = Brand(name="x", handle="y")
+_text, action = engage.draft_reply(
+    {"text": "I have a rash, what should I do?", "intent": "medical", "post_id": 0}, brand)
+check("medical questions are never auto-answered", action == "flag", action)
+_text, action = engage.draft_reply({"text": "Love this!", "intent": "praise", "post_id": 0}, brand)
+check("praise gets a reply", action == "send", action)
+
+section("Rate limiting")
+
+ok, _ = rl_check(account_id, "publish")
+check("publish allowed initially", ok)
+record(account_id, "publish", ok=True)
+ok2, reason = rl_check(account_id, "publish")
+check("minimum gap enforced after publishing", not ok2, reason)
+
+section("Strategy & learner")
+
+arm_id = strategy.ensure_arm(account_id, "skincare", "reel", "question", 3)
+check("arm created", arm_id > 0)
+check("arm lookup is idempotent",
+      strategy.ensure_arm(account_id, "skincare", "reel", "question", 3) == arm_id)
+
+post_id = ex(
+    """INSERT INTO posts(account_id,arm_id,format,topic,hook_style,title,caption,
+           status,scheduled_at,published_at,created_at)
+       VALUES(?,?,'reel','skincare','question','t','c','published',?,?,?)""",
+    (account_id, arm_id, now() - 86400, now() - 86400, now() - 86400),
+)
+check("reward is None without metrics", strategy.reward_for_post(post_id) is None)
+
+ex("""INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,comments,
+         saves,shares,plays,watch_s,follows,profile_taps,replays)
+      VALUES(?,?,1000,1400,70,12,25,12,1500,12.0,6,90,500)""", (post_id, now()))
+reward = strategy.reward_for_post(post_id)
+check("strong post scores high", reward is not None and reward > 0.75,
+      f"{reward:.3f}" if reward else "None")
+
+weak = ex(
+    """INSERT INTO posts(account_id,arm_id,format,topic,hook_style,title,caption,
+           status,scheduled_at,published_at,created_at)
+       VALUES(?,?,'reel','skincare','plain','t','c','published',?,?,?)""",
+    (account_id, arm_id, now() - 86400, now() - 86400, now() - 86400),
+)
+ex("""INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,comments,
+         saves,shares,plays,watch_s,follows,profile_taps,replays)
+      VALUES(?,?,1000,1100,5,0,1,0,1000,1.0,0,4,0)""", (weak, now()))
+weak_reward = strategy.reward_for_post(weak)
+check("weak post scores low", weak_reward is not None and weak_reward < 0.25,
+      f"{weak_reward:.3f}" if weak_reward else "None")
+check("strong beats weak", (reward or 0) > (weak_reward or 1))
+
+# Replays are the payoff for seamless looping, so they must move the reward.
+no_loop = ex(
+    """INSERT INTO posts(account_id,arm_id,format,topic,hook_style,title,caption,
+           status,scheduled_at,published_at,created_at)
+       VALUES(?,?,'reel','skincare','question','t','c','published',?,?,?)""",
+    (account_id, arm_id, now() - 86400, now() - 86400, now() - 86400),
+)
+ex("""INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,comments,
+         saves,shares,plays,watch_s,follows,profile_taps,replays)
+      VALUES(?,?,1000,1400,70,12,25,12,1000,12.0,6,90,0)""", (no_loop, now()))
+no_loop_reward = strategy.reward_for_post(no_loop)
+check("replays increase the reward", (reward or 0) > (no_loop_reward or 0),
+      f"looped={reward:.3f} vs flat={no_loop_reward:.3f}"
+      if reward and no_loop_reward else "None")
+check("reward weights still sum to 1",
+      abs(sum(strategy.WEIGHTS.values()) - 1.0) < 1e-9,
+      str(sum(strategy.WEIGHTS.values())))
+
+before = q1("SELECT alpha, beta, trials FROM arms WHERE id=?", (arm_id,))
+strategy.update_arm(arm_id, 0.9, revenue=12.99)
+after = q1("SELECT alpha, beta, trials, revenue FROM arms WHERE id=?", (arm_id,))
+check("posterior moved toward success", after["alpha"] > before["alpha"])
+check("trial counted", after["trials"] == before["trials"] + 1)
+check("revenue tracked on the arm", after["revenue"] == 12.99)
+
+mix = strategy.current_format_mix(account_id)
+check("format mix sums to 1", abs(sum(mix.values()) - 1.0) < 0.001, str(mix))
+allowed = strategy.allowed_formats(account_id)
+check("starved formats prioritised", "carousel" in allowed, str(allowed))
+
+check("'general' dropped when real topics exist",
+      strategy.active_topics(account_id) == ["skincare"],
+      str(strategy.active_topics(account_id)))
+
+check("hour bucketing", strategy.hour_bucket(7) == 1 and strategy.hour_bucket(20) == 5)
+
+section("Audio")
+
+from cadence.content import audio as audio_mod   # noqa: E402
+
+tracks = adapter.search_audio("", audio_type="music", limit=6)
+check("adapter returns audio tracks", len(tracks) > 0, str(len(tracks)))
+check("tracks carry an id", all(t.audio_id for t in tracks))
+
+cached = audio_mod.refresh_trending(account_row, adapter, force=True)
+check("trending cached", cached > 0, str(cached))
+check("refresh is idempotent (TTL respected)",
+      audio_mod.refresh_trending(account_row, adapter) == 0)
+
+check("both audio catalogues cached",
+      len({r["audio_type"] for r in
+           q("SELECT DISTINCT audio_type FROM audio_tracks WHERE account_id=?",
+             (account_id,))}) == 2,
+      "original sounds are where much of Instagram virality lives")
+
+choice = audio_mod.pick_instagram_audio(account_id, topic="skincare")
+check("a track is chosen", choice is not None and choice.source == "ig_audio")
+check("music plays, video is muted",
+      choice.audio_volume == 100 and choice.video_volume == 0)
+
+section("Viral audio scoring")
+
+check("fresh trending scores ~1",
+      audio_mod.trending_freshness(now()) > 0.98)
+check("trending decays by half at the halflife",
+      abs(audio_mod.trending_freshness(
+          now() - int(audio_mod.TRENDING_HALFLIFE_H * 3600)) - 0.5) < 0.02)
+check("a sound stops counting as trending after ~10 days",
+      audio_mod.trending_freshness(now() - 11 * 86400) == 0.0)
+check("never-trending catalogue audio scores 0",
+      audio_mod.trending_freshness(0) == 0.0)
+
+# The regression this whole section exists for: a stale former #1 must lose to
+# a currently-climbing sound. The old MIN() upsert locked in peak rank forever.
+ex("DELETE FROM audio_tracks WHERE account_id=?", (account_id,))
+for aid, title, rank, seen_ago in (
+    ("stale_number_one", "Was #1 three weeks ago", 0, 21 * 86400),
+    ("climbing_now", "Climbing today at #5", 5, 2 * 3600),
+):
+    ex("""INSERT INTO audio_tracks(account_id,audio_id,audio_type,title,artist,
+             duration_ms,is_ads_eligible,trending_rank,last_trending_at,peak_rank,
+             discovered_at,fetched_at)
+          VALUES(?,?,'music',?,'t',30000,1,?,?,?,?,?)""",
+       (account_id, aid, title, rank, now() - seen_ago, rank, now(), now()))
+
+picks = [audio_mod.pick_instagram_audio(account_id, min_duration_s=20).audio_id
+         for _ in range(120)]
+fresh_share = picks.count("climbing_now") / len(picks)
+check("a stale former #1 loses to a fresh climber",
+      fresh_share > 0.9, f"fresh won only {fresh_share:.0%}")
+
+check("viral_now excludes the dead sound",
+      [t["audio_id"] for t in audio_mod.viral_now(account_id)] == ["climbing_now"],
+      str([t["audio_id"] for t in audio_mod.viral_now(account_id)]))
+
+# A track that can't cover the Reel is penalised but not excluded.
+short_row = {"audio_id": "s", "trending_rank": 0, "last_trending_at": now(),
+             "duration_ms": 10_000, "trials": 0, "reward_sum": 0, "used_count": 0}
+long_row = {**short_row, "audio_id": "l", "duration_ms": 40_000}
+random.seed(11)
+short_scores = [audio_mod.score_track(short_row, duration_s=30) for _ in range(60)]
+long_scores = [audio_mod.score_track(long_row, duration_s=30) for _ in range(60)]
+check("a too-short track is penalised for a long Reel",
+      sum(short_scores) / 60 < sum(long_scores) / 60)
+check("but a too-short track is still eligible",
+      sum(short_scores) / 60 > 0, "it must remain pickable so the Reel can be paced to it")
+
+check("refresh records current rank, not best-ever",
+      "MIN(audio_tracks.trending_rank" not in
+      pathlib.Path(ROOT / "cadence" / "content" / "audio.py").read_text(encoding="utf-8"),
+      "the stale-rank bug would be back")
+
+# This section replaced the cache with its own fixtures, so re-pick against
+# what is actually in the table before the tests below use it.
+choice = audio_mod.pick_instagram_audio(account_id, min_duration_s=20)
+check("still picks after the cache was rebuilt", choice is not None)
+
+ducked = audio_mod._duck(audio_mod.AudioChoice(audio_volume=100), has_voiceover=True)
+check("music ducks under a voiceover",
+      ducked.audio_volume <= 25 and ducked.video_volume == 100,
+      f"{ducked.audio_volume}/{ducked.video_volume}")
+
+round_trip = audio_mod.AudioChoice.from_json(choice.to_json())
+check("audio choice round-trips through JSON",
+      round_trip.audio_id == choice.audio_id and round_trip.source == choice.source)
+
+audio_mod.mark_track_used(account_id, choice.audio_id)
+used = q1("SELECT used_count, last_used_at FROM audio_tracks WHERE account_id=? AND audio_id=?",
+          (account_id, choice.audio_id))
+check("track use recorded", used["used_count"] == 1 and used["last_used_at"] > 0)
+
+audio_mod.record_track_reward(account_id, choice.audio_id, 0.8)
+scored = q1("SELECT trials, reward_sum FROM audio_tracks WHERE account_id=? AND audio_id=?",
+            (account_id, choice.audio_id))
+check("track reward recorded",
+      scored["trials"] == 1 and abs(scored["reward_sum"] - 0.8) < 1e-6)
+
+# Live mode must ignore and purge simulated mock_* tracks from dry runs.
+from cadence import flags as _flags   # noqa: E402
+ex("""INSERT INTO audio_tracks(account_id,audio_id,audio_type,title,artist,
+         duration_ms,is_ads_eligible,trending_rank,last_trending_at,peak_rank,
+         discovered_at,fetched_at)
+      VALUES(?,'mock_music_999','music','Mock Track','Mock',30000,1,0,?,0,?,?)""",
+   (account_id, now(), now(), now()))
+_flags._set("dry_run", False)
+live_pick = audio_mod.pick_instagram_audio(account_id, min_duration_s=20)
+check("live mode ignores mock_* audio tracks",
+      live_pick is not None and not live_pick.audio_id.startswith("mock_"))
+check("live viral_now excludes mock_* tracks",
+      all(not t["audio_id"].startswith("mock_") for t in audio_mod.viral_now(account_id)))
+purged = audio_mod.purge_mock_tracks(account_id)
+check("purge_mock_tracks removes dry-run mock_* rows", purged == 1)
+_flags._set("dry_run", True)
+
+# A local library entry with no licence must be refused outright.
+# Redirect music_dir() into the scratch folder — the real assets directory is
+# the user's, and a test that fails halfway must not leave files in it.
+_music_tmp = _tmp / "music"
+_music_tmp.mkdir(parents=True, exist_ok=True)
+audio_mod.music_dir = lambda: _music_tmp   # type: ignore[assignment]
+
+(_music_tmp / "unlicensed.mp3").write_bytes(b"\x00" * 64)
+(_music_tmp / "licensed.mp3").write_bytes(b"\x00" * 64)
+(_music_tmp / "library.json").write_text(json.dumps({"tracks": [
+    {"file": "unlicensed.mp3", "title": "No Licence"},
+    {"file": "licensed.mp3", "title": "Fine", "licence": "CC0", "topics": ["skincare"]},
+    {"file": "missing.mp3", "title": "Absent", "licence": "CC0"},
+]}), encoding="utf-8")
+
+lib = audio_mod.load_local_library()
+titles = {t.get("title") for t in lib}
+check("unlicensed track refused", "No Licence" not in titles, str(titles))
+check("licensed track accepted", "Fine" in titles, str(titles))
+check("missing file skipped", "Absent" not in titles, str(titles))
+
+local_choice = audio_mod.pick_local_audio("skincare")
+check("local audio picked by topic",
+      local_choice is not None and local_choice.licence == "CC0")
+
+check("the real assets folder was untouched",
+      not (ROOT / "cadence" / "assets" / "music" / "unlicensed.mp3").exists())
+
+section("Trial Reels")
+
+ex("UPDATE accounts SET trial_rate=0 WHERE id=?", (account_id,))
+check("trials off by default",
+      not strategy.should_trial(account_id, {"trials": 0}, "reel"))
+
+ex("UPDATE accounts SET trial_rate=1.0 WHERE id=?", (account_id,))
+check("trials fire when enabled",
+      strategy.should_trial(account_id, {"trials": 0}, "reel"))
+check("carousels are never trials",
+      not strategy.should_trial(account_id, {"trials": 0}, "carousel"))
+ex("UPDATE accounts SET trial_rate=0 WHERE id=?", (account_id,))
+
+spec_trial = MediaSpec(format="reel", files=["x.mp4"], trial=True,
+                       audio_id="abc", audio_volume=80, video_volume=10)
+check("MediaSpec carries audio and trial",
+      spec_trial.trial and spec_trial.audio_id == "abc")
+
+section("Pipeline retry routing")
+
+from cadence.pipeline import _fail   # noqa: E402
+
+rp = ex(
+    """INSERT INTO posts(account_id,format,topic,hook_style,title,caption,status,
+           scheduled_at,created_at)
+       VALUES(?,'carousel','skincare','plain','t','c','rendering',?,?)""",
+    (account_id, now(), now()),
+)
+_fail(rp, "render blew up", retryable=True, retry_status="planned")
+st = q1("SELECT status FROM posts WHERE id=?", (rp,))["status"]
+check("retryable render returns to a status job_render polls", st == "planned", st)
+
+pp = ex(
+    """INSERT INTO posts(account_id,format,topic,hook_style,title,caption,status,
+           scheduled_at,created_at)
+       VALUES(?,'carousel','skincare','plain','t','c','publishing',?,?)""",
+    (account_id, now(), now()),
+)
+_fail(pp, "publish blew up", retryable=True, retry_status="approved")
+st = q1("SELECT status FROM posts WHERE id=?", (pp,))["status"]
+check("retryable publish returns to a status job_publish polls", st == "approved", st)
+
+for _ in range(5):
+    _fail(pp, "still failing", retryable=True, retry_status="approved")
+st = q1("SELECT status FROM posts WHERE id=?", (pp,))["status"]
+check("gives up after max attempts", st == "failed", st)
+
+section("Rendering")
+
+from cadence.content import render_image, render_video   # noqa: E402
+
+rbrand = Brand(name="Smoke Test", handle="smoketest")
+slides = [
+    {"type": "cover", "text": "A nighttime routine that takes four minutes",
+     "kicker": "skincare", "support": "Short, gentle, repeatable."},
+    {"type": "body", "index": 1, "text": "Cleanse with something fragrance-free.",
+     "support": "Harsh foaming cleansers strip the barrier."},
+    {"type": "body", "index": 2, "text": "Moisturise while your skin is still damp."},
+    {"type": "cta", "text": "Want the full routine?", "keyword": "RESET"},
+]
+paths = render_image.render_carousel(slides, rbrand, "skincare")
+check("carousel rendered", len(paths) == 4, str(len(paths)))
+check("slides written to disk", all(pathlib.Path(p).stat().st_size > 8000 for p in paths))
+
+story = render_image.render_story_frame("Save this for tonight", rbrand, "skincare",
+                                        keyword="RESET")
+from PIL import Image   # noqa: E402
+with Image.open(story) as im:
+    check("story frame is 9:16", im.size == (1080, 1920), str(im.size))
+with Image.open(paths[0]) as im:
+    check("feed slide is 4:5", im.size == (1080, 1350), str(im.size))
+
+if render_video.ffmpeg_available():
+    frames = render_image.render_reel_frames(slides[:3], rbrand, "skincare")
+    reel_texts = [s["text"] for s in slides[:3]]
+    reel = render_video.render_reel(frames, reel_texts)
+    info = render_video.probe(reel)
+    check("reel rendered", pathlib.Path(reel).exists())
+    check("reel has a sane duration", 5 < info["duration_s"] < 90, str(info["duration_s"]))
+    check("reel under Instagram's 300 MB cap", info["size_mb"] < 300, str(info["size_mb"]))
+
+    flat = render_video.render_reel(frames, reel_texts, loop=False)
+    flat_info = render_video.probe(flat)
+    check("looping adds a tail back to frame one",
+          info["duration_s"] > flat_info["duration_s"],
+          f"{info['duration_s']} vs {flat_info['duration_s']}")
+
+    # Pacing a Reel to a short viral sound, and landing UNDER it. The target
+    # has to be below the deck's natural length or there is nothing to prove —
+    # this deck runs ~12s on its own.
+    paced = render_video.render_reel(frames, reel_texts, target_duration_s=8.0)
+    paced_info = render_video.probe(paced)
+    check("reel paced to an 8s sound lands under it",
+          paced_info["duration_s"] <= 8.0,
+          f"{paced_info['duration_s']}s — overshooting makes Instagram loop the audio")
+    check("pacing genuinely shortens the reel",
+          paced_info["duration_s"] < info["duration_s"],
+          f"{paced_info['duration_s']} vs {info['duration_s']}")
+    check("a target above natural length changes nothing",
+          abs(render_video.probe(
+              render_video.render_reel(frames, reel_texts, target_duration_s=90.0)
+          )["duration_s"] - info["duration_s"]) < 1.0)
+
+    for p in (flat, paced):
+        pathlib.Path(p).unlink(missing_ok=True)
+else:
+    print("  skip  reel rendering (ffmpeg not found)")
+
+section("Adapter")
+
+spec = MediaSpec(format="carousel", files=paths, caption="test caption")
+result = adapter.publish(spec)
+check("mock adapter publishes", bool(result.media_id))
+ins = adapter.insights(result.media_id)
+check("insights returned", ins.reach > 0)
+caps = __import__("cadence.instagram", fromlist=["capabilities"]).capabilities("graph")
+check("graph can private-reply", caps["private_reply"] is True)
+check("graph cannot cold-DM", caps["cold_dm"] is False)
+check("graph cannot follow/unfollow", caps["follow_unfollow"] is False)
+
+section("Memory guard")
+
+from cadence import memory   # noqa: E402
+
+snap = memory.snapshot()
+check("RSS measured", snap["rss_mb"] > 0, str(snap["rss_mb"]))
+check("headroom check answers", isinstance(memory.headroom_ok(10), bool))
+
+# ── done ────────────────────────────────────────────────────────────────────
+print(f"\n{'=' * 64}")
+print(f"  {PASS} passed, {FAIL} failed")
+if FAILURES:
+    print("\n  Failures:")
+    for f in FAILURES:
+        print(f"    · {f}")
+print(f"{'=' * 64}\n")
+
+import shutil   # noqa: E402
+shutil.rmtree(_tmp, ignore_errors=True)
+sys.exit(1 if FAIL else 0)

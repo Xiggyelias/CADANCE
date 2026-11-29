@@ -1,0 +1,53 @@
+# HyperFrames render worker — OPTIONAL sidecar.
+#
+# HyperFrames (github.com/heygen-com/hyperframes, Apache-2.0) turns HTML into
+# deterministic MP4 by launching Chromium with Puppeteer, screenshotting each
+# frame, then encoding with ffmpeg. That design is why it produces far richer
+# motion than drawing frames by hand — and why it needs ~2 GB while rendering.
+#
+# Build cost is real: a Chromium layer is ~400 MB on disk. Only build this
+# image if you are running the `hyperframes` compose profile.
+
+FROM node:22-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PUPPETEER_SKIP_DOWNLOAD=1 \
+    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+    NODE_ENV=production
+
+# Chromium from Debian rather than Puppeteer's bundled build: it is patched by
+# the distro and tracks security updates with the base image.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      chromium \
+      ffmpeg \
+      fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
+      ca-certificates curl dumb-init \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Installed from npm rather than vendored: the repo is a 11k-file monorepo and
+# the published CLI is the supported surface. Pin the version so a render that
+# worked yesterday renders identically today — determinism is the whole point.
+ARG HYPERFRAMES_VERSION=0.9.7
+RUN npm install -g "hyperframes@${HYPERFRAMES_VERSION}" \
+ && npm cache clean --force
+
+# Chromium must not run as root; it also refuses --no-sandbox as root in
+# recent builds, so give it a real unprivileged user.
+RUN useradd --system --create-home --uid 10001 renderer \
+ && mkdir -p /app/data /app/work \
+ && chown -R renderer:renderer /app
+USER renderer
+
+COPY --chown=renderer:renderer deploy/dokploy/hyperframes-server.mjs /app/server.mjs
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=60s --timeout=8s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8787/health || exit 1
+
+# dumb-init reaps the Chromium children Puppeteer leaves behind; without it a
+# long-running renderer accumulates zombies until the container runs out of PIDs.
+ENTRYPOINT ["dumb-init", "--"]
+CMD ["node", "/app/server.mjs"]

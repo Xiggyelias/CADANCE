@@ -1,0 +1,14 @@
+# OPTIONAL. Only install if you deliberately enable the "private" adapter.
+#
+# Read this first:
+#   The private adapter drives Instagram's internal mobile API with your
+#   username and password. It is NOT sanctioned by Instagram, it violates the
+#   Instagram Terms of Use, and accounts using it can be rate-limited,
+#   action-blocked or permanently disabled. Cadence runs fine without it.
+#
+#   Everything that earns money in this system — publishing Reels, carousels,
+#   Stories, the comment-to-DM funnel, insights, link attribution — works on the
+#   official Graph API. Install this only for the extras listed in
+#   docs/ADAPTERS.md, and only on an account you can afford to lose.
+-r requirements.txt
+instagrapi==2.1.3

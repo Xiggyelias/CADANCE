@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Cadence</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236FD8A8'/><path d='M9 20.5c2.2 0 2.2-9 4.4-9s2.2 9 4.4 9 2.2-9 4.4-9' stroke='%2306251A' stroke-width='2.6' fill='none' stroke-linecap='round'/></svg>">
+</head>
+<body>
+
+<div class="shell">
+  <aside class="rail">
+    <div class="brand">
+      <div class="mark">C</div>
+      <div>
+        <div class="name">Cadence</div>
+        <div class="ver" id="version">—</div>
+      </div>
+    </div>
+
+    <nav class="nav" id="nav"></nav>
+
+    <div class="accounts">
+      <div class="hd">Accounts</div>
+      <div id="account-list"></div>
+      <button class="btn ghost sm" style="margin-top:8px" onclick="UI.newAccount()">
+        + Add account
+      </button>
+    </div>
+
+    <div class="rail-foot">
+      <div id="sys-pills" class="modes" style="flex-direction:column;align-items:stretch"></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div>
+        <h1 id="view-title">Overview</h1>
+        <div class="sub" id="view-sub"></div>
+      </div>
+      <div class="modes" id="view-actions"></div>
+    </div>
+    <div id="view"></div>
+  </main>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
+<div id="modal-root"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+* text=auto
+
+# Keep Linux server scripts, configs, and code LF-clean across Windows/macOS/Linux
+*.py eol=lf
+*.sh eol=lf
+*.mjs eol=lf
+*.js eol=lf
+*.css eol=lf
+*.html eol=lf
+*.json eol=lf
+*.yml eol=lf
+*.yaml eol=lf
+*.md eol=lf
+*.txt eol=lf
+*.service eol=lf
+*.conf eol=lf
+Dockerfile* eol=lf
+.env.example eol=lf
+.gitignore eol=lf
+.gitattributes eol=lf

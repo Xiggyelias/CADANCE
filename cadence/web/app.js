@@ -1,0 +1,1627 @@
+/* Cadence dashboard — vanilla JS, no build step, no framework.
+ *
+ * That is a deliberate choice, not a shortcut: the deployment target is a 1 GB
+ * VPS, and shipping a React build would mean node on the box or a build
+ * artifact in the repo. This file is ~35 KB, parses in milliseconds, and the
+ * whole UI is re-rendered from state on each change — at this data volume a
+ * virtual DOM would be solving a problem we do not have.
+ */
+'use strict';
+
+/* ── api ──────────────────────────────────────────────────────────────── */
+const API = {
+  async req(method, path, body) {
+    const opt = { method, headers: {} };
+    if (body !== undefined) {
+      opt.headers['content-type'] = 'application/json';
+      opt.body = JSON.stringify(body);
+    }
+    const r = await fetch(path, opt);
+    if (r.status === 401) { location.reload(); throw new Error('unauthorised'); }
+    const text = await r.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+    if (!r.ok) throw new Error(data.detail || `${r.status} ${r.statusText}`);
+    return data;
+  },
+  get:   (p)    => API.req('GET', p),
+  post:  (p, b) => API.req('POST', p, b ?? {}),
+  patch: (p, b) => API.req('PATCH', p, b),
+  del:   (p)    => API.req('DELETE', p),
+};
+
+/* ── state ────────────────────────────────────────────────────────────── */
+const S = {
+  view: 'overview',
+  accountId: null,
+  overview: null,
+  system: null,
+  posts: [],
+  links: null,
+  funnel: null,
+  analytics: null,
+  ads: null,
+  snippet: null,
+  audio: null,
+  library: null,
+  report: null,
+  events: [],
+  loading: true,
+  expanded: new Set(),
+};
+
+const VIEWS = [
+  { id: 'overview',  label: 'Overview',  sub: 'Where every account stands right now.' },
+  { id: 'queue',     label: 'Queue',     sub: 'What is scheduled, waiting, and live.' },
+  { id: 'library',   label: 'Library',   sub: 'The content the blog has been turned into.' },
+  { id: 'funnel',    label: 'Funnel',    sub: 'Links, DM triggers and the comments that need you.' },
+  { id: 'analytics', label: 'Analytics', sub: 'What is working, and what the model learned.' },
+  { id: 'report',    label: 'Results & Pitch', sub: 'Shareable client deck, pitch summary, and produced Reels & Carousels.' },
+  { id: 'ads',       label: 'Ads',       sub: 'Blog-first Meta Reels & GIF campaigns and autonomous optimizer.' },
+  { id: 'settings',  label: 'Settings',  sub: 'Accounts, connections and system state.' },
+];
+
+/* ── helpers ──────────────────────────────────────────────────────────── */
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const fmt = (n) => {
+  n = Number(n) || 0;
+  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (Math.abs(n) >= 1e4) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+  return n.toLocaleString();
+};
+const money = (n) => '$' + (Number(n) || 0).toFixed(2).replace(/\.00$/, '');
+const pct = (n) => (Number(n) || 0).toFixed(1) + '%';
+
+function when(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000), diff = (Date.now() / 1000) - ts;
+  const abs = Math.abs(diff);
+  if (abs < 60) return 'now';
+  if (abs < 3600) return `${diff > 0 ? '' : 'in '}${Math.round(abs / 60)}m${diff > 0 ? ' ago' : ''}`;
+  if (abs < 86400) return `${diff > 0 ? '' : 'in '}${Math.round(abs / 3600)}h${diff > 0 ? ' ago' : ''}`;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
+         d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
+const clock = (ts) => ts
+  ? new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  : '';
+
+function avatarColor(seed) {
+  const colors = ['#6FD8A8', '#E2B176', '#9B8CF4', '#79B8E8', '#E8949E'];
+  let h = 0;
+  for (const ch of String(seed)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return colors[h % colors.length];
+}
+
+const STATUS = {
+  planned: ['idle', 'Planned'], rendering: ['wait', 'Rendering'],
+  ready: ['wait', 'Ready'], awaiting_approval: ['wait', 'Needs approval'],
+  approved: ['ok', 'Approved'], publishing: ['wait', 'Publishing'],
+  published: ['ok', 'Live'], failed: ['err', 'Failed'], skipped: ['idle', 'Skipped'],
+};
+
+function toast(msg, kind = 'ok') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 3400);
+  setTimeout(() => el.remove(), 3800);
+}
+
+async function act(fn, okMsg) {
+  try { const r = await fn(); if (okMsg) toast(okMsg); return r; }
+  catch (e) { toast(e.message, 'err'); throw e; }
+}
+
+function copy(text) {
+  navigator.clipboard?.writeText(text).then(
+    () => toast('Copied'), () => toast('Could not copy', 'err'));
+}
+
+/* Only ever produce links we built or that came from Instagram. An href is an
+ * execution sink — `javascript:` in one runs on click — so anything that is
+ * not plainly http(s) or a local path becomes inert. */
+function safeUrl(url) {
+  const s = String(url || '').trim();
+  if (/^https?:\/\//i.test(s) || s.startsWith('/')) return s;
+  return '#';
+}
+
+/* Click delegation.
+ *
+ * Values used to be interpolated straight into onclick="copy('...')".
+ * esc() escapes for HTML text, but the browser decodes entities in an
+ * attribute BEFORE the JS is parsed — so an account handle containing an
+ * apostrophe broke out of the string literal, killing the button at best and
+ * executing attacker-chosen script at worst. dataset reads the decoded value
+ * after parsing, which is the safe way round. */
+document.addEventListener('click', (event) => {
+  const copyEl = event.target.closest('[data-copy]');
+  if (copyEl) { copy(copyEl.dataset.copy); return; }
+  const jobEl = event.target.closest('[data-job]');
+  if (jobEl) { UI.runJob(jobEl.dataset.job); }
+});
+
+/* ── svg charts ───────────────────────────────────────────────────────── */
+function sparkline(values, color = 'var(--sage)') {
+  const v = (values || []).filter((x) => Number.isFinite(x));
+  if (v.length < 2) return '<div class="hint">Not enough data yet.</div>';
+  const w = 240, h = 44, min = Math.min(...v), max = Math.max(...v);
+  const span = (max - min) || 1;
+  const pts = v.map((val, i) =>
+    [(i / (v.length - 1)) * w, h - ((val - min) / span) * (h - 6) - 3]);
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  const area = `${line} L${w},${h} L0,${h} Z`;
+  const id = 'g' + Math.random().toString(36).slice(2, 8);
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="${color}" stop-opacity=".26"/>
+      <stop offset="100%" stop-color="${color}" stop-opacity="0"/>
+    </linearGradient></defs>
+    <path d="${area}" fill="url(#${id})"/>
+    <path d="${line}" fill="none" stroke="${color}" stroke-width="1.8"
+          stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+  </svg>`;
+}
+
+function lineChart(series, { height = 190, color = 'var(--sage)', labelEvery = 4 } = {}) {
+  const pts = (series || []).filter((p) => Number.isFinite(p.y));
+  if (pts.length < 2) return '<div class="empty-state"><p>Not enough history yet — this fills in once a few days of metrics land.</p></div>';
+  const w = 720, h = height, pad = { l: 42, r: 12, t: 14, b: 24 };
+  const ys = pts.map((p) => p.y);
+  const min = Math.min(...ys), max = Math.max(...ys);
+  const span = (max - min) || 1;
+  const lo = min - span * 0.12, hi = max + span * 0.12;
+  const X = (i) => pad.l + (i / (pts.length - 1)) * (w - pad.l - pad.r);
+  const Y = (y) => pad.t + (1 - (y - lo) / (hi - lo)) * (h - pad.t - pad.b);
+
+  let grid = '', axis = '';
+  for (let i = 0; i <= 3; i++) {
+    const val = lo + ((hi - lo) * i) / 3, y = Y(val);
+    grid += `<line class="gridline" x1="${pad.l}" x2="${w - pad.r}" y1="${y}" y2="${y}"/>`;
+    axis += `<text x="${pad.l - 8}" y="${y + 3}" text-anchor="end">${fmt(Math.round(val))}</text>`;
+  }
+  const step = Math.max(1, Math.floor(pts.length / labelEvery));
+  let xlab = '';
+  for (let i = 0; i < pts.length; i += step)
+    xlab += `<text x="${X(i)}" y="${h - 6}" text-anchor="middle">${esc(pts[i].label || '')}</text>`;
+
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(p.y).toFixed(1)}`).join(' ');
+  const id = 'c' + Math.random().toString(36).slice(2, 8);
+  const last = pts[pts.length - 1];
+
+  return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0%" stop-color="${color}" stop-opacity=".22"/>
+      <stop offset="100%" stop-color="${color}" stop-opacity="0"/>
+    </linearGradient></defs>
+    ${grid}
+    <path d="${line} L${X(pts.length - 1)},${h - pad.b} L${pad.l},${h - pad.b} Z" fill="url(#${id})"/>
+    <path d="${line}" fill="none" stroke="${color}" stroke-width="2"
+          stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    <circle cx="${X(pts.length - 1)}" cy="${Y(last.y)}" r="3.5" fill="${color}"/>
+    ${axis}${xlab}
+  </svg>`;
+}
+
+function barRow(label, value, max, gold = false) {
+  const w = max > 0 ? Math.max(2, (value / max) * 100) : 0;
+  return `<div class="bar-row">
+    <div class="lbl">${esc(label)}</div>
+    <div class="bar-track"><div class="bar-fill ${gold ? 'gold' : ''}" style="width:${w}%"></div></div>
+    <div class="val">${typeof value === 'number' && value % 1 ? value.toFixed(1) : fmt(value)}</div>
+  </div>`;
+}
+
+/* Setup notices, collapsed into one line.
+ *
+ * These used to be two or three stacked banners that pushed the actual data
+ * below the fold on every single visit — and because they never change until
+ * you edit .env, re-reading them daily is pure noise. One summary line that
+ * opens on demand says the same thing without owning the screen. Anything
+ * genuinely urgent (an expiring token) stays expanded. */
+function setupStrip(o) {
+  const items = [];
+  let urgent = false;
+
+  const expiring = (o.accounts || []).filter(
+    (a) => a.token_days_left !== null && a.token_days_left <= 7);
+  for (const a of expiring) {
+    urgent = true;
+    items.push({ urgent: true, text: `@${a.handle}'s access token expires in `
+      + `${a.token_days_left} day${a.token_days_left === 1 ? '' : 's'}. `
+      + 'Publishing stops when it lapses — paste a new one in Settings → Connection.' });
+  }
+  if (o.dry_run) {
+    items.push({ text: 'Dry run — everything plans, renders and queues, but nothing '
+      + 'reaches Instagram. Set CADENCE_DRY_RUN=false when the queue looks right.' });
+  }
+  for (const g of (o.config_gaps || [])) items.push({ text: g });
+
+  const n = items.length;
+  if (!n) {
+    return `<div class="golive ready">
+      <span class="dot" aria-hidden="true"></span>
+      <span>Everything is configured. Posts are publishing to Instagram.</span>
+      <button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>
+    </div>`;
+  }
+  const label = urgent
+    ? 'Needs attention'
+    : `${n} thing${n === 1 ? '' : 's'} to sort before going live`;
+
+  // Only the config gaps actually block going live; dry run is a choice.
+  const blockers = (o.config_gaps || []).length;
+
+  return `<details class="setup${urgent ? ' urgent' : ''}" ${urgent ? 'open' : ''}>
+    <summary>
+      <span class="dot" aria-hidden="true"></span>
+      <span class="label">${esc(label)}</span>
+      ${o.dry_run ? `<button class="btn sm golive-btn" onclick="event.preventDefault();UI.setLive(false)"
+         ${blockers ? 'disabled title="Sort the items below first"' : ''}
+        >Go live</button>` : ''}
+    </summary>
+    <ul>${items.map((i) =>
+      `<li${i.urgent ? ' class="urgent"' : ''}>${esc(i.text)}</li>`).join('')}</ul>
+  </details>`;
+}
+
+const statCard = (k, v, d, cls = '') => `
+  <div class="card stat">
+    <div class="k">${esc(k)}</div>
+    <div class="v ${cls}">${v}</div>
+    ${d ? `<div class="d ${d.startsWith('+') ? 'up' : d.startsWith('-') ? 'down' : ''}">${esc(d)}</div>` : ''}
+  </div>`;
+
+/* ── shell rendering ──────────────────────────────────────────────────── */
+function account() {
+  return (S.overview?.accounts || []).find((a) => a.id === S.accountId) || null;
+}
+
+function renderRail() {
+  const o = S.overview;
+  $('#version').textContent = o ? 'v' + o.version : '';
+
+  const pendingTotal = (o?.accounts || []).reduce((n, a) => n + a.awaiting_approval, 0);
+  $('#nav').innerHTML = VIEWS.map((v) => `
+    <button class="${S.view === v.id ? 'on' : ''}" onclick="UI.go('${v.id}')"
+      ${S.view === v.id ? 'aria-current="page"' : ''}>
+      <i class="dot" aria-hidden="true"></i>${v.label}
+      ${v.id === 'queue' && pendingTotal
+        ? `<span class="badge" aria-label="${pendingTotal} awaiting approval">${pendingTotal}</span>`
+        : ''}
+    </button>`).join('');
+
+  $('#account-list').innerHTML = (o?.accounts || []).map((a) => {
+    const cls = a.status === 'active' ? '' : a.status === 'error' ? 'err' : 'off';
+    const sel = a.id === S.accountId;
+    return `<button class="acct ${sel ? 'on' : ''}" onclick="UI.pick(${a.id})"
+      aria-pressed="${sel}" title="@${esc(a.handle)} — ${esc(a.status)}">
+      <div class="av" style="background:${avatarColor(a.handle)}"
+        aria-hidden="true">${esc(a.handle[0].toUpperCase())}</div>
+      <div class="meta">
+        <div class="h">@${esc(a.handle)}</div>
+        <div class="s">${fmt(a.followers)} followers</div>
+      </div>
+      <i class="pulse ${cls}" aria-hidden="true"></i>
+    </button>`;
+  }).join('') || '<div class="hint" style="padding:0 11px">No accounts yet.</div>';
+
+  const pills = [];
+  if (o) {
+    pills.push(o.dry_run
+      ? '<span class="pill dry"><i></i>Dry run</span>'
+      : '<span class="pill live"><i></i>Live</span>');
+    pills.push(`<span class="pill">${o.scheduler?.running ? 'Scheduler on' : 'Scheduler off'}</span>`);
+    const m = o.memory || {};
+    const over = m.rss_mb > m.ceiling_mb * 0.85;
+    pills.push(`<span class="pill ${over ? 'warn' : ''}">${Math.round(m.rss_mb || 0)} / ${m.ceiling_mb} MB</span>`);
+  }
+  $('#sys-pills').innerHTML = pills.join('');
+}
+
+function renderHeader() {
+  const v = VIEWS.find((x) => x.id === S.view);
+  $('#view-title').textContent = v.label;
+  $('#view-sub').textContent = v.sub;
+
+  const a = account();
+  let actions = '';
+  if (S.view === 'queue' && a) {
+    actions = `<button class="btn ghost sm" onclick="UI.runJob('render')">Render now</button>
+      <button class="btn sm" onclick="UI.plan()">Plan 3 days</button>`;
+  } else if (S.view === 'library' && a) {
+    actions = `<button class="btn ghost sm" onclick="UI.runJob('ingest')">Poll blog</button>
+      <button class="btn sm" onclick="UI.atomise()">Re-atomise</button>`;
+  } else if (S.view === 'overview') {
+    actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
+  }
+  $('#view-actions').innerHTML = actions;
+}
+
+/* ── views ────────────────────────────────────────────────────────────── */
+const V = {};
+
+V.overview = () => {
+  const o = S.overview;
+  if (!o) return skeleton();
+  if (!o.accounts.length) {
+    return `<div class="empty-state">
+      <h3>No accounts connected</h3>
+      <p>Add an Instagram account and point it at a blog. Cadence reads the feed,
+         breaks each post into reusable pieces, and starts building a queue.</p>
+      <button class="btn primary" onclick="UI.newAccount()">Add your first account</button>
+    </div>`;
+  }
+
+  let html = '';
+
+  html += setupStrip(o);
+
+  const totals = o.accounts.reduce((t, a) => ({
+    followers: t.followers + a.followers,
+    delta: t.delta + a.followers_delta_7d,
+    reach: t.reach + a.reach_28d,
+    revenue: t.revenue + (a.revenue?.revenue || 0),
+    clicks: t.clicks + (a.revenue?.clicks || 0),
+    queued: t.queued + a.queued,
+    pending: t.pending + a.awaiting_approval,
+    posted: t.posted + a.published_7d,
+  }), { followers: 0, delta: 0, reach: 0, revenue: 0, clicks: 0, queued: 0, pending: 0, posted: 0 });
+
+  html += `<div class="grid c4">
+    ${statCard('Followers', fmt(totals.followers),
+      `${totals.delta >= 0 ? '+' : ''}${fmt(totals.delta)} in 7d`, 'sage')}
+    ${statCard('Revenue (30d)', money(totals.revenue),
+      `${totals.clicks} link clicks`, 'gold')}
+    ${statCard('Reach (28d)', fmt(totals.reach), `${totals.posted} posts in 7d`)}
+    ${statCard('Queue', fmt(totals.queued),
+      totals.pending ? `${totals.pending} awaiting approval`
+        : totals.queued ? 'all approved'
+        : 'nothing scheduled')}
+  </div>`;
+
+  html += `<div class="section-hd"><h2>Accounts</h2>
+    <span class="note">Runway is how long the content library lasts at the current rate.</span></div>`;
+
+  html += o.accounts.map((a) => {
+    const lib = a.library || {};
+    const rev = a.revenue || {};
+    const runway = lib.runway_days || 0;
+    // An account with no content source hasn't "run out" — it was never set
+    // up. Showing it as a red 0-day runway made a new account look broken.
+    const noLibrary = !lib.atoms_total;
+    const runwayTag = noLibrary ? 'idle'
+      : runway > 14 ? 'ok' : runway > 5 ? 'wait' : 'err';
+    const runwayLabel = noLibrary ? 'no blog connected' : `${runway}d runway`;
+    return `<div class="card" style="margin-bottom:12px">
+      <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">
+        <div class="av" style="width:36px;height:36px;border-radius:9px;flex:0 0 36px;
+             display:grid;place-items:center;font-weight:700;color:#0A0B0D;
+             background:${avatarColor(a.handle)}">${esc(a.handle[0].toUpperCase())}</div>
+        <div style="flex:1;min-width:200px">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <strong style="font-size:14.5px;letter-spacing:-.015em">@${esc(a.handle)}</strong>
+            <span class="tag ${a.status === 'active' ? 'ok' : a.status === 'error' ? 'err' : 'idle'}">${esc(a.status)}</span>
+            <span class="tag ${a.autopilot ? 'violet' : 'idle'}">${a.autopilot ? 'Autopilot' : 'Manual approval'}</span>
+            <span class="tag idle">${esc(a.adapter)}</span>
+          </div>
+          <div class="hint">${fmt(a.followers)} followers ·
+            ${fmt(a.reach_28d)} reach (28d) · ${a.published_7d} posts this week ·
+            ${a.posts_per_day}/day target</div>
+          ${a.last_error ? `<div class="hint" style="color:var(--danger)">${esc(a.last_error)}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:24px;flex-wrap:wrap">
+          <div><div class="k" style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.08em;font-weight:600">Revenue</div>
+            <div style="font-size:18px;font-weight:620;color:var(--gold);font-variant-numeric:tabular-nums">${money(rev.revenue || 0)}</div>
+            <div class="hint">${rev.sales || 0} sales · ${pct(rev.cvr || 0)} CVR</div></div>
+          <div><div class="k" style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.08em;font-weight:600">Library</div>
+            <div style="font-size:18px;font-weight:620;font-variant-numeric:tabular-nums">${fmt(lib.atoms_unused || 0)}</div>
+            <div class="hint"><span class="tag ${runwayTag}">${esc(runwayLabel)}</span></div></div>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+
+  html += `<div class="section-hd"><h2>Activity</h2>
+    <span class="note">Live log from the scheduler.</span></div>
+    <div class="card">${renderLog()}</div>`;
+
+  return html;
+};
+
+V.queue = () => {
+  const a = account();
+  if (!a) return noAccount();
+  if (!S.posts.length) {
+    return `<div class="empty-state">
+      <h3>Nothing queued</h3>
+      <p>Cadence plans three days ahead. If the library has material, planning
+         now will fill the next few slots.</p>
+      <button class="btn primary" onclick="UI.plan()">Plan the next 3 days</button>
+    </div>`;
+  }
+
+  const groups = { 'Needs you': [], Scheduled: [], Published: [], Other: [] };
+  for (const p of S.posts) {
+    if (p.status === 'awaiting_approval' || p.status === 'failed') groups['Needs you'].push(p);
+    else if (p.status === 'published') groups.Published.push(p);
+    else if (['planned', 'ready', 'approved', 'rendering', 'publishing'].includes(p.status))
+      groups.Scheduled.push(p);
+    else groups.Other.push(p);
+  }
+
+  let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px">
+    <button class="btn sm" onclick="UI.plan()">Plan next 3 days</button>
+    <button class="btn primary sm" onclick="UI.planReels(15)">+ Generate 15 unique Reels</button>
+    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">+ 3 Carousels</button>
+    <button class="btn ghost sm" onclick="UI.planBatch('mixed', 15)">+ 15 Mix (Reels + Carousels)</button>
+  </div>`;
+  for (const [name, list] of Object.entries(groups)) {
+    if (!list.length) continue;
+    html += `<div class="section-hd"><h2>${name}</h2><span class="note">${list.length}</span></div>
+      <div class="queue">${list.map(postCard).join('')}</div>`;
+  }
+  return html;
+};
+
+function audioTag(a) {
+  if (!a || !a.source || a.source === 'silent') return '';
+  const isMock = String(a.audio_id || '').startsWith('mock_');
+  const name = (isMock && a.preview_title) ? a.preview_title : (a.title || a.audio_id || 'audio');
+  const who = (isMock && a.preview_title) ? '' : (a.artist ? ` — ${a.artist}` : '');
+  const viral = !isMock && a.source === 'ig_audio' && a.is_viral;
+  const src = isMock
+    ? `Preview bed (${a.preview_title || 'local'}); simulated IG slot: ${a.title || a.audio_id}`
+    : (a.source === 'ig_audio'
+      ? (viral ? 'Trending on Instagram right now' : 'Instagram catalogue audio')
+      : (a.licence || 'local file'));
+  const len = a.duration_s ? ` · ${Math.round(a.duration_s)}s` : '';
+  return `<span class="tag ${viral ? 'ok' : 'idle'}" title="${esc(src)}${esc(len)}">`
+    + `${viral ? '&#128293;' : '&#9834;'} ${esc(name)}${esc(who)}</span>`;
+}
+
+function postCard(p) {
+  const [cls, label] = STATUS[p.status] || ['idle', p.status];
+  const m = p.metrics || {};
+  const open = S.expanded.has(p.id);
+  const previewSrc = p.gif_url || (p.media?.length && !String(p.media[0]).endsWith('.mp4') ? p.media[0] : '');
+  const thumb = previewSrc
+    ? `<img class="thumb" src="${esc(previewSrc)}" alt="" loading="lazy">`
+    : (p.media?.length && String(p.media[0]).endsWith('.mp4')
+      ? `<video class="thumb" src="${esc(p.media[0])}" muted loop playsinline autoplay></video>`
+      : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'not<br>rendered'}</div>`);
+
+  const metrics = p.status === 'published' ? `<div class="mx">
+      <div><b>${fmt(m.reach || 0)}</b> reach</div>
+      <div><b>${fmt(m.likes || 0)}</b> likes</div>
+      <div><b>${fmt(m.saves || 0)}</b> saves</div>
+      <div><b>${fmt(m.shares || 0)}</b> sends</div>
+      ${m.watch_s ? `<div><b>${Number(m.watch_s).toFixed(1)}s</b> watch</div>` : ''}
+      ${p.revenue ? `<div style="color:var(--gold)"><b>${money(p.revenue)}</b> earned</div>` : ''}
+    </div>` : '';
+
+  let acts = '';
+  if (p.status === 'awaiting_approval') {
+    acts = `<button class="btn primary sm" onclick="UI.approve(${p.id})">Approve</button>
+      <button class="btn ghost sm" onclick="UI.publishNow(${p.id})">Publish now</button>
+      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+  } else if (p.status === 'failed') {
+    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Re-render</button>
+      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+  } else if (p.status === 'planned') {
+    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Render now</button>
+      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+  } else if (p.status === 'approved' || p.status === 'ready') {
+    acts = `<button class="btn sm" onclick="UI.publishNow(${p.id})">Publish now</button>
+      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+  } else if (p.status === 'published' && p.permalink) {
+    acts = `<a class="btn ghost sm" href="${esc(safeUrl(p.permalink))}" target="_blank" rel="noopener">View</a>`;
+  }
+  acts += `<button class="btn ghost sm" onclick="UI.editPost(${p.id})">Edit</button>`;
+
+  return `<article class="post">
+    ${thumb}
+    <div class="body">
+      <div class="row">
+        <span class="tag ${cls}">${esc(label)}</span>
+        <span class="fmt">${esc(p.format)}</span>
+        ${p.archetype ? `<span class="tag idle">${esc(String(p.archetype).replace(/_/g, ' '))}</span>` : ''}
+        ${p.gif_url ? `<a class="tag ok" href="${esc(p.gif_url)}" target="_blank" rel="noopener">GIF</a>` : ''}
+        <span class="tag idle">${esc(String(p.topic).replace(/_/g, ' '))}</span>
+        ${p.cta_keyword ? `<span class="tag violet">DM: ${esc(p.cta_keyword)}</span>` : ''}
+        ${p.is_trial ? '<span class="tag wait" title="Shown to non-followers only">TRIAL</span>' : ''}
+        ${p.recycled_from ? `<span class="tag idle" title="Re-cut of post #${p.recycled_from}">recycled</span>` : ''}
+        ${audioTag(p.audio)}
+        <span class="hint" style="margin-left:auto">${when(p.published_at || p.scheduled_at)}</span>
+      </div>
+      <div class="ttl">${esc(p.title)}</div>
+      <div class="cap ${open ? 'open' : ''}" onclick="UI.toggle(${p.id})"
+           title="${esc(open ? 'Collapse' : 'Click to read the whole caption')}"
+        >${esc(p.caption)}</div>
+      ${(p.caption || '').length > 190 ? `<span class="cap-toggle" role="button"
+           tabindex="0" aria-expanded="${open}" onclick="UI.toggle(${p.id})"
+           onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();UI.toggle(${p.id})}"
+        >${open ? 'Show less' : 'Show full caption'}</span>` : ''}
+      ${p.error ? `<div class="hint" style="color:var(--danger);margin-top:6px">${esc(p.error)}</div>` : ''}
+      ${p.media?.length > 1 ? `<div class="strip">${p.media.slice(0, 8).map(
+        (m) => `<img src="${esc(m)}" alt="" loading="lazy">`).join('')}</div>` : ''}
+      ${metrics}
+    </div>
+    <div class="acts">${acts}</div>
+  </article>`;
+}
+
+V.library = () => {
+  const a = account();
+  if (!a) return noAccount();
+  const lib = S.library?.library || a.library || {};
+  const sources = S.library?.sources || [];
+
+  let html = `<div class="grid c4">
+    ${statCard('Articles ingested', fmt(lib.articles || 0))}
+    ${statCard('Content pieces', fmt(lib.atoms_total || 0))}
+    ${statCard('Unused', fmt(lib.atoms_unused || 0), 'ready to schedule', 'sage')}
+    ${statCard('Runway', (lib.runway_days || 0) + 'd', 'at the current rate')}
+  </div>`;
+
+  const byKind = lib.by_kind || [];
+  const maxKind = Math.max(1, ...byKind.map((k) => k.n));
+  html += `<div class="split" style="margin-top:14px">
+    <div class="card">
+      <h3>Content mix</h3>
+      <div class="hint">Each blog post is broken into hooks, tips, myths, mistakes and FAQs.
+        A varied mix is what keeps the feed from repeating itself.</div>
+      <div style="margin-top:16px">
+        ${byKind.map((k) => barRow(k.kind, k.n, maxKind)).join('') || '<div class="hint">Nothing yet.</div>'}
+      </div>
+    </div>
+    <div class="card">
+      <h3>Sources</h3>
+      <div class="hint">Cadence polls these every 3 hours.</div>
+      <div style="margin-top:14px">
+        ${sources.map((s) => `<div style="padding:9px 0;border-bottom:1px solid var(--line)">
+          <div class="mono" style="color:var(--text);word-break:break-all;font-size:11.5px">${esc(s.url)}</div>
+          <div class="hint">${esc(s.last_status || 'not polled yet')} · ${when(s.last_polled)}</div>
+        </div>`).join('') || '<div class="hint">No sources yet.</div>'}
+      </div>
+      <button class="btn ghost sm" style="margin-top:12px;width:100%"
+        onclick="UI.addSource()">+ Add a blog or feed</button>
+    </div>
+  </div>`;
+
+  const atoms = S.library?.atoms || [];
+  if (atoms.length) {
+    html += `<div class="section-hd"><h2>Recent pieces</h2>
+      <span class="note">Highest-scoring first. Quality drives which get used.</span></div>
+      <div class="card pad-0"><table>
+        <thead><tr><th>Kind</th><th>Text</th><th>Topic</th>
+          <th class="num">Quality</th><th class="num">Used</th></tr></thead>
+        <tbody>${atoms.slice(0, 40).map((t) => `<tr>
+          <td><span class="tag idle">${esc(t.kind)}</span></td>
+          <td style="max-width:460px">${esc(t.text)}</td>
+          <td class="hint">${esc(String(t.topic).replace(/_/g, ' '))}</td>
+          <td class="num mono">${Number(t.quality).toFixed(2)}</td>
+          <td class="num mono">${t.used_count}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>`;
+  }
+  return html;
+};
+
+V.funnel = () => {
+  const a = account();
+  if (!a) return noAccount();
+  const f = S.funnel || {};
+  const l = S.links || {};
+  const links = l.links || [];
+
+  let html = `<div class="card">
+    <h3>Link in bio</h3>
+    <div class="hint">Paste this one URL into Instagram. Every click through it is
+      attributed to the post that produced it, which is what lets the strategy
+      model optimise for sales instead of likes.</div>
+    <div class="copyfield" style="margin-top:12px">
+      <code>${esc(l.bio_url || '')}</code>
+      <button class="btn ghost sm" data-copy="${esc(l.bio_url || '')}">Copy</button>
+      <a class="btn ghost sm" href="${esc(safeUrl(l.bio_url))}" target="_blank" rel="noopener">Open</a>
+    </div>
+    <div class="hint" style="margin-top:14px">Conversion webhook — point your storefront here
+      so sales attach to the post that caused them:</div>
+    <div class="copyfield" style="margin-top:6px">
+      <code>${esc(l.conversion_webhook || '')}</code>
+      <button class="btn ghost sm" data-copy="${esc(l.conversion_webhook || '')}">Copy</button>
+    </div>
+  </div>`;
+
+  html += `<div class="section-hd"><h2>Links</h2>
+    <button class="btn ghost sm" onclick="UI.addLink()">+ New link</button></div>
+    <div class="card pad-0"><table>
+      <thead><tr><th>Label</th><th>Short link</th><th class="num">Clicks</th>
+        <th class="num">7d</th><th class="num">Sales</th><th class="num">Revenue</th>
+        <th class="num">CVR</th><th></th></tr></thead>
+      <tbody>${links.map((k) => `<tr>
+        <td><strong>${esc(k.label || k.product || '—')}</strong>
+          ${k.in_bio ? '<span class="tag ok" style="margin-left:6px">bio</span>' : ''}</td>
+        <td><span class="mono" style="cursor:pointer" data-copy="${esc(k.short_url)}"
+            role="button" tabindex="0" title="Click to copy">/l/${esc(k.slug)}</span></td>
+        <td class="num mono">${fmt(k.clicks)}</td>
+        <td class="num mono">${fmt(k.clicks_7d)}</td>
+        <td class="num mono">${fmt(k.sales)}</td>
+        <td class="num mono" style="color:var(--gold)">${money(k.revenue)}</td>
+        <td class="num mono">${pct(k.cvr)}</td>
+        <td class="num"><button class="btn ghost sm" onclick="UI.delLink(${k.id})">Delete</button></td>
+      </tr>`).join('') || '<tr><td colspan="8" class="hint" style="padding:22px">No links yet.</td></tr>'}
+      </tbody></table></div>`;
+
+  const rules = f.rules || [];
+  html += `<div class="section-hd"><h2>Comment-to-DM</h2>
+    <span class="note">${f.dms_sent || 0} DMs sent in ${f.days || 30} days</span></div>
+    <div class="card">
+      <div class="hint" style="margin-bottom:14px">When someone comments one of these
+        words on any post, Cadence DMs them automatically and replies publicly so the
+        offer is visible to everyone else scrolling. This runs on Instagram's official
+        Private Replies feature — one DM per comment, and only to people who asked.</div>
+      ${rules.map((r) => `<div style="display:flex;gap:12px;align-items:flex-start;
+          padding:12px 0;border-top:1px solid var(--line)">
+        <span class="tag violet" style="font-size:12px">${esc(r.keyword)}</span>
+        <div style="flex:1;min-width:0">
+          <div style="font-size:12.5px;color:var(--muted);white-space:pre-wrap">${esc(r.reply_text)}</div>
+          <div class="hint">${r.recent || 0} sent recently · ${r.sent_count} all time ·
+            cap ${r.cap_per_day}/day</div>
+        </div>
+        <button class="btn ghost sm" onclick="UI.delRule(${r.id})">Delete</button>
+      </div>`).join('') || '<div class="hint">No triggers yet.</div>'}
+      <button class="btn ghost sm" style="margin-top:12px" onclick="UI.addRule()">+ Add trigger</button>
+    </div>`;
+
+  const attention = f.needs_attention || [];
+  html += `<div class="section-hd"><h2>Needs your reply</h2>
+    <span class="note">Cadence never answers a medical question. These are held for you.</span></div>
+    <div class="card pad-0"><table>
+      <thead><tr><th>From</th><th>Comment</th><th>Type</th><th>On</th><th></th></tr></thead>
+      <tbody>${attention.map((c) => `<tr>
+        <td class="mono">@${esc(c.from_user)}</td>
+        <td style="max-width:420px">${esc(c.text)}</td>
+        <td><span class="tag ${c.intent === 'medical' ? 'err' : c.intent === 'spam' ? 'idle' : 'wait'}">${esc(c.intent)}</span></td>
+        <td class="hint">${esc(c.title || '—')}</td>
+        <td class="num"><button class="btn ghost sm" onclick="UI.handled(${c.id})">Done</button></td>
+      </tr>`).join('') || '<tr><td colspan="5" class="hint" style="padding:22px">Nothing waiting.</td></tr>'}
+      </tbody></table></div>`;
+
+  return html;
+};
+
+V.analytics = () => {
+  const a = account();
+  if (!a) return noAccount();
+  const an = S.analytics;
+  if (!an) return skeleton();
+
+  const growth = (an.growth || []).map((g) => ({
+    y: g.followers,
+    label: new Date(g.captured_at * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+  }));
+  const rev = an.revenue || {};
+
+  let html = `<div class="grid c4">
+    ${statCard('Revenue', money(rev.revenue || 0), `${rev.days}d window`, 'gold')}
+    ${statCard('Sales', fmt(rev.sales || 0), `${fmt(rev.clicks || 0)} clicks`)}
+    ${statCard('Click→sale', pct(rev.cvr || 0))}
+    ${statCard('Followers', fmt(a.followers),
+      `${a.followers_delta_7d >= 0 ? '+' : ''}${fmt(a.followers_delta_7d)} in 7d`, 'sage')}
+  </div>`;
+
+  html += `<div class="section-hd"><h2>Follower growth</h2></div>
+    <div class="card">${lineChart(growth)}</div>`;
+
+  const bf = an.by_format || [];
+  const maxReach = Math.max(1, ...bf.map((f) => f.avg_reach || 0));
+  const mix = an.format_mix || {};
+  html += `<div class="split" style="margin-top:14px">
+    <div class="card">
+      <h3>Average reach by format</h3>
+      <div class="hint">Reels normally win cold reach; carousels win saves. The planner
+        holds the mix inside a band so one lucky post cannot take over the feed.</div>
+      <div style="margin-top:16px">
+        ${bf.map((f) => barRow(f.format, Math.round(f.avg_reach || 0), maxReach)).join('')
+          || '<div class="hint">No published posts with metrics yet.</div>'}
+      </div>
+    </div>
+    <div class="card">
+      <h3>Current format mix</h3>
+      <div class="hint">What the queue and feed actually look like.</div>
+      <div style="margin-top:16px">
+        ${Object.entries(mix).map(([k, v]) => barRow(k, Math.round(v * 100), 100, true)).join('')}
+      </div>
+    </div>
+  </div>`;
+
+  const arms = an.arms || [];
+  html += `<div class="section-hd"><h2>What the model learned</h2>
+    <span class="note">Each row is a topic × format × hook × time-of-day combination it has tried.</span></div>
+    <div class="card pad-0"><table>
+      <thead><tr><th>Topic</th><th>Format</th><th>Hook</th><th>Hour</th>
+        <th class="num">Tried</th><th class="num">Score</th><th class="num">Revenue</th></tr></thead>
+      <tbody>${arms.map((m) => `<tr>
+        <td>${esc(String(m.topic).replace(/_/g, ' '))}</td>
+        <td><span class="fmt">${esc(m.format)}</span></td>
+        <td class="hint">${esc(m.hook_style)}</td>
+        <td class="mono">${m.hour_bucket * 4}:00–${m.hour_bucket * 4 + 3}:59</td>
+        <td class="num mono">${m.trials}</td>
+        <td class="num"><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+          <div class="bar-track" style="width:60px"><div class="bar-fill"
+            style="width:${Math.round(m.est * 100)}%"></div></div>
+          <span class="mono">${(m.est * 100).toFixed(0)}</span></div></td>
+        <td class="num mono" style="color:var(--gold)">${money(m.revenue)}</td>
+      </tr>`).join('') || '<tr><td colspan="7" class="hint" style="padding:22px">The model needs a few published posts with metrics before it has anything to say.</td></tr>'}
+      </tbody></table></div>`;
+
+  const top = an.top_posts || [];
+  if (top.length) {
+    html += `<div class="section-hd"><h2>Top earning posts</h2></div>
+      <div class="card pad-0"><table>
+        <thead><tr><th>Post</th><th>Format</th><th class="num">Sales</th>
+          <th class="num">Revenue</th></tr></thead>
+        <tbody>${top.map((p) => `<tr>
+          <td style="max-width:460px">${esc(p.title)}</td>
+          <td><span class="fmt">${esc(p.format)}</span></td>
+          <td class="num mono">${p.sales}</td>
+          <td class="num mono" style="color:var(--gold)">${money(p.revenue)}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+  }
+
+  const rl = an.rate_limits || {};
+  html += `<div class="section-hd"><h2>Rate limits</h2>
+    <span class="note">Enforced locally, well under Instagram's own caps.</span></div>
+    <div class="card"><div class="grid c4" style="gap:18px">
+      ${Object.entries(rl).map(([k, v]) => `<div>
+        <div class="hint" style="text-transform:uppercase;letter-spacing:.08em;font-weight:600;font-size:10.5px">${esc(k)}</div>
+        <div style="font-size:18px;font-weight:620;font-variant-numeric:tabular-nums;margin:4px 0">
+          ${v.used} <span style="color:var(--faint);font-size:13px">/ ${v.cap}</span></div>
+        <div class="bar-track"><div class="bar-fill ${v.used / v.cap > .8 ? 'gold' : ''}"
+          style="width:${Math.min(100, (v.used / v.cap) * 100)}%"></div></div>
+      </div>`).join('')}
+    </div></div>`;
+
+  return html;
+};
+
+V.report = () => {
+  const a = account(), rep = S.report;
+  if (!a) return noAccount();
+  if (!rep) return skeleton();
+  const prod = rep.production || {};
+  const perf = rep.performance || {};
+  const fun = rep.funnel || {};
+  const ads = rep.ads || {};
+  const byFmt = prod.by_format || {};
+  const showcases = rep.showcases || [];
+
+  let html = `<div class="grid c4">
+    ${statCard('Reels · Carousels', `${byFmt.reel || 0} · ${byFmt.carousel || 0}`,
+      `${prod.unique_reels || 0} unique Reel scripts · ${prod.articles || 0} articles`, 'sage')}
+    ${statCard('Measured Reach', fmt(perf.reach || 0),
+      `${fmt(perf.saves || 0)} saves · ${fmt(perf.shares || 0)} sends · ${fmt(perf.replays || 0)} replays`)}
+    ${statCard('DM & Link Funnel', `${fmt(fun.dms_sent || 0)} DMs → ${fmt(fun.clicks || 0)} clicks`,
+      `${fun.rules_count || 0} triggers active`)}
+    ${statCard('Attributed Revenue', money((fun.revenue || 0) + (ads.revenue || 0)),
+      `${fun.sales || 0} organic · ${Number(ads.roas || 0).toFixed(2)}x Ads ROAS`, 'gold')}
+  </div>`;
+
+  html += `<div class="card" style="margin-top:16px">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin-bottom:2px">Complete Pitch Brief &amp; Shareable Link</h3>
+        <div class="hint">Ready-to-send summary for partners, brands, or prospects.</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn primary sm" onclick="copy(S.report?.pitch_text || '')">Copy Pitch Brief</button>
+        <button class="btn sm" onclick="copy(S.report?.share_url || '')">Copy Share URL</button>
+        <a class="btn ghost sm" href="${esc(safeUrl('/r/' + (rep.report_token || '')))}" target="_blank" rel="noopener">Open Public Deck</a>
+      </div>
+    </div>
+    <pre style="white-space:pre-wrap;background:var(--bg);padding:14px;border-radius:10px;border:1px solid var(--line);font-size:12.5px;line-height:1.55;margin:0">${esc(rep.pitch_text || '')}</pre>
+  </div>`;
+
+  html += `<div class="section-hd"><h2>Produced Reels &amp; Carousels</h2>
+    <span class="note">Shareable creative outputs rendered from your content library.</span></div>
+    <div class="grid c4">${showcases.map((sc) => `<div class="card" style="padding:10px">
+      ${sc.thumb_url
+        ? `<img src="${esc(sc.thumb_url)}" alt="" style="width:100%;height:190px;object-fit:cover;border-radius:8px;background:var(--bg)">`
+        : `<div style="height:190px;border-radius:8px;background:var(--bg);display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:12px">${esc(sc.format)} ready</div>`}
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:6px">
+        <span class="fmt">${esc(sc.format)}</span>
+        ${sc.cta_keyword ? `<span class="tag violet">${esc(sc.cta_keyword)}</span>` : ''}
+      </div>
+      <div style="font-size:12.5px;font-weight:600;margin-top:6px;line-height:1.3">${esc((sc.title || '').slice(0, 72))}</div>
+      ${sc.audio_label ? `<div class="hint" style="margin-top:4px">&#9834; ${esc(sc.audio_label)}</div>` : ''}
+    </div>`).join('') || '<div class="hint">Render Reels or Carousels to populate visual previews.</div>'}</div>`;
+
+  return html;
+};
+
+V.ads = () => {
+  const a = account(), d = S.ads, o = S.overview;
+  if (!a) return noAccount();
+  if (!d) return skeleton();
+  const adAcc = d.ad_account || {};
+  const sum = d.summary || {};
+  const adDry = o?.ad_dry_run ?? true;
+  const adAuto = o?.ad_autopilot ?? false;
+
+  let html = `<div class="grid c4">
+    ${statCard('Ad spend (7d)', money((sum.spend_cents || 0) / 100), adDry ? 'dry-run simulator' : 'live Meta Ads')}
+    ${statCard('Impressions', fmt(sum.impressions || 0), `${fmt(sum.clicks || 0)} clicks · ${(Number(sum.ctr || 0) * 100).toFixed(2)}% CTR`, 'sage')}
+    ${statCard('Blog reads (LPV)', fmt(sum.lpv || 0), `${Math.round(Number(adAcc.blog_share ?? 0.7) * 100)}% budget → blog`, 'gold')}
+    ${statCard('Book sales / ROAS', `${fmt(sum.purchases || 0)} · ${Number(sum.roas || 0).toFixed(2)}x`, `${money((sum.rev_cents || 0) / 100)} revenue`, 'gold')}
+  </div>`;
+
+  html += `<div class="card" style="margin-top:16px">
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:12px">
+      <div>
+        <h3 style="margin-bottom:4px">Autonomous Ad Engine · ${esc(adAcc.ad_account_id || 'not configured')}</h3>
+        <div class="hint">Cap: <b>${money((adAcc.daily_budget_cap_cents || 2500) / 100)}/day</b>
+          · Blog/Book split: <b>${Math.round(Number(adAcc.blog_share ?? 0.7) * 100)}% / ${100 - Math.round(Number(adAcc.blog_share ?? 0.7) * 100)}%</b>
+          · Pixel: <code>${esc(adAcc.pixel_id || 'none')}</code></div>
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <button class="btn ${adDry ? 'ghost' : 'primary'} sm" onclick="UI.setAdFlag('ad_dry_run', ${!adDry})">
+          ${adDry ? 'Mode: Dry-Run' : 'Mode: Live Meta Ads'}
+        </button>
+        <button class="btn ${adAuto ? 'primary' : 'ghost'} sm" onclick="UI.setAdFlag('ad_autopilot', ${!adAuto})">
+          ${adAuto ? 'Ad Autopilot: ON' : 'Ad Autopilot: OFF'}
+        </button>
+        <button class="btn primary sm" onclick="UI.adsPlan()">Plan blog + book funnel</button>
+        <button class="btn sm" onclick="UI.adsOptimize()">Sync &amp; optimize now</button>
+        <button class="btn ghost sm" onclick="UI.adsSnippet()">Blogger Pixel &amp; GIF embed</button>
+      </div>
+    </div>
+  </div>`;
+
+  if (S.snippet) {
+    html += `<div class="card" style="margin-top:16px">
+      <h3>Blogger Integration Snippet (Pixel + CAPI EventID + GIF Book Card)</h3>
+      <div class="hint" style="margin-bottom:8px">Paste the Pixel script into Blogger Theme &lt;head&gt; and the GIF book card into your posts or sidebar.</div>
+      <textarea readonly style="width:100%;height:120px;font-family:monospace;font-size:12px;margin-bottom:8px">${esc(S.snippet.pixel_head_html)}</textarea>
+      <textarea readonly style="width:100%;height:120px;font-family:monospace;font-size:12px">${esc(S.snippet.blog_widget_html)}</textarea>
+    </div>`;
+  }
+
+  const cmps = d.campaigns || [];
+  if (cmps.length) {
+    html += `<div class="section-hd"><h2>Campaigns (${cmps.length})</h2>
+      <span class="note">Traffic builds Website Custom Audiences on your blog; Sales retargets readers to your Selar books.</span></div>
+      <div class="card tight"><table>
+        <thead><tr><th>Campaign</th><th>Stage</th><th>Objective</th><th class="num">Daily budget</th><th>Status</th><th></th></tr></thead>
+        <tbody>${cmps.map((c) => `<tr>
+          <td><b>${esc(c.name)}</b><div class="hint mono">${esc(c.meta_campaign_id)}</div></td>
+          <td><span class="tag ${c.funnel_stage === 'blog' ? 'ok' : 'violet'}">${esc(c.funnel_stage)}</span></td>
+          <td class="mono">${esc(c.objective)}</td>
+          <td class="num mono">${money((c.daily_budget_cents || 0) / 100)}</td>
+          <td><span class="tag ${c.status === 'ACTIVE' ? 'ok' : 'idle'}">${esc(c.status)}</span></td>
+          <td class="num"><button class="btn ghost sm" onclick="UI.adsToggleCampaign(${c.id}, '${c.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE'}')">${c.status === 'ACTIVE' ? 'Pause' : 'Activate'}</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>`;
+  }
+
+  const crs = d.creatives || [];
+  if (crs.length) {
+    html += `<div class="section-hd"><h2>Creative Reels &amp; GIF Ads (${crs.length})</h2>
+      <span class="note">MP4 for Reels Ads; palette-optimized GIFs for blog embeds &amp; feed creatives.</span></div>
+      <div class="grid c3">${crs.slice(0, 6).map((cr) => `<div class="card">
+        ${cr.gif_url ? `<img src="${esc(cr.gif_url)}" alt="" style="width:100%;max-height:220px;object-fit:contain;border-radius:10px;margin-bottom:10px" loading="lazy">` : ''}
+        <div class="row" style="gap:6px;margin-bottom:6px">
+          <span class="tag idle">${esc(String(cr.archetype).replace(/_/g, ' '))}</span>
+          <span class="tag ${cr.compliance_ok ? 'ok' : 'err'}">${cr.compliance_ok ? 'Policy OK' : 'Review'}</span>
+        </div>
+        <div style="font-weight:620;margin-bottom:4px">${esc(cr.headline)}</div>
+        <div class="hint" style="margin-bottom:10px">${esc((cr.primary_text || '').slice(0, 110))}…</div>
+        <div class="row" style="gap:8px">
+          <button class="btn sm" onclick="UI.adsRenderCreative(${cr.id})">Render MP4 + GIF</button>
+          ${cr.gif_url ? `<a class="btn ghost sm" href="${esc(cr.gif_url)}" target="_blank" rel="noopener">Open GIF</a>` : ''}
+        </div>
+      </div>`).join('')}</div>`;
+  }
+
+  const auds = d.audiences || [];
+  const decs = d.decisions || [];
+  html += `<div class="grid c2" style="margin-top:16px">
+    <div class="card"><h3>Target Audiences (${auds.length})</h3>
+      ${auds.map((au) => `<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)">
+        <span><b>${esc(au.name)}</b> <span class="tag idle">${esc(au.kind)}</span></span>
+        <span class="mono hint">${fmt(au.estimated_size)}</span>
+      </div>`).join('') || '<div class="hint">Click "Plan blog + book funnel" to build audiences.</div>'}
+    </div>
+    <div class="card"><h3>Optimizer Decisions &amp; CAPI Events (${decs.length})</h3>
+      ${decs.slice(0, 8).map((dc) => `<div style="padding:6px 0;border-bottom:1px solid var(--line)">
+        <span class="tag ${dc.action === 'pause_ad' ? 'err' : dc.action === 'scale_up' ? 'ok' : 'idle'}">${esc(dc.action)}</span>
+        <span style="margin-left:6px">${esc(dc.reason)}</span>
+      </div>`).join('') || '<div class="hint">No optimizer decisions recorded yet.</div>'}
+    </div>
+  </div>`;
+
+  return html;
+};
+
+V.settings = () => {
+  const o = S.overview, sys = S.system;
+  if (!o) return skeleton();
+  const a = account();
+
+  let html = '';
+
+  if (a) {
+    html += `<div class="card">
+      <h3>@${esc(a.handle)}</h3>
+      <div class="hint">Autopilot publishes without asking. Leave it off until the
+        queue consistently looks the way you want.</div>
+      <div class="grid c2" style="margin-top:16px">
+        <label class="f"><span>Display name</span>
+          <input type="text" id="s-name" value="${esc(a.display_name)}"></label>
+        <label class="f"><span>Timezone</span>
+          <input type="text" id="s-tz" value="${esc(a.timezone)}"
+            placeholder="Africa/Harare"></label>
+        <label class="f"><span>Posts per day</span>
+          <input type="number" id="s-ppd" step="0.5" min="0.5" max="25"
+            value="${a.posts_per_day}"></label>
+        <label class="f"><span>Status</span>
+          <select id="s-status">
+            ${['active', 'paused', 'draft'].map((v) =>
+              `<option value="${v}" ${a.status === v ? 'selected' : ''}>${v}</option>`).join('')}
+          </select></label>
+      </div>
+      <div class="grid c2" style="margin-bottom:4px">
+        <label class="f"><span>Palette</span>
+          <select id="s-palette">
+            ${['auto','sage','clay','slate','mist','ink','bloom'].map((p) =>
+              `<option value="${p}" ${(a.brand?.palette || 'sage') === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select></label>
+        <label class="f"><span>Layout</span>
+          <select id="s-layout">
+            ${['editorial','centered','framed'].map((l) =>
+              `<option value="${l}" ${(a.brand?.layout || 'editorial') === l ? 'selected' : ''}>${l}</option>`).join('')}
+          </select></label>
+      </div>
+      <div class="hint" style="margin:-6px 0 16px">
+        Compare them all with <code class="mono">python scripts/style_preview.py</code>.
+        Changing either re-renders anything still in the queue.
+      </div>
+      <label class="switch" style="margin-bottom:16px">
+        <input type="checkbox" id="s-auto" ${a.autopilot ? 'checked' : ''}>
+        <span class="track"></span>
+        <span>Autopilot — publish without manual approval</span>
+      </label>
+      ${audioPanel()}
+      <div style="display:flex;gap:9px;flex-wrap:wrap">
+        <button class="btn primary" onclick="UI.saveAccount()">Save</button>
+        <button class="btn" onclick="UI.connect()">Connection…</button>
+        <button class="btn ghost" onclick="UI.newAccount()">+ Add account</button>
+        <button class="btn danger" onclick="UI.delAccount()">Delete account</button>
+      </div>
+    </div>`;
+  }
+
+  html += `<div class="section-hd"><h2>System</h2></div>`;
+  if (sys) {
+    const m = sys.memory || {}, s = m.system || {};
+    html += `<div class="grid c3">
+      ${statCard('Process memory', Math.round(m.rss_mb || 0) + ' MB',
+        `ceiling ${m.ceiling_mb} MB`)}
+      ${statCard('Host memory', s.total_mb ? Math.round(s.available_mb) + ' MB' : '—',
+        s.total_mb ? `free of ${Math.round(s.total_mb)} MB` : 'unknown')}
+      ${statCard('Caption engine', sys.llm?.live ? esc(sys.llm.provider) : 'offline',
+        sys.llm?.live ? 'model connected' : 'templates, no API key needed')}
+    </div>`;
+
+    html += `<div class="card" style="margin-top:14px">
+      <h3>Capabilities</h3>
+      <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:8px">
+        <span class="tag ${sys.ffmpeg ? 'ok' : 'err'}">ffmpeg ${sys.ffmpeg ? 'found' : 'missing'}</span>
+        <span class="tag ${sys.fonts?.bold ? 'ok' : 'wait'}">${sys.fonts?.bold ? 'fonts ok' : 'default font'}</span>
+        <span class="tag ${sys.dry_run ? 'wait' : 'ok'}">${sys.dry_run ? 'dry run' : 'live'}</span>
+        <span class="tag ${sys.private_adapter_enabled ? 'err' : 'ok'}">
+          private adapter ${sys.private_adapter_enabled ? 'ENABLED' : 'off'}</span>
+      </div>
+      ${sys.private_adapter_enabled ? `<div class="banner danger" style="margin-top:14px">
+        <div>The private adapter is enabled. It drives Instagram's internal API,
+        which breaches the Terms of Use and can get the account restricted or
+        disabled. Everything that earns money here works on the official API —
+        see <code class="mono">docs/ADAPTERS.md</code>.</div></div>` : ''}
+    </div>`;
+
+    const jobs = sys.scheduler?.jobs || [];
+    html += `<div class="section-hd"><h2>Scheduled jobs</h2>
+      <span class="note">${sys.scheduler?.running ? 'Running' : 'Stopped'}</span></div>
+      <div class="card pad-0"><table>
+        <thead><tr><th>Job</th><th>Does</th><th>Next run</th><th></th></tr></thead>
+        <tbody>${jobs.map((j) => `<tr>
+          <td class="mono">${esc(j.id)}</td>
+          <td class="hint">${esc(j.name)}</td>
+          <td class="hint">${j.next_run ? new Date(j.next_run).toLocaleTimeString() : '—'}</td>
+          <td class="num"><button class="btn ghost sm" data-job="${esc(j.id)}">Run now</button></td>
+        </tr>`).join('')}</tbody></table></div>`;
+  }
+
+  html += `<div class="section-hd"><h2>Log</h2></div><div class="card">${renderLog()}</div>`;
+  return html;
+};
+
+function audioPanel() {
+  const au = S.audio;
+  if (!au) return '';
+
+  const supported = au.supported;
+  const warn = supported ? '' : `<div class="banner" style="margin:12px 0">
+    <div>This connection can't reach Instagram's audio catalogue. The Audio API
+    needs the <b>Facebook Login</b> auth path — apps on Instagram Login are
+    excluded. Cadence will mix a local royalty-free track instead; drop files in
+    <code class="mono">${esc(au.music_dir || 'cadence/assets/music')}</code>.</div></div>`;
+
+  const trialPct = Math.round((au.trial_rate || 0) * 100);
+
+  return `<div style="border-top:1px solid var(--line);margin:18px 0 0;padding-top:18px">
+    <h3 style="margin-bottom:10px">Audio &amp; reach</h3>
+    ${warn}
+    <label class="switch" style="margin-bottom:14px">
+      <input type="checkbox" id="s-audio" ${au.use_trending_audio ? 'checked' : ''}
+        ${supported ? '' : 'disabled'}>
+      <span class="track"></span>
+      <span>Attach Instagram audio to Reels
+        <span class="hint">${au.instagram_tracks} cached ·
+          <b style="color:var(--sage)">${au.trending_now || 0} trending now</b> ·
+          ${au.original_sounds || 0} original sounds · ${au.local_tracks} local</span></span>
+    </label>
+
+    ${(au.viral || []).length ? `<div style="margin-bottom:16px">
+      <div class="hint" style="margin-bottom:8px">Trending right now — freshness
+        decays over about a week, so these rotate on their own:</div>
+      <div class="card pad-0" style="background:var(--bg)"><table>
+        <thead><tr><th>Sound</th><th>Type</th><th class="num">Rank</th>
+          <th class="num">Length</th><th class="num">Freshness</th></tr></thead>
+        <tbody>${au.viral.slice(0, 6).map((t) => `<tr>
+          <td>${esc(t.title || t.audio_id)}
+            ${t.artist ? `<span class="hint"> ${esc(t.artist)}</span>` : ''}</td>
+          <td><span class="tag ${t.audio_type === 'original_sound' ? 'violet' : 'idle'}">
+            ${t.audio_type === 'original_sound' ? 'original' : 'music'}</span></td>
+          <td class="num mono">#${t.trending_rank}</td>
+          <td class="num mono">${(t.duration_ms / 1000).toFixed(0)}s</td>
+          <td class="num"><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+            <div class="bar-track" style="width:48px"><div class="bar-fill"
+              style="width:${Math.round(t.freshness * 100)}%"></div></div>
+            <span class="mono">${Math.round(t.freshness * 100)}</span></div></td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </div>` : ''}
+
+    <label class="f" style="max-width:320px">
+      <span>Trial Reels — ${trialPct}% of Reels go to non-followers first</span>
+      <input type="number" id="s-trial" min="0" max="100" step="5" value="${trialPct}"
+        ${au.trial_supported ? '' : 'disabled'}>
+      <span class="hint" style="margin-top:5px;display:block">
+        A trial is shown only to people who don't follow you, so it tests content
+        cold without spending your audience's attention. Instagram can graduate a
+        winner to your feed by itself. 25–30% is a sensible setting.</span>
+    </label>
+
+    <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:6px">
+      <button class="btn ghost sm" onclick="UI.refreshAudio()"
+        ${supported ? '' : 'disabled'}>Refresh trending audio</button>
+      <button class="btn ghost sm" onclick="UI.runJob('recycle')">Recycle winners now</button>
+    </div>
+
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+      <div class="hint" style="margin-bottom:8px"><b>Instagram Viral Sound Zone</b> — search trending
+        music &amp; original sounds and pin any track directly to the next queued Reel:</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input type="text" id="ig-sound-q" placeholder="Search trending sound or creator…"
+          style="max-width:260px">
+        <select id="ig-sound-type" style="max-width:160px">
+          <option value="">All sounds</option>
+          <option value="music">Music only</option>
+          <option value="original_sound">Original sounds</option>
+        </select>
+        <button class="btn sm" onclick="UI.searchAudio()">Search sounds</button>
+      </div>
+      <div id="ig-sound-results" style="margin-top:10px"></div>
+    </div>
+
+    ${(au.top || []).length ? `<div style="margin-top:16px">
+      <div class="hint" style="margin-bottom:8px">Tracks that performed best for you:</div>
+      ${au.top.slice(0, 5).map((t) => `<div class="bar-row">
+        <div class="lbl" style="width:150px;flex:0 0 150px">${esc(t.title || t.audio_id)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.round(t.est * 100)}%"></div></div>
+        <div class="val">${t.trials}&times;</div>
+      </div>`).join('')}
+    </div>` : ''}
+  </div>`;
+}
+
+function renderLog() {
+  if (!S.events.length) return '<div class="hint">No activity recorded yet.</div>';
+  return `<div class="log">${S.events.map((e) => `
+    <div class="ln ${esc(e.level)}">
+      <span class="ts">${clock(e.ts)}</span>
+      <span class="sc">${esc(e.scope)}</span>
+      <span class="ms">${esc(e.message)}</span>
+    </div>`).join('')}</div>`;
+}
+
+const noAccount = () => `<div class="empty-state">
+  <h3>Pick an account</h3><p>Select one from the sidebar, or add your first.</p>
+  <button class="btn primary" onclick="UI.newAccount()">Add account</button></div>`;
+
+const skeleton = () => `<div class="grid c4">${'<div class="card skel" style="height:104px"></div>'.repeat(4)}</div>
+  <div class="card skel" style="height:220px;margin-top:14px"></div>`;
+
+/* ── modals ───────────────────────────────────────────────────────────── */
+let _modalReturnFocus = null;
+
+/* Escape closes the dialog. Without this the only way out of a modal is the
+ * Cancel button, which keyboard users reasonably do not expect. */
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('#modal-root').firstElementChild) {
+    event.preventDefault();
+    UI.closeModal();
+  }
+});
+
+function modal(title, hint, bodyHtml, onSubmit, submitLabel = 'Save') {
+  _modalReturnFocus = document.activeElement;
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="modal-bg" onclick="if(event.target===this)UI.closeModal()">
+    <div class="modal" role="dialog" aria-modal="true">
+      <h2>${esc(title)}</h2>
+      <div class="mh">${hint}</div>
+      <form id="modal-form">${bodyHtml}
+        <div class="foot">
+          <button type="button" class="btn ghost" onclick="UI.closeModal()">Cancel</button>
+          <button type="submit" class="btn primary">${esc(submitLabel)}</button>
+        </div>
+      </form>
+    </div></div>`;
+  $('#modal-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.target).entries());
+    try { await onSubmit(data); UI.closeModal(); } catch (err) { toast(err.message, 'err'); }
+  };
+  setTimeout(() => $('#modal-form input, #modal-form textarea')?.focus(), 60);
+}
+
+const field = (name, label, opts = {}) => `<label class="f"><span>${esc(label)}</span>
+  ${opts.textarea
+    ? `<textarea name="${name}" ${opts.required ? 'required' : ''}
+         placeholder="${esc(opts.placeholder || '')}">${esc(opts.value || '')}</textarea>`
+    : opts.select
+      ? `<select name="${name}">${opts.select.map((o) =>
+          `<option value="${esc(o.v)}" ${o.v === opts.value ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}</select>`
+      : `<input type="${opts.type || 'text'}" name="${name}" value="${esc(opts.value ?? '')}"
+           placeholder="${esc(opts.placeholder || '')}" ${opts.required ? 'required' : ''}
+           ${opts.step ? `step="${opts.step}"` : ''}>`}
+  ${opts.hint ? `<span class="hint" style="margin-top:5px;display:block">${opts.hint}</span>` : ''}
+</label>`;
+
+/* ── controller ───────────────────────────────────────────────────────── */
+const UI = {
+  go(view) { S.view = view; render(); UI.loadView(); },
+
+  pick(id) { S.accountId = id; localStorage.setItem('cadence.account', id); UI.loadView(); render(); },
+
+  toggle(id) {
+    S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id);
+    render();
+  },
+
+  closeModal() {
+    $('#modal-root').innerHTML = '';
+    // Send focus back where it came from, so keyboard users don't land at the
+    // top of the document every time they cancel.
+    if (_modalReturnFocus && document.contains(_modalReturnFocus)) {
+      try { _modalReturnFocus.focus(); } catch { /* element went away */ }
+    }
+    _modalReturnFocus = null;
+  },
+
+  async refresh() { await loadCore(); await UI.loadView(); toast('Refreshed'); },
+
+  async loadView() {
+    const id = S.accountId;
+    try {
+      if (S.view === 'queue' && id) {
+        S.posts = (await API.get(`/api/accounts/${id}/posts?limit=60`)).posts;
+      } else if (S.view === 'library' && id) {
+        const [src, atoms] = await Promise.all([
+          API.get(`/api/accounts/${id}/sources`),
+          API.get(`/api/accounts/${id}/atoms?limit=60`),
+        ]);
+        S.library = { ...src, ...atoms };
+      } else if (S.view === 'funnel' && id) {
+        const [links, funnel] = await Promise.all([
+          API.get(`/api/accounts/${id}/links`),
+          API.get(`/api/accounts/${id}/funnel`),
+        ]);
+        S.links = links; S.funnel = funnel;
+      } else if (S.view === 'analytics' && id) {
+        S.analytics = await API.get(`/api/accounts/${id}/analytics`);
+      } else if (S.view === 'report' && id) {
+        S.report = await API.get(`/api/accounts/${id}/report`);
+      } else if (S.view === 'ads' && id) {
+        S.ads = await API.get(`/api/accounts/${id}/ads`);
+      } else if (S.view === 'settings') {
+        const [sys, au] = await Promise.all([
+          API.get('/api/system'),
+          id ? API.get(`/api/accounts/${id}/audio`) : Promise.resolve(null),
+        ]);
+        S.system = sys;
+        S.audio = au;
+      }
+    } catch (e) { toast(e.message, 'err'); }
+    render();
+  },
+
+  /* ads */
+  async adsPlan() {
+    if (!S.accountId) return;
+    await act(() => API.post(`/api/accounts/${S.accountId}/ads/plan`, { render_media: false }), 'Ad funnel planned');
+    UI.loadView();
+  },
+  async adsOptimize() {
+    if (!S.accountId) return;
+    await act(() => API.post(`/api/accounts/${S.accountId}/ads/optimize`, {}), 'Synced & optimized');
+    UI.loadView();
+  },
+  async adsToggleCampaign(cid, status) {
+    if (!S.accountId) return;
+    await act(() => API.post(`/api/accounts/${S.accountId}/ads/campaign/${cid}/status`, { status }), `Campaign → ${status}`);
+    UI.loadView();
+  },
+  async adsRenderCreative(crId) {
+    if (!S.accountId) return;
+    toast('Rendering Reel MP4 + GIF…');
+    await act(() => API.post(`/api/accounts/${S.accountId}/ads/creative/${crId}/render`, {}), 'Rendered MP4 + GIF');
+    UI.loadView();
+  },
+  async adsSnippet() {
+    if (!S.accountId) return;
+    S.snippet = await API.get(`/api/accounts/${S.accountId}/ads/blogger-snippet`);
+    render();
+  },
+  async setAdFlag(key, val) {
+    await act(() => API.post('/api/flags', { [key]: val }), 'Flag updated');
+    await loadCore();
+    UI.loadView();
+  },
+
+  /* posts */
+  async approve(id) { await act(() => API.post(`/api/posts/${id}/approve`), 'Approved'); UI.loadView(); },
+  async skip(id)    { await act(() => API.post(`/api/posts/${id}/skip`), 'Skipped'); UI.loadView(); },
+  async publishNow(id) {
+    toast('Publishing…');
+    const r = await act(() => API.post(`/api/posts/${id}/publish`));
+    toast(r.ok ? 'Published' : `Did not publish: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
+    UI.loadView();
+  },
+  async rerender(id) {
+    toast('Rendering — a reel takes a minute or two…');
+    const r = await act(() => API.post(`/api/posts/${id}/render`));
+    toast(r.ok ? 'Rendered' : `Render failed: ${r.error}`, r.ok ? 'ok' : 'err');
+    UI.loadView();
+  },
+
+  editPost(id) {
+    const p = S.posts.find((x) => x.id === id);
+    if (!p) return;
+    modal('Edit post',
+      'Changing the caption takes effect immediately. Changing slide text sends the post back for a re-render.',
+      field('caption', 'Caption', { textarea: true, value: p.caption }) +
+      field('scheduled_at', 'Scheduled (local time)', {
+        type: 'text',
+        value: new Date(p.scheduled_at * 1000).toISOString().slice(0, 16).replace('T', ' '),
+        hint: 'Format: YYYY-MM-DD HH:MM',
+      }),
+      async (d) => {
+        const body = { caption: d.caption };
+        const ts = Date.parse(d.scheduled_at.replace(' ', 'T'));
+        if (!Number.isNaN(ts)) body.scheduled_at = Math.floor(ts / 1000);
+        await API.patch(`/api/posts/${id}`, body);
+        toast('Saved'); UI.loadView();
+      });
+  },
+
+  async plan() {
+    toast('Planning…');
+    const r = await act(() => API.post(`/api/accounts/${S.accountId}/plan`, { days: 3 }));
+    toast(r.planned ? `Queued ${r.planned} post${r.planned > 1 ? 's' : ''}`
+                    : 'Nothing to add — the queue is already full or the library is empty.');
+    await loadCore(); UI.loadView();
+  },
+
+  async planReels(count = 15) {
+    return UI.planBatch('reel', count);
+  },
+
+  async planBatch(mode = 'reel', count = 15) {
+    toast(`Planning ${count} unique ${mode} post(s)…`);
+    const r = await act(() => API.post(`/api/accounts/${S.accountId}/plan`, {
+      count, days: 1, mode,
+    }));
+    toast(`Created ${r.created || 0} unique post(s)` +
+          (r.skipped_dupes ? ` (${r.skipped_dupes} duplicate skipped)` : ''));
+    await loadCore(); UI.loadView();
+  },
+
+  async atomise() {
+    toast('Working through the backlog…');
+    const r = await act(() => API.post(`/api/accounts/${S.accountId}/atomise`));
+    toast(`Created ${r.atoms} new pieces`);
+    UI.loadView();
+  },
+
+  async setLive(pause) {
+    const goingLive = !pause;
+    const msg = goingLive
+      ? 'Go live? Scheduled posts will start publishing to Instagram for real.'
+      : 'Pause publishing? Cadence keeps planning and rendering, but nothing will be sent.';
+    if (!confirm(msg)) return;
+    await act(() => API.post('/api/flags', { dry_run: !goingLive }),
+      goingLive ? 'Live — posts will now publish' : 'Paused — nothing will be sent');
+    await loadCore();
+    render();
+  },
+
+  async refreshAudio() {
+    toast('Asking Instagram for trending audio…');
+    const r = await act(() => API.post(`/api/accounts/${S.accountId}/audio/refresh`));
+    toast(`Cached ${r.cached} track(s)`);
+    UI.loadView();
+  },
+
+  async searchAudio() {
+    const q = ($('#ig-sound-q')?.value || '').trim();
+    const audio_type = $('#ig-sound-type')?.value || '';
+    const box = $('#ig-sound-results');
+    if (box) box.innerHTML = '<div class="hint">Searching Viral Sound Zone…</div>';
+    try {
+      const qs = new URLSearchParams({ q, audio_type, limit: '12' });
+      const res = await API.get(`/api/accounts/${S.accountId}/audio/search?${qs.toString()}`);
+      const tracks = res.tracks || [];
+      if (!box) return;
+      if (!tracks.length) {
+        box.innerHTML = '<div class="hint">No matching sounds found.</div>';
+        return;
+      }
+      box.innerHTML = `<div class="card pad-0" style="background:var(--bg)"><table>
+        <tbody>${tracks.map((t) => `<tr>
+          <td><b>${esc(t.title || t.audio_id)}</b>
+            ${t.artist ? `<span class="hint"> ${esc(t.artist)}</span>` : ''}</td>
+          <td><span class="tag ${t.audio_type === 'original_sound' ? 'violet' : 'idle'}">${t.audio_type === 'original_sound' ? 'original' : 'music'}</span></td>
+          <td class="num mono">${t.duration_ms ? Math.round(t.duration_ms / 1000) + 's' : '—'}</td>
+          <td class="num"><button class="btn ghost sm" onclick="UI.pinAudio('${esc(t.audio_id)}')">Pin to next Reel</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>`;
+    } catch (e) {
+      if (box) box.innerHTML = `<div class="hint">Search failed: ${esc(e.message)}</div>`;
+    }
+  },
+
+  async pinAudio(audioId) {
+    const target = (S.posts || []).find((p) =>
+      p.format === 'reel' && ['planned', 'ready', 'awaiting_approval', 'approved'].includes(p.status)
+    );
+    if (!target) {
+      toast('Queue a Reel first before pinning a sound.', 'err');
+      return;
+    }
+    await act(() => API.post(`/api/posts/${target.id}/audio`, { audio_id: audioId, mix_mode: 'voice_bed' }),
+      `Pinned sound to Reel #${target.id}`);
+    await loadCore(); UI.loadView();
+  },
+
+  async runJob(id) {
+    toast(`Running ${id}…`);
+    const r = await act(() => API.post(`/api/jobs/${id}/run`));
+    toast(r.ok ? `${id}: ${JSON.stringify(r.result)}` : `${id} failed: ${r.error}`,
+          r.ok ? 'ok' : 'err');
+    await loadCore(); UI.loadView();
+  },
+
+  /* accounts */
+  newAccount() {
+    modal('Add an Instagram account',
+      'Start with the handle and the blog you want it to promote. You can connect credentials next.',
+      field('handle', 'Instagram handle', { required: true, placeholder: 'balancebodyblueprint' }) +
+      field('display_name', 'Brand name', { placeholder: 'Balance Body Blueprint' }) +
+      field('blog_url', 'Blog or RSS feed', {
+        placeholder: 'https://balancebodyblueprint.blogspot.com/',
+        hint: 'A plain blog URL works — Cadence finds the feed itself.' }) +
+      field('timezone', 'Timezone', { value: Intl.DateTimeFormat().resolvedOptions().timeZone }) +
+      field('posts_per_day', 'Posts per day', { type: 'number', step: '0.5', value: '1.5' }) +
+      field('adapter', 'Connection', {
+        select: [{ v: 'graph', l: 'Official Graph API (recommended)' },
+                 { v: 'private', l: 'Private API — violates Instagram ToS' }],
+        value: 'graph' }),
+      async (d) => {
+        const r = await API.post('/api/accounts', d);
+        toast(`Added @${r.handle}`);
+        await loadCore();
+        UI.pick(r.id);
+      }, 'Add account');
+  },
+
+  connect() {
+    const a = account();
+    if (!a) return;
+    const graph = a.adapter === 'graph';
+    modal(`Connect @${a.handle}`,
+      graph
+        ? 'From your Meta app: the Instagram Business account ID and a long-lived access token with instagram_content_publish, instagram_manage_comments and instagram_manage_messages. See docs/SETUP_GRAPH_API.md.'
+        : '<b style="color:var(--danger)">This uses Instagram\'s internal API and breaches the Terms of Use.</b> The account can be restricted or permanently disabled. Everything that earns money here works on the official API instead.',
+      graph
+        ? field('ig_user_id', 'Instagram Business account ID', { required: true }) +
+          field('fb_page_id', 'Facebook Page ID', { hint: 'Optional, but useful for troubleshooting.' }) +
+          field('access_token', 'Long-lived access token', { type: 'password', required: true })
+        : field('password', 'Instagram password', { type: 'password', required: true }),
+      async (d) => {
+        toast('Verifying with Instagram…');
+        const r = await API.post(`/api/accounts/${a.id}/connect`, { adapter: a.adapter, ...d });
+        toast(`Connected — ${fmt(r.followers)} followers`);
+        await loadCore(); UI.loadView();
+      }, 'Connect');
+  },
+
+  async saveAccount() {
+    const body = {
+      display_name: $('#s-name').value,
+      timezone: $('#s-tz').value,
+      posts_per_day: parseFloat($('#s-ppd').value),
+      status: $('#s-status').value,
+      autopilot: $('#s-auto').checked ? 1 : 0,
+    };
+    const pal = $('#s-palette'), lay = $('#s-layout');
+    if (pal && lay) body.brand = { palette: pal.value, layout: lay.value };
+    const audioToggle = $('#s-audio');
+    if (audioToggle) body.use_trending_audio = audioToggle.checked ? 1 : 0;
+    const trial = $('#s-trial');
+    if (trial) body.trial_rate = Math.max(0, Math.min(100, parseFloat(trial.value) || 0)) / 100;
+    await act(() => API.patch(`/api/accounts/${S.accountId}`, body), 'Saved');
+    await loadCore(); render();
+  },
+
+  async delAccount() {
+    const a = account();
+    if (!confirm(`Delete @${a.handle} and everything belonging to it? This cannot be undone.`)) return;
+    await act(() => API.del(`/api/accounts/${a.id}`), 'Deleted');
+    S.accountId = null;
+    await loadCore(); UI.go('overview');
+  },
+
+  /* sources, links, rules */
+  addSource() {
+    modal('Add a content source',
+      'Any RSS or Atom feed. Backfilling walks the archive so the library starts full instead of empty.',
+      field('url', 'Blog or feed URL', { required: true,
+        placeholder: 'https://balancebodyblueprint.blogspot.com/' }) +
+      field('label', 'Label', { placeholder: 'blog' }) +
+      `<label class="switch" style="margin-bottom:8px">
+        <input type="checkbox" name="backfill" checked><span class="track"></span>
+        <span>Backfill the archive now (up to 150 posts)</span></label>`,
+      async (d) => {
+        toast('Reading the feed…');
+        const r = await API.post(`/api/accounts/${S.accountId}/sources`,
+          { ...d, backfill: !!d.backfill });
+        toast(`Ingested ${r.added + (r.backfilled || 0)} articles → ${r.atoms} content pieces`);
+        await loadCore(); UI.loadView();
+      }, 'Add source');
+  },
+
+  addLink() {
+    modal('New trackable link',
+      'Clicks through this link are attributed to whichever post produced them.',
+      field('target_url', 'Destination URL', { required: true, type: 'url',
+        placeholder: 'https://selar.com/...' }) +
+      field('label', 'Label', { placeholder: 'The Clear Skin Reset' }) +
+      field('product', 'Product name', {
+        hint: 'Must match what your storefront sends on a sale, so revenue attaches correctly.' }) +
+      field('price', 'Price', { type: 'number', step: '0.01', value: '0' }) +
+      `<label class="switch"><input type="checkbox" name="in_bio" checked>
+        <span class="track"></span><span>Show on the link-in-bio page</span></label>`,
+      async (d) => {
+        await API.post(`/api/accounts/${S.accountId}/links`,
+          { ...d, price: parseFloat(d.price || 0), in_bio: !!d.in_bio });
+        toast('Link created'); UI.loadView();
+      }, 'Create link');
+  },
+
+  async delLink(id) {
+    if (!confirm('Delete this link? Anyone who has it will get a 404.')) return;
+    await act(() => API.del(`/api/links/${id}`), 'Deleted'); UI.loadView();
+  },
+
+  addRule() {
+    modal('New comment-to-DM trigger',
+      'When someone comments this word on any of your posts, Cadence DMs them the message below and replies publicly under their comment.',
+      field('keyword', 'Trigger word', { required: true, placeholder: 'RESET',
+        hint: 'One word, matched whole — "resetting" will not trigger "RESET".' }) +
+      field('reply_text', 'The DM', { textarea: true, required: true,
+        placeholder: "Hey! Here's the guide I promised: https://…" }) +
+      field('cap_per_day', 'Daily cap', { type: 'number', value: '150' }),
+      async (d) => {
+        await API.post(`/api/accounts/${S.accountId}/dm-rules`,
+          { ...d, cap_per_day: parseInt(d.cap_per_day || 150, 10) });
+        toast('Trigger created'); UI.loadView();
+      }, 'Create trigger');
+  },
+
+  async delRule(id) {
+    await act(() => API.del(`/api/dm-rules/${id}`), 'Deleted'); UI.loadView();
+  },
+
+  async handled(id) {
+    await act(() => API.post(`/api/comments/${id}/handled`)); UI.loadView();
+  },
+};
+
+window.UI = UI;
+window.copy = copy;
+
+/* ── boot ─────────────────────────────────────────────────────────────── */
+/* Is the user mid-interaction? The background poll re-renders by replacing
+ * innerHTML, which destroys focus, selection and any unsaved input. Before
+ * this guard, typing a timezone into Settings lost your keystrokes every 30
+ * seconds. */
+function isUserBusy() {
+  if ($('#modal-root').firstElementChild) return true;      // a dialog is open
+  const el = document.activeElement;
+  if (el && (el.isContentEditable
+      || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return true;
+  const sel = window.getSelection && window.getSelection();
+  if (sel && !sel.isCollapsed && String(sel).trim().length > 0) return true;
+  return false;
+}
+
+function render() {
+  renderRail();
+  renderHeader();
+  const view = $('#view');
+  const top = view.scrollTop;
+  view.innerHTML = (V[S.view] || V.overview)();
+  view.scrollTop = top;
+}
+
+async function loadCore() {
+  try {
+    const [o, ev] = await Promise.all([API.get('/api/overview'), API.get('/api/events?limit=60')]);
+    S.overview = o;
+    S.events = ev.events;
+    if (!S.accountId || !o.accounts.some((a) => a.id === S.accountId)) {
+      const saved = parseInt(localStorage.getItem('cadence.account') || '0', 10);
+      S.accountId = o.accounts.some((a) => a.id === saved) ? saved : (o.accounts[0]?.id ?? null);
+    }
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+(async function boot() {
+  await loadCore();
+  render();
+  await UI.loadView();
+  // Poll quietly. Only the cheap endpoints, only when the tab is visible, and
+  // never while the user is in the middle of something.
+  setInterval(async () => {
+    if (document.hidden) return;
+    if (isUserBusy()) return;
+    await loadCore();
+
+    // Settings is a form, not a live view. Re-rendering it would discard
+    // unsaved edits, so only the sidebar chrome refreshes here.
+    if (S.view === 'settings') { renderRail(); return; }
+
+    if (S.view === 'overview' || S.view === 'queue') await UI.loadView();
+    else render();
+  }, 30000);
+})();

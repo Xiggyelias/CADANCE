@@ -1,0 +1,647 @@
+"""The pipeline: plan → render → approve → publish → measure → learn.
+
+Each stage is a separate idempotent job. Nothing holds state in memory between
+ticks, so the process can be killed at any moment and resume from SQLite with
+no duplicate posts and no lost work.
+
+Stage order and timing:
+  plan     every 3 h   — keep ~3 days of queue ahead
+  render   every 10 min — render anything due inside the next 2 h
+  publish  every 2 min  — publish what is due and approved
+  measure  every 2 h    — pull insights for posts 1 h to 30 d old
+  funnel   every 5 min  — comment-to-DM
+  triage   every 20 min — comment replies
+  learn    every 6 h    — fold rewards into the bandit
+"""
+from __future__ import annotations
+
+import time
+import traceback
+from typing import Any
+
+from . import flags
+from .config import settings
+from .content import (atomizer, audio, ingest, render_hyperframes,
+                      render_image, render_video, voiceover)
+from .content.brand import Brand
+from .content.strategy import plan_ahead, learn as learn_arms, recycle_winners
+from .db import ex, jdump, jload, log_event, now, q, q1, rows_to_dicts
+from .funnel import links as flinks
+from .growth import dm, engage
+from .instagram import effective_capabilities, for_account
+from .instagram.base import AuthError, MediaSpec, PublishError
+from .instagram.ratelimit import check, record
+from .memory import headroom_ok, reclaim
+
+RENDER_LEAD_S = 4 * 3600       # render well ahead to sustain 10-15 Reels/day
+MAX_PUBLISH_ATTEMPTS = 4
+
+
+def active_accounts() -> list[dict[str, Any]]:
+    return rows_to_dicts(q("SELECT * FROM accounts WHERE status='active'"))
+
+
+def brand_for(account: dict[str, Any]) -> Brand:
+    brand = Brand.from_json(jload(account.get("brand_json"), {}))
+    if not brand.handle:
+        brand.handle = account.get("handle", "")
+    if not brand.blog_url and account.get("id"):
+        src = q1("SELECT url FROM sources WHERE account_id=? ORDER BY id LIMIT 1", (account["id"],))
+        if src and src["url"]:
+            import re
+            m = re.match(r"^(https?://[^/]+)", str(src["url"]).strip())
+            if m:
+                brand.blog_url = m.group(1) + "/"
+    return brand
+
+
+def _fail(post_id: int, message: str, *, retryable: bool, retry_status: str) -> None:
+    """Record a failure.
+
+    `retry_status` must be a status some job actually polls for, or the post
+    silently stalls: job_render only picks up 'planned', job_publish only
+    'approved'. Parking a retryable failure anywhere else strands it forever.
+    """
+    row = q1("SELECT attempts FROM posts WHERE id=?", (post_id,))
+    attempts = int(row["attempts"] if row else 0) + 1
+    status = "failed"
+    if retryable and attempts < MAX_PUBLISH_ATTEMPTS:
+        status = retry_status
+    ex(
+        "UPDATE posts SET status=?, error=?, attempts=? WHERE id=?",
+        (status, message[:400], attempts, post_id),
+    )
+    log_event(
+        f"post {post_id} failed ({attempts}/{MAX_PUBLISH_ATTEMPTS}): {message}",
+        level="error", scope="pipeline",
+    )
+
+
+# ── stage: ingest ───────────────────────────────────────────────────────────
+def job_ingest() -> dict[str, Any]:
+    report = {"polled": 0, "articles": 0, "atoms": 0}
+    for account in active_accounts():
+        res = ingest.poll_all(int(account["id"]))
+        report["polled"] += res["sources"]
+        report["articles"] += res["added"]
+        report["atoms"] += atomizer.atomise_pending(int(account["id"]), limit=6)
+        try:
+            atomizer.enrich_with_llm(int(account["id"]), batch=8)
+        except Exception as exc:
+            log_event(f"atom enrichment skipped: {exc}", level="warn", scope="pipeline")
+    return report
+
+
+# ── stage: plan ─────────────────────────────────────────────────────────────
+def job_plan() -> dict[str, Any]:
+    report = {"planned": 0}
+    for account in active_accounts():
+        brand = brand_for(account)
+        try:
+            report["planned"] += plan_ahead(int(account["id"]), brand, days=3)
+        except Exception as exc:
+            log_event(f"planning failed for @{account['handle']}: {exc}",
+                      level="error", scope="pipeline")
+    return report
+
+
+# ── stage: render ───────────────────────────────────────────────────────────
+def render_post(post_id: int) -> bool:
+    post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
+    if not post:
+        return False
+    account = q1("SELECT * FROM accounts WHERE id=?", (post["account_id"],))
+    if not account:
+        return False
+
+    brand = brand_for(dict(account))
+    slides = jload(post["slides_json"], [])
+    if not slides:
+        _fail(post_id, "no slide script", retryable=False, retry_status="planned")
+        return False
+
+    fmt = post["format"]
+    topic = post["topic"]
+    ex("UPDATE posts SET status='rendering' WHERE id=?", (post_id,))
+
+    choice = audio.AudioChoice()
+    gif_path = ""
+    archetype = ""
+    try:
+        if fmt == "carousel":
+            media = render_image.render_carousel(slides, brand, topic)
+        elif fmt == "image":
+            s = slides[0]
+            media = [render_image.render_single(
+                s.get("text", ""), brand, topic,
+                support=s.get("support", ""), kicker=s.get("kicker", ""),
+            )]
+        elif fmt == "story":
+            s = slides[0]
+            media = [render_image.render_story_frame(
+                s.get("text", ""), brand, topic,
+                keyword=post["cta_keyword"], support=s.get("support", ""),
+            )]
+        elif fmt == "reel":
+            texts = [s.get("text", "") for s in slides]
+            estimated = sum(render_video.plan_durations(texts)) + render_video.LOOP_TAIL_S
+            hook_style = post["hook_style"] or "plain"
+            archetype = (post["archetype"] or "").strip() or render_hyperframes.choose_archetype(
+                slides, hook_style=hook_style, topic=topic,
+            )
+
+            # Synthesize compelling neural AI voiceover beats first when enabled so
+            # animation scene cuts & live subtitles lock strictly to speech timestamps.
+            vo_plan = voiceover.synthesize_reel_voiceover(
+                slides, topic=topic, name=f"reel{post_id}",
+            )
+
+            # Decide audio before rendering: when voiceover is active we duck ambient
+            # music cleanly underneath (`audio_volume <= 22`, `video_volume = 100`).
+            choice = audio.choose(
+                dict(account), topic=topic,
+                duration_s=(vo_plan.total_duration_s if vo_plan.ok else estimated),
+                adapter=_safe_adapter(dict(account)),
+                has_voiceover=vo_plan.ok,
+            )
+
+            # Ride a short viral sound by pacing silent decks to it.
+            target = 0.0
+            if not vo_plan.ok and choice.is_viral and 8.0 <= choice.duration_s < estimated:
+                target = choice.duration_s
+                log_event(
+                    f"pacing reel to a {choice.duration_s:.0f}s trending sound "
+                    f"(was ~{estimated:.0f}s)",
+                    scope="render", post_id=post_id,
+                )
+
+            media = []
+            is_mock_audio = str(choice.audio_id).startswith("mock_")
+            use_preview_bed = (
+                choice.source != "ig_audio"
+                or flags.dry_run()
+                or is_mock_audio
+            )
+            bed_path = ""
+            bed_title = ""
+            if use_preview_bed:
+                bed_path, bed_title = audio.preview_bed_path(choice, topic=topic)
+                if bed_title and not choice.preview_title:
+                    choice.preview_title = bed_title
+
+            if render_hyperframes.enabled():
+                # Richer motion when the sidecar or local CLI is up. It is
+                # explicitly optional, so a failure here is not a failed post.
+                try:
+                    hf_mp4 = render_hyperframes.render(
+                        slides, brand, topic,
+                        name=f"reel{post_id}",
+                        archetype=archetype,
+                        hook_style=hook_style,
+                        voiceover_plan=vo_plan,
+                    )
+                    if vo_plan.ok and vo_plan.audio_path:
+                        cues = render_hyperframes.resolve_visual_cues(
+                            list(vo_plan.scene_durations or []),
+                            list(vo_plan.word_events or []),
+                        )
+                        cut_pts = list(cues["cut_times"])
+                        if use_preview_bed and bed_path:
+                            choice.baked_music = True
+                        # `audio_volume` stores 1..100 IG API mix level; map ducked preview
+                        # gain smoothly above normalized -15 LUFS bed so beat breathes under speech.
+                        bed_gain = max(0.28, min(0.42, choice.audio_volume / 100.0 + 0.14))
+                        hf_mp4 = render_video.mix_voiceover_and_music(
+                            hf_mp4,
+                            vo_plan.audio_path,
+                            music_path=(bed_path if use_preview_bed else None),
+                            music_volume=bed_gain,
+                            cut_times=cut_pts,
+                        )
+                    elif bed_path and use_preview_bed:
+                        choice.baked_music = True
+                        hf_mp4 = render_video.mux_audio(
+                            hf_mp4, bed_path, volume=max(0.45, choice.audio_volume / 100.0),
+                        )
+                    media = [hf_mp4]
+                    # Close visual loop cleanly inside the final quiet musical resolve tail.
+                    if media:
+                        media = [render_video.close_loop(
+                            media[0], tail_s=0.55 if vo_plan.ok else render_video.LOOP_TAIL_S
+                        )]
+                except render_hyperframes.HyperFramesUnavailable as exc:
+                    log_event(
+                        f"hyperframes unavailable, using the builtin renderer: {exc}",
+                        level="warn", scope="render", post_id=post_id,
+                    )
+            if not media:
+                # Kinetic path: every frame drawn, so words arrive on a
+                # stagger instead of whole slides cross-fading. The old
+                # still-per-slide renderer is kept as the fallback because it
+                # needs a fraction of the frames — useful if a host is too
+                # slow, or if this ever fails on an odd slide script.
+                fallback_aud = (bed_path if use_preview_bed else
+                                (choice.local_path if choice.source == "local" else None))
+                try:
+                    media = [render_video.render_kinetic_reel(
+                        slides, brand, topic,
+                        audio_path=fallback_aud,
+                        audio_volume=choice.audio_volume,
+                        loop=True,
+                        target_duration_s=target,
+                    )]
+                except Exception as exc:
+                    log_event(
+                        f"kinetic render failed, falling back to stills: {exc}",
+                        level="warn", scope="render", post_id=post_id,
+                    )
+                    frames = render_image.render_reel_frames(slides, brand, topic)
+                    media = [render_video.render_reel(
+                        frames, texts,
+                        audio_path=fallback_aud,
+                        audio_volume=choice.audio_volume,
+                        loop=True,
+                        target_duration_s=target,
+                    )]
+            if media and settings().generate_gif:
+                try:
+                    gif_path = render_video.mp4_to_gif(
+                        media[0],
+                        out_path=str(settings().media_path / f"reel{post_id}.gif"),
+                        width=540,
+                        fps=15,
+                    )
+                except Exception as exc:
+                    log_event(
+                        f"gif export skipped for post {post_id}: {exc}",
+                        level="warn", scope="render", post_id=post_id,
+                    )
+        else:
+            _fail(post_id, f"unknown format {fmt}", retryable=False, retry_status="planned")
+            return False
+    except Exception as exc:
+        _fail(post_id, f"render failed: {exc}", retryable=True, retry_status="planned")
+        return False
+    finally:
+        reclaim()
+
+    # A CC-BY track obliges us to credit it; append once, in the caption.
+    caption = post["caption"]
+    if choice.attribution and choice.attribution not in caption:
+        caption = f"{caption}\n\n{choice.attribution}"[:2200]
+
+    autopilot = bool(account["autopilot"]) or flags.autopilot()
+    status = "approved" if autopilot else "awaiting_approval"
+    ex(
+        """UPDATE posts SET media_json=?, gif_path=?, archetype=?, status=?,
+               error='', audio_json=?, caption=?, loop_safe=? WHERE id=?""",
+        (jdump(media), gif_path, archetype, status, jdump(choice.to_json()),
+         caption, 1 if fmt == "reel" else 0, post_id),
+    )
+    log_event(
+        f"rendered post {post_id} ({fmt}, {len(media)} file(s)"
+        + (", gif" if gif_path else "")
+        + f") → {status}"
+        + (f"; audio: {choice.describe()}" if fmt == "reel" else ""),
+        scope="pipeline",
+    )
+    return True
+
+
+def _safe_adapter(account: dict[str, Any]):
+    """An adapter, or None. Rendering must not fail because Instagram is down."""
+    try:
+        return for_account(account)
+    except Exception:
+        return None
+
+
+def job_render(limit: int = 4) -> dict[str, Any]:
+    if not headroom_ok(need_mb=140):
+        return {"rendered": 0, "deferred": True}
+
+    rows = q(
+        """SELECT id FROM posts
+            WHERE status IN ('planned') AND scheduled_at <= ?
+            ORDER BY scheduled_at ASC LIMIT ?""",
+        (now() + RENDER_LEAD_S, limit),
+    )
+    count = 0
+    for row in rows:
+        if not headroom_ok(need_mb=140):
+            break
+        if render_post(int(row["id"])):
+            count += 1
+    return {"rendered": count, "deferred": False}
+
+
+# ── stage: publish ──────────────────────────────────────────────────────────
+def publish_post(post_id: int) -> bool:
+    post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
+    if not post:
+        return False
+    account = q1("SELECT * FROM accounts WHERE id=?", (post["account_id"],))
+    if not account:
+        return False
+    account_id = int(account["id"])
+
+    ok, reason = check(account_id, "publish")
+    if not ok:
+        log_event(f"publish held for post {post_id}: {reason}", scope="pipeline")
+        return False
+
+    media = jload(post["media_json"], [])
+    if not media:
+        _fail(post_id, "no rendered media", retryable=True, retry_status="planned")
+        return False
+
+    ex("UPDATE posts SET status='publishing' WHERE id=?", (post_id,))
+
+    try:
+        adapter = for_account(dict(account))
+        remaining = adapter.remaining_publish_quota()
+        if remaining == 0:
+            ex("UPDATE posts SET status='approved' WHERE id=?", (post_id,))
+            log_event("Instagram daily publish quota exhausted; holding",
+                      level="warn", scope="pipeline")
+            return False
+
+        choice = audio.AudioChoice.from_json(jload(post["audio_json"], {}))
+        caps = effective_capabilities(dict(account))
+
+        attach_audio_id = ""
+        if choice.source == "ig_audio":
+            is_mock_id = str(choice.audio_id).startswith("mock_")
+            if not flags.dry_run() and is_mock_id:
+                # Never ship a dry-run mock_* id to Meta; fetch real live audio if unbaked.
+                if not choice.baked_music and caps.get("trending_audio", False):
+                    fresh_choice = audio.choose(
+                        dict(account), topic=post["topic"], adapter=adapter,
+                        has_voiceover=settings().voiceover_enabled,
+                    )
+                    if (
+                        fresh_choice.source == "ig_audio"
+                        and fresh_choice.audio_id
+                        and not str(fresh_choice.audio_id).startswith("mock_")
+                    ):
+                        attach_audio_id = fresh_choice.audio_id
+                        choice.audio_volume = fresh_choice.audio_volume
+                        choice.video_volume = fresh_choice.video_volume
+            elif not (not flags.dry_run() and choice.baked_music):
+                attach_audio_id = choice.audio_id
+
+        spec = MediaSpec(
+            format=post["format"],
+            files=media,
+            caption=post["caption"],
+            share_to_feed=True,
+            # Only Instagram-hosted audio goes on the container; a local or pre-baked
+            # track is already mixed into the file.
+            audio_id=attach_audio_id,
+            audio_volume=choice.audio_volume,
+            video_volume=choice.video_volume,
+            trial=bool(post["is_trial"]) and caps.get("trial_reels", False),
+            # Cadence draws every frame itself, so this is simply true.
+            is_ai_generated=True,
+        )
+        result = adapter.publish(spec)
+    except AuthError as exc:
+        ex("UPDATE accounts SET status='error', last_error=? WHERE id=?",
+           (str(exc)[:300], account_id))
+        _fail(post_id, str(exc), retryable=False, retry_status="approved")
+        return False
+    except PublishError as exc:
+        _fail(post_id, str(exc), retryable=exc.retryable, retry_status="approved")
+        record(account_id, "publish", ok=False, detail=str(exc)[:120])
+        return False
+    except Exception as exc:
+        _fail(post_id, f"unexpected: {exc}\n{traceback.format_exc()[:300]}",
+              retryable=True, retry_status="approved")
+        return False
+
+    record(account_id, "publish", ok=True, detail=post["format"])
+    if spec.audio_id:
+        audio.mark_track_used(account_id, spec.audio_id)
+    ex(
+        """UPDATE posts SET status='published', published_at=?, ig_media_id=?,
+               permalink=?, error='' WHERE id=?""",
+        (now(), result.media_id, result.permalink, post_id),
+    )
+    log_event(f"published post {post_id} → {result.permalink or result.media_id}",
+              scope="pipeline", account_id=account_id)
+    return True
+
+
+def job_publish(limit: int = 2) -> dict[str, Any]:
+    rows = q(
+        """SELECT id FROM posts
+            WHERE status='approved' AND scheduled_at <= ?
+            ORDER BY scheduled_at ASC LIMIT ?""",
+        (now(), limit),
+    )
+    published = sum(1 for r in rows if publish_post(int(r["id"])))
+    return {"published": published}
+
+
+# ── stage: measure ──────────────────────────────────────────────────────────
+def job_measure(limit: int = 25) -> dict[str, Any]:
+    captured = 0
+    for account in active_accounts():
+        account_id = int(account["id"])
+        try:
+            adapter = for_account(account)
+        except Exception as exc:
+            log_event(f"adapter unavailable for @{account['handle']}: {exc}",
+                      level="warn", scope="pipeline")
+            continue
+
+        rows = q(
+            """SELECT id, ig_media_id FROM posts
+                WHERE account_id=? AND status='published' AND ig_media_id != ''
+                  AND published_at > ? AND published_at < ?
+                ORDER BY published_at DESC LIMIT ?""",
+            (account_id, now() - 30 * 86400, now() - 1800, limit),
+        )
+        for row in rows:
+            try:
+                ins = adapter.insights(row["ig_media_id"])
+            except Exception:
+                continue
+            ex(
+                """INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
+                       comments,saves,shares,plays,watch_s,follows,profile_taps,replays)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (row["id"], now(), ins.reach, ins.impressions, ins.likes,
+                 ins.comments, ins.saves, ins.shares, ins.plays, ins.watch_s,
+                 ins.follows, ins.profile_taps, ins.replays),
+            )
+            captured += 1
+
+        try:
+            stats = adapter.profile()
+            ex(
+                """INSERT INTO account_metrics(account_id,captured_at,followers,
+                       following,media_count,reach_28d) VALUES(?,?,?,?,?,?)""",
+                (account_id, now(), stats.followers, stats.following,
+                 stats.media_count, stats.reach_28d),
+            )
+        except Exception:
+            pass
+
+    return {"captured": captured}
+
+
+# ── stage: funnel & engagement ──────────────────────────────────────────────
+def job_funnel() -> dict[str, Any]:
+    totals = {"seen": 0, "sent": 0}
+    for account in active_accounts():
+        try:
+            res = dm.scan_and_fulfil(account)
+            totals["seen"] += res["seen"]
+            totals["sent"] += res["sent"]
+        except Exception as exc:
+            log_event(f"funnel failed for @{account['handle']}: {exc}",
+                      level="error", scope="pipeline")
+    return totals
+
+
+def job_triage() -> dict[str, Any]:
+    totals = {"classified": 0, "replied": 0, "flagged": 0}
+    for account in active_accounts():
+        try:
+            res = engage.triage(account)
+            for k in totals:
+                totals[k] += res.get(k, 0)
+        except Exception as exc:
+            log_event(f"triage failed for @{account['handle']}: {exc}",
+                      level="error", scope="pipeline")
+    return totals
+
+
+# ── stage: learn & housekeeping ─────────────────────────────────────────────
+def job_learn() -> dict[str, Any]:
+    total = sum(learn_arms(int(a["id"])) for a in active_accounts())
+    return {"learned": total}
+
+
+def job_recycle() -> dict[str, Any]:
+    """Re-cut proven old posts into new formats."""
+    created = 0
+    for account in active_accounts():
+        try:
+            created += recycle_winners(int(account["id"]), brand_for(account), limit=2)
+        except Exception as exc:
+            log_event(f"recycle failed for @{account['handle']}: {exc}",
+                      level="error", scope="pipeline")
+    return {"recycled": created}
+
+
+def job_audio() -> dict[str, Any]:
+    """Keep the trending-audio cache warm so a render never waits on a search."""
+    cached = 0
+    for account in active_accounts():
+        if not int(account.get("use_trending_audio", 1) or 0):
+            continue
+        adapter = _safe_adapter(dict(account))
+        if adapter is None:
+            continue
+        try:
+            cached += audio.refresh_trending(dict(account), adapter)
+        except Exception as exc:
+            log_event(f"audio refresh failed for @{account['handle']}: {exc}",
+                      level="warn", scope="pipeline")
+    return {"tracks_cached": cached}
+
+
+def job_backup() -> dict[str, Any]:
+    """Daily snapshot of the database."""
+    from . import backup
+
+    return backup.run()
+
+
+def job_housekeeping() -> dict[str, Any]:
+    removed = render_video.cleanup_media(keep_days=21)
+    reclaim()
+    try:
+        from .db import connect
+
+        connect().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
+    return {"media_removed": removed}
+
+
+def job_ads_plan() -> dict[str, Any]:
+    """Ensure blog-first + book-sales ad funnels exist for active accounts with ads configured."""
+    from .ads import planner
+
+    planned = 0
+    for account in active_accounts():
+        if not planner.get_ad_account(account["id"]):
+            continue
+        try:
+            res = planner.plan_funnel_campaigns(account["id"], render_media=False)
+            planned += int(res.get("ads_created", 0))
+        except Exception as exc:
+            log_event(f"ads plan failed for @{account['handle']}: {exc}",
+                      level="warn", scope="ads")
+    return {"ads_created": planned}
+
+
+def job_ads_sync() -> dict[str, Any]:
+    """Pull paid-ad insights & reconcile local conversions."""
+    from .ads import optimizer, planner
+
+    synced = 0
+    for account in active_accounts():
+        if not planner.get_ad_account(account["id"]):
+            continue
+        try:
+            res = optimizer.sync_ad_metrics(account["id"])
+            synced += int(res.get("synced", 0))
+        except Exception as exc:
+            log_event(f"ads sync failed for @{account['handle']}: {exc}",
+                      level="warn", scope="ads")
+    return {"ads_synced": synced}
+
+
+def job_ads_optimize() -> dict[str, Any]:
+    """Run autonomous stop-loss, learning guard, scale & fatigue rotation."""
+    from .ads import optimizer, planner
+
+    decisions = 0
+    for account in active_accounts():
+        if not planner.get_ad_account(account["id"]):
+            continue
+        try:
+            res = optimizer.evaluate_and_optimize(account["id"])
+            decisions += len(res.get("decisions", []))
+        except Exception as exc:
+            log_event(f"ads optimize failed for @{account['handle']}: {exc}",
+                      level="warn", scope="ads")
+    return {"decisions": decisions}
+
+
+# ── one full cycle, for the CLI and the smoke test ──────────────────────────
+def run_once(account_id: int | None = None, *, verbose: bool = True) -> dict[str, Any]:
+    started = time.time()
+    report: dict[str, Any] = {}
+    stages = [
+        ("ingest", job_ingest), ("audio", job_audio), ("plan", job_plan),
+        ("render", job_render), ("publish", job_publish), ("measure", job_measure),
+        ("funnel", job_funnel), ("triage", job_triage), ("learn", job_learn),
+        ("recycle", job_recycle),
+        ("ads_sync", job_ads_sync), ("ads_opt", job_ads_optimize),
+        ("backup", job_backup),
+    ]
+    for name, fn in stages:
+        try:
+            report[name] = fn()
+        except Exception as exc:
+            report[name] = {"error": str(exc)}
+            log_event(f"stage {name} crashed: {exc}", level="error", scope="pipeline")
+        if verbose:
+            print(f"  {name:<9} {report[name]}")
+    report["elapsed_s"] = round(time.time() - started, 1)
+    return report

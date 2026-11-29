@@ -1,0 +1,1192 @@
+"""FastAPI application: dashboard API, public redirects, webhooks.
+
+Route groups:
+  /                 dashboard (single-page, no build step)
+  /api/*            JSON API the dashboard talks to
+  /l/<slug>         trackable redirect
+  /b/<handle>       hosted link-in-bio page
+  /c/<token>        conversion webhook for your storefront
+  /m/<file>         rendered media (Instagram fetches from here)
+  /webhooks/instagram   Meta webhook for live comment events
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import pathlib
+import time
+from typing import Any
+
+from fastapi import (
+    Body, Cookie, Depends, FastAPI, Form, HTTPException, Query, Request, Response,
+)
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse,
+)
+from fastapi.staticfiles import StaticFiles
+
+from .. import flags, memory, scheduler
+from ..config import encrypt, settings
+from ..content import atomizer, audio, hashtags, ingest, strategy
+from ..content.brand import PALETTES, Brand
+from ..db import (
+    ex, init_db, jdump, jload, log_event, now, q, q1, row_to_dict, rows_to_dicts,
+)
+from ..funnel import links as flinks
+from ..growth import dm, engage
+from ..instagram import effective_capabilities, for_account, invalidate
+from ..instagram.base import AuthError
+from ..instagram.ratelimit import usage
+from ..pipeline import brand_for, publish_post, render_post
+
+app = FastAPI(title="Cadence", docs_url=None, redoc_url=None, openapi_url=None)
+
+SESSION_COOKIE = "cadence_session"
+SESSION_TTL = 30 * 86400
+
+
+# ── auth ────────────────────────────────────────────────────────────────────
+def _sign(payload: str) -> str:
+    key = (settings().secret_key or "cadence-local").encode()
+    return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def make_session() -> str:
+    exp = str(now() + SESSION_TTL)
+    return f"{exp}.{_sign(exp)}"
+
+
+def valid_session(token: str | None) -> bool:
+    if not settings().admin_password:
+        return True       # no password configured → localhost-only, open
+    if not token or "." not in token:
+        return False
+    exp, sig = token.rsplit(".", 1)
+    if not hmac.compare_digest(_sign(exp), sig):
+        return False
+    try:
+        return int(exp) > now()
+    except ValueError:
+        return False
+
+
+def require_auth(cadence_session: str | None = Cookie(default=None)) -> bool:
+    if not valid_session(cadence_session):
+        raise HTTPException(status_code=401, detail="Sign in required")
+    return True
+
+
+Auth = Depends(require_auth)
+
+
+# ── lifecycle ───────────────────────────────────────────────────────────────
+@app.on_event("startup")
+def _startup() -> None:
+    init_db()
+    settings().media_path.mkdir(parents=True, exist_ok=True)
+    scheduler.start()
+    gaps = settings().is_production_ready()
+    mode = "DRY RUN" if flags.dry_run() else "LIVE"
+    log_event(f"Cadence started ({mode}); {len(gaps)} config gap(s)", scope="app")
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    scheduler.stop()
+
+
+# ── dashboard shell ─────────────────────────────────────────────────────────
+@app.get("/", response_class=HTMLResponse)
+def dashboard(cadence_session: str | None = Cookie(default=None)) -> Any:
+    if not valid_session(cadence_session):
+        return FileResponse(settings().web_path / "login.html")
+    return FileResponse(settings().web_path / "index.html")
+
+
+@app.post("/login")
+def login(password: str = Form(...)) -> Any:
+    expected = settings().admin_password
+    if not expected or not hmac.compare_digest(password, expected):
+        time.sleep(1.0)
+        return RedirectResponse("/?error=1", status_code=303)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(
+        SESSION_COOKIE, make_session(), max_age=SESSION_TTL,
+        httponly=True, samesite="lax",
+    )
+    return resp
+
+
+@app.post("/logout")
+def logout() -> Any:
+    resp = RedirectResponse("/", status_code=303)
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
+
+
+# ── media (Instagram fetches from here — must stay public) ──────────────────
+@app.get("/health")
+def health() -> Any:
+    """Unauthenticated liveness probe for Docker/systemd/uptime monitors.
+
+    Deliberately leaks nothing: no account names, no config, no counts.
+    """
+    try:
+        q1("SELECT 1")
+        return {"ok": True, "scheduler": bool(scheduler.status().get("running"))}
+    except Exception:
+        return JSONResponse({"ok": False}, status_code=503)
+
+
+@app.get("/m/{filename}")
+def serve_media(filename: str) -> Any:
+    safe = pathlib.Path(filename).name
+    path = settings().media_path / safe
+    if not path.exists() or not path.is_file():
+        raise HTTPException(404, "not found")
+    ctype = mimetypes.guess_type(safe)[0] or "application/octet-stream"
+    return FileResponse(
+        path, media_type=ctype,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+# ── trackable redirect ──────────────────────────────────────────────────────
+@app.get("/l/{slug}")
+def follow_link(
+    slug: str,
+    request: Request,
+    s: str = Query(default=""),
+    ad_id: int | None = Query(default=None),
+    fbclid: str = Query(default=""),
+) -> Any:
+    client = request.client.host if request.client else ""
+    ua = request.headers.get("user-agent", "")
+    fbp = request.cookies.get("_fbp", "")
+    link = flinks.record_click(
+        slug,
+        ip=client,
+        ua=ua,
+        referrer=request.headers.get("referer", ""),
+        source=s or "link",
+        ad_id=ad_id,
+        fbclid=fbclid,
+        fbp=fbp,
+    )
+    if not link:
+        raise HTTPException(404, "link not found")
+    return RedirectResponse(link["destination"], status_code=302)
+
+
+# ── hosted link-in-bio ──────────────────────────────────────────────────────
+@app.get("/b/{handle}", response_class=HTMLResponse)
+def bio_page(handle: str) -> Any:
+    account = q1("SELECT * FROM accounts WHERE handle=?", (handle.lstrip("@"),))
+    if not account:
+        raise HTTPException(404, "not found")
+    brand = brand_for(dict(account))
+    items = flinks.bio_links(int(account["id"]))
+    pal = brand.palette_for("general")
+
+    def rgb(c):
+        return f"rgb({c[0]},{c[1]},{c[2]})"
+
+    cards = "\n".join(
+        f"""<a class="card" href="/l/{i['slug']}?s=bio">
+              <span class="label">{_esc(i['label'] or i['product'] or 'Open')}</span>
+              {f'<span class="price">${i["price"]:.2f}</span>'.replace('.00','') if i['price'] else ''}
+            </a>"""
+        for i in items
+    )
+    if not cards:
+        cards = '<p class="empty">No links yet.</p>'
+
+    html = f"""<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_esc(brand.name)}</title>
+<meta name="description" content="{_esc(brand.niche)}">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:{rgb(pal.bg)};color:{rgb(pal.ink)};
+ font:16px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+ min-height:100vh;display:flex;justify-content:center;padding:56px 20px}}
+.wrap{{width:100%;max-width:440px}}
+h1{{font-size:26px;letter-spacing:-.02em;margin-bottom:6px}}
+.sub{{color:{rgb(pal.ink_soft)};font-size:15px;margin-bottom:34px}}
+.card{{display:flex;justify-content:space-between;align-items:center;gap:12px;
+ background:{rgb(pal.bg_alt)};color:inherit;text-decoration:none;
+ padding:18px 20px;border-radius:14px;margin-bottom:12px;
+ border:1px solid rgba(0,0,0,.06);transition:transform .15s,box-shadow .15s}}
+.card:hover{{transform:translateY(-2px);box-shadow:0 8px 24px rgba(0,0,0,.09)}}
+.label{{font-weight:600}}
+.price{{background:{rgb(pal.accent)};color:{rgb(pal.accent_ink)};
+ font-size:13px;font-weight:700;padding:4px 10px;border-radius:99px;white-space:nowrap}}
+.empty{{color:{rgb(pal.ink_soft)}}}
+footer{{margin-top:36px;font-size:12px;color:{rgb(pal.ink_soft)};text-align:center}}
+</style></head><body><div class="wrap">
+<h1>{_esc(brand.name)}</h1>
+<p class="sub">{_esc(brand.niche)}</p>
+{cards}
+<footer>{_esc(brand.disclaimer)}</footer>
+</div></body></html>"""
+    return HTMLResponse(html)
+
+
+def _esc(s: str) -> str:
+    return (str(s or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+# ── conversion webhook ──────────────────────────────────────────────────────
+@app.post("/c/{token}")
+async def conversion_webhook(token: str, request: Request) -> Any:
+    """Called by your storefront when a sale completes.
+
+    Payload (all optional except value):
+      {"value": 12.99, "currency": "USD", "product": "Clear Skin Reset",
+       "ref": "order_123", "slug": "ab12cd3"}
+
+    Selar, Gumroad and Payhip can all post a custom webhook; map their field
+    names in docs/CONVERSIONS.md.
+    """
+    account_id = flinks.account_for_token(token)
+    if account_id is None:
+        raise HTTPException(404, "unknown token")
+
+    try:
+        body = await request.json()
+    except Exception:
+        form = await request.form()
+        body = dict(form)
+
+    value = body.get("value") or body.get("amount") or body.get("total") or 0
+    try:
+        value = float(str(value).replace("$", "").replace(",", ""))
+    except ValueError:
+        value = 0.0
+
+    ad_id_raw = body.get("ad_id")
+    ad_id = int(ad_id_raw) if ad_id_raw not in (None, "", 0, "0") else None
+
+    result = flinks.record_conversion(
+        account_id,
+        value=value,
+        currency=str(body.get("currency") or "USD")[:8],
+        product=str(body.get("product") or body.get("product_name") or "")[:120],
+        external_ref=str(body.get("ref") or body.get("order_id")
+                         or body.get("id") or "")[:120],
+        slug=str(body.get("slug") or "")[:32],
+        ad_id=ad_id,
+        event_id=str(body.get("event_id") or "")[:64],
+        fbclid=str(body.get("fbclid") or "")[:120],
+        fbp=str(body.get("fbp") or "")[:120],
+        email=str(body.get("email") or "")[:120],
+    )
+    return {"ok": True, **result}
+
+
+# ── Instagram webhook ───────────────────────────────────────────────────────
+@app.get("/webhooks/instagram", response_class=PlainTextResponse)
+def verify_webhook(
+    hub_mode: str = Query("", alias="hub.mode"),
+    hub_challenge: str = Query("", alias="hub.challenge"),
+    hub_verify_token: str = Query("", alias="hub.verify_token"),
+) -> Any:
+    expected = settings().meta_webhook_verify_token
+    if hub_mode == "subscribe" and expected and hub_verify_token == expected:
+        return PlainTextResponse(hub_challenge)
+    raise HTTPException(403, "verification failed")
+
+
+@app.post("/webhooks/instagram")
+async def instagram_webhook(request: Request) -> Any:
+    """Live comment events — makes the DM funnel respond in seconds rather
+    than on the 5-minute poll. Signature-verified against the app secret."""
+    raw = await request.body()
+    secret = settings().meta_app_secret
+    sig = request.headers.get("x-hub-signature-256", "")
+    if secret:
+        expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            log_event("webhook signature rejected", level="warn", scope="webhook")
+            raise HTTPException(403, "bad signature")
+
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return {"ok": True}
+
+    handled = 0
+    for entry in payload.get("entry", []):
+        ig_id = str(entry.get("id", ""))
+        account = q1("SELECT * FROM accounts WHERE ig_user_id=?", (ig_id,))
+        if not account:
+            continue
+        account = dict(account)
+
+        for change in entry.get("changes", []):
+            if change.get("field") != "comments":
+                continue
+            value = change.get("value") or {}
+            comment_id = str(value.get("id", ""))
+            text = str(value.get("text", ""))
+            media_id = str((value.get("media") or {}).get("id", ""))
+            user = str((value.get("from") or {}).get("username", ""))
+            if not comment_id:
+                continue
+
+            post = q1(
+                "SELECT id FROM posts WHERE account_id=? AND ig_media_id=?",
+                (account["id"], media_id),
+            )
+            ex(
+                """INSERT OR IGNORE INTO comments(account_id,post_id,ig_media_id,
+                       ig_comment,from_user,text,ts,handled,intent)
+                   VALUES(?,?,?,?,?,?,?,0,'')""",
+                (account["id"], post["id"] if post else None, media_id,
+                 comment_id, user, text, now()),
+            )
+
+            if flags.dry_run():
+                continue
+            try:
+                adapter = for_account(account)
+                status = dm.process_comment(
+                    account,
+                    {"ig_comment": comment_id, "text": text, "from_user": user},
+                    adapter,
+                )
+                if status == "sent":
+                    ex("UPDATE comments SET handled=1, intent='keyword' WHERE ig_comment=?",
+                       (comment_id,))
+                    handled += 1
+            except Exception as exc:
+                log_event(f"webhook funnel failed: {exc}", level="error", scope="webhook")
+
+    return {"ok": True, "handled": handled}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  API
+# ══════════════════════════════════════════════════════════════════════════
+@app.get("/api/overview")
+def api_overview(_: bool = Auth) -> Any:
+    accounts = rows_to_dicts(q("SELECT * FROM accounts ORDER BY id"))
+    out = []
+    for a in accounts:
+        aid = int(a["id"])
+        latest = q1(
+            """SELECT followers, reach_28d FROM account_metrics
+                WHERE account_id=? ORDER BY captured_at DESC LIMIT 1""", (aid,)
+        )
+        prev = q1(
+            """SELECT followers FROM account_metrics
+                WHERE account_id=? AND captured_at < ?
+                ORDER BY captured_at DESC LIMIT 1""",
+            (aid, now() - 7 * 86400),
+        )
+        queued = q1(
+            """SELECT COUNT(*) n FROM posts WHERE account_id=?
+                AND status IN ('planned','rendering','ready','awaiting_approval','approved')""",
+            (aid,),
+        )
+        pending = q1(
+            "SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='awaiting_approval'",
+            (aid,),
+        )
+        published_7d = q1(
+            """SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='published'
+                AND published_at > ?""", (aid, now() - 7 * 86400),
+        )
+        followers = int(latest["followers"]) if latest else 0
+        expires = int(a.get("token_expires_at") or 0)
+        token_days = round((expires - now()) / 86400) if expires else None
+        out.append({
+            "token_days_left": token_days,
+            **{k: a[k] for k in ("id", "handle", "display_name", "adapter",
+                                 "status", "autopilot", "timezone", "posts_per_day")},
+            "followers": followers,
+            "followers_delta_7d": followers - int(prev["followers"]) if prev else 0,
+            "reach_28d": int(latest["reach_28d"]) if latest else 0,
+            "queued": int(queued["n"]) if queued else 0,
+            "awaiting_approval": int(pending["n"]) if pending else 0,
+            "published_7d": int(published_7d["n"]) if published_7d else 0,
+            "library": atomizer.library_stats(aid),
+            "revenue": flinks.revenue_summary(aid),
+            "capabilities": effective_capabilities(a),
+            "last_error": a.get("last_error", ""),
+            # Only the look — the rest of the brand kit is not needed here.
+            "brand": {
+                k: v for k, v in (jload(a.get("brand_json"), {}) or {}).items()
+                if k in ("palette", "layout", "name", "niche")
+            },
+        })
+
+    return {
+        "accounts": out,
+        "dry_run": flags.dry_run(),
+        "autopilot": flags.autopilot(),
+        "ad_dry_run": flags.ad_dry_run(),
+        "ad_autopilot": flags.ad_autopilot(),
+        "llm_provider": settings().llm_provider,
+        "scheduler": scheduler.status(),
+        "memory": memory.snapshot(),
+        "config_gaps": settings().is_production_ready() + _account_gaps(accounts),
+        "version": __import__("cadence").__version__,
+    }
+
+
+def _account_gaps(accounts: list[dict[str, Any]]) -> list[str]:
+    """Accounts that would fail the moment publishing went live.
+
+    Without this, "Go live" is clickable with no credentials connected and
+    every post fails one by one with an auth error.
+    """
+    gaps: list[str] = []
+    for a in accounts:
+        if a.get("status") not in ("active", "draft"):
+            continue
+        if (a.get("adapter") or "graph") == "graph" and not a.get("ig_user_id"):
+            gaps.append(
+                f"@{a['handle']} is not connected to Instagram yet — "
+                "Settings → Connection."
+            )
+    return gaps
+
+
+# ── accounts ────────────────────────────────────────────────────────────────
+@app.post("/api/accounts")
+def api_create_account(payload: dict = Body(...), _: bool = Auth) -> Any:
+    handle = str(payload.get("handle", "")).strip().lstrip("@")
+    if not handle:
+        raise HTTPException(400, "handle required")
+    if q1("SELECT 1 FROM accounts WHERE handle=?", (handle,)):
+        raise HTTPException(409, "that handle already exists")
+
+    brand = Brand(
+        name=payload.get("display_name") or handle,
+        handle=handle,
+        palette=payload.get("palette") or "auto",
+        niche=payload.get("niche") or "wellness",
+    )
+    account_id = ex(
+        """INSERT INTO accounts(handle,display_name,adapter,timezone,posts_per_day,
+               brand_json,status,created_at)
+           VALUES(?,?,?,?,?,?,'draft',?)""",
+        (handle, payload.get("display_name") or handle,
+         payload.get("adapter") or "graph",
+         payload.get("timezone") or "UTC",
+         float(payload.get("posts_per_day") or 1.5),
+         jdump(brand.to_json()), now()),
+    )
+
+    if payload.get("blog_url"):
+        ingest.add_source(account_id, payload["blog_url"], label="blog")
+
+    return {"id": account_id, "handle": handle}
+
+
+@app.patch("/api/accounts/{account_id}")
+def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    allowed = {"display_name", "status", "autopilot", "timezone",
+               "posts_per_day", "adapter", "use_trending_audio", "trial_rate"}
+    sets, params = [], []
+    for key, value in payload.items():
+        if key in allowed:
+            sets.append(f"{key}=?")
+            if key in ("autopilot", "use_trending_audio"):
+                params.append(int(bool(value)))
+            elif key == "trial_rate":
+                params.append(max(0.0, min(1.0, float(value))))
+            else:
+                params.append(value)
+    if sets:
+        params.append(account_id)
+        ex(f"UPDATE accounts SET {','.join(sets)} WHERE id=?", params)
+
+    if "brand" in payload and isinstance(payload["brand"], dict):
+        current = q1("SELECT brand_json FROM accounts WHERE id=?", (account_id,))
+        before = jload(current["brand_json"] if current else "", {})
+        merged = {**before, **payload["brand"]}
+        ex("UPDATE accounts SET brand_json=? WHERE id=?", (jdump(merged), account_id))
+
+        # A look change makes already-rendered media stale, so anything still
+        # in the queue goes back for a re-render in the new style.
+        if (merged.get("palette") != before.get("palette")
+                or merged.get("layout") != before.get("layout")):
+            ex(
+                "UPDATE posts SET status='planned', media_json='[]' "
+                "WHERE account_id=? AND status IN "
+                "('ready','awaiting_approval','approved')",
+                (account_id,),
+            )
+
+    invalidate(account_id)
+    return {"ok": True}
+
+
+@app.post("/api/accounts/{account_id}/connect")
+def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    """Store credentials and verify them against Instagram."""
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+
+    adapter_name = payload.get("adapter") or account["adapter"]
+    updates: list[tuple[str, Any]] = [("adapter", adapter_name)]
+
+    if adapter_name == "graph":
+        if payload.get("ig_user_id"):
+            updates.append(("ig_user_id", str(payload["ig_user_id"]).strip()))
+        if payload.get("fb_page_id"):
+            updates.append(("fb_page_id", str(payload["fb_page_id"]).strip()))
+        if payload.get("access_token"):
+            updates.append(("token_enc", encrypt(str(payload["access_token"]).strip())))
+    elif adapter_name == "private":
+        if not settings().enable_private_adapter:
+            raise HTTPException(
+                400,
+                "The private adapter is disabled. It violates the Instagram Terms of "
+                "Use and risks the account — see docs/ADAPTERS.md. Set "
+                "CADENCE_ENABLE_PRIVATE_ADAPTER=true to override.",
+            )
+        if payload.get("password"):
+            updates.append(("token_enc", encrypt(str(payload["password"]))))
+
+    ex(
+        f"UPDATE accounts SET {','.join(f'{k}=?' for k, _v in updates)} WHERE id=?",
+        [v for _k, v in updates] + [account_id],
+    )
+    invalidate(account_id)
+
+    fresh = dict(q1("SELECT * FROM accounts WHERE id=?", (account_id,)))  # type: ignore[arg-type]
+    try:
+        stats = for_account(fresh, fresh=True).verify()
+    except AuthError as exc:
+        ex("UPDATE accounts SET status='error', last_error=? WHERE id=?",
+           (str(exc)[:300], account_id))
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(400, f"Could not verify: {exc}")
+
+    # Long-lived Graph tokens last 60 days. Record the expiry so the dashboard
+    # can warn before publishing silently starts failing.
+    expires = now() + 60 * 86400 if adapter_name == "graph" else 0
+    ex("UPDATE accounts SET status='active', last_error='', token_expires_at=? WHERE id=?",
+       (expires, account_id))
+    ex(
+        """INSERT INTO account_metrics(account_id,captured_at,followers,following,
+               media_count,reach_28d) VALUES(?,?,?,?,?,?)""",
+        (account_id, now(), stats.followers, stats.following,
+         stats.media_count, stats.reach_28d),
+    )
+    return {"ok": True, "followers": stats.followers,
+            "media_count": stats.media_count,
+            "conversion_webhook": f"{settings().public_url.rstrip('/')}/c/"
+                                  f"{flinks.conversion_token(account_id)}"}
+
+
+@app.delete("/api/accounts/{account_id}")
+def api_delete_account(account_id: int, _: bool = Auth) -> Any:
+    ex("DELETE FROM accounts WHERE id=?", (account_id,))
+    invalidate(account_id)
+    return {"ok": True}
+
+
+# ── sources & library ───────────────────────────────────────────────────────
+@app.get("/api/accounts/{account_id}/sources")
+def api_sources(account_id: int, _: bool = Auth) -> Any:
+    return {
+        "sources": rows_to_dicts(q("SELECT * FROM sources WHERE account_id=?", (account_id,))),
+        "library": atomizer.library_stats(account_id),
+    }
+
+
+@app.post("/api/accounts/{account_id}/sources")
+def api_add_source(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    url = str(payload.get("url", "")).strip()
+    if not url:
+        raise HTTPException(400, "url required")
+    source_id = ingest.add_source(account_id, url, label=payload.get("label", ""))
+    source = dict(q1("SELECT * FROM sources WHERE id=?", (source_id,)))  # type: ignore[arg-type]
+    result = ingest.poll_source(source)
+    if payload.get("backfill"):
+        result["backfilled"] = ingest.backfill_source(source, max_pages=6)
+    atoms = atomizer.atomise_pending(account_id, limit=30)
+    return {"ok": True, "source_id": source_id, "atoms": atoms, **result}
+
+
+@app.post("/api/accounts/{account_id}/atomise")
+def api_atomise(account_id: int, _: bool = Auth) -> Any:
+    created = atomizer.atomise_pending(account_id, limit=40)
+    enriched = atomizer.enrich_with_llm(account_id, batch=12)
+    return {"atoms": created, "enriched": enriched,
+            "library": atomizer.library_stats(account_id)}
+
+
+@app.get("/api/accounts/{account_id}/atoms")
+def api_atoms(account_id: int, kind: str = "", limit: int = 60, _: bool = Auth) -> Any:
+    sql = "SELECT * FROM atoms WHERE account_id=?"
+    params: list[Any] = [account_id]
+    if kind:
+        sql += " AND kind=?"
+        params.append(kind)
+    sql += " ORDER BY quality DESC, id DESC LIMIT ?"
+    params.append(limit)
+    return {"atoms": rows_to_dicts(q(sql, params))}
+
+
+# ── posts ───────────────────────────────────────────────────────────────────
+@app.get("/api/accounts/{account_id}/posts")
+def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth) -> Any:
+    sql = "SELECT * FROM posts WHERE account_id=?"
+    params: list[Any] = [account_id]
+    if status:
+        sql += " AND status IN (" + ",".join("?" * len(status.split(","))) + ")"
+        params.extend(status.split(","))
+    sql += " ORDER BY scheduled_at DESC LIMIT ?"
+    params.append(limit)
+
+    posts = []
+    for row in q(sql, params):
+        post = dict(row)
+        post["hashtags"] = jload(post.pop("hashtags_json"), [])
+        post["slides"] = jload(post.pop("slides_json"), [])
+        post["audio"] = jload(post.pop("audio_json", ""), {})
+        media = jload(post.pop("media_json"), [])
+        post["media"] = [f"/m/{pathlib.Path(m).name}" for m in media]
+        gp = str(post.get("gif_path") or "")
+        post["gif_url"] = f"/m/{pathlib.Path(gp).name}" if gp else ""
+        metric = q1(
+            "SELECT * FROM metrics WHERE post_id=? ORDER BY captured_at DESC LIMIT 1",
+            (post["id"],),
+        )
+        post["metrics"] = row_to_dict(metric)
+        rev = q1("SELECT COALESCE(SUM(value),0) v FROM conversions WHERE post_id=?",
+                 (post["id"],))
+        post["revenue"] = round(float(rev["v"]) if rev else 0.0, 2)
+        posts.append(post)
+    return {"posts": posts}
+
+
+@app.post("/api/posts/{post_id}/approve")
+def api_approve(post_id: int, _: bool = Auth) -> Any:
+    ex("UPDATE posts SET status='approved', error='' WHERE id=? AND status IN "
+       "('awaiting_approval','ready','failed')", (post_id,))
+    return {"ok": True}
+
+
+@app.post("/api/posts/{post_id}/skip")
+def api_skip(post_id: int, _: bool = Auth) -> Any:
+    ex("UPDATE posts SET status='skipped' WHERE id=?", (post_id,))
+    return {"ok": True}
+
+
+@app.post("/api/posts/{post_id}/publish")
+def api_publish_now(post_id: int, _: bool = Auth) -> Any:
+    ex("UPDATE posts SET status='approved', scheduled_at=? WHERE id=?", (now(), post_id))
+    ok = publish_post(post_id)
+    post = row_to_dict(q1("SELECT status,error,permalink FROM posts WHERE id=?", (post_id,)))
+    return {"ok": ok, **post}
+
+
+@app.post("/api/posts/{post_id}/render")
+def api_render(post_id: int, _: bool = Auth) -> Any:
+    ex("UPDATE posts SET status='planned' WHERE id=?", (post_id,))
+    ok = render_post(post_id)
+    post = row_to_dict(q1("SELECT status,error,media_json FROM posts WHERE id=?", (post_id,)))
+    media = jload(post.pop("media_json", ""), [])
+    return {"ok": ok, **post, "media": [f"/m/{pathlib.Path(m).name}" for m in media]}
+
+
+@app.patch("/api/posts/{post_id}")
+def api_edit_post(post_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    sets, params = [], []
+    if "caption" in payload:
+        sets.append("caption=?")
+        params.append(str(payload["caption"])[:2200])
+    if "scheduled_at" in payload:
+        sets.append("scheduled_at=?")
+        params.append(int(payload["scheduled_at"]))
+    if "slides" in payload:
+        sets.append("slides_json=?")
+        params.append(jdump(payload["slides"]))
+        sets.append("status=?")
+        params.append("planned")      # slides changed → needs a re-render
+    if not sets:
+        return {"ok": False, "detail": "nothing to update"}
+    params.append(post_id)
+    ex(f"UPDATE posts SET {','.join(sets)} WHERE id=?", params)
+    return {"ok": True}
+
+
+@app.post("/api/accounts/{account_id}/plan")
+def api_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+    brand = brand_for(dict(account))
+    if payload.get("count"):
+        mode = str(payload.get("mode") or payload.get("format") or "reel").lower()
+        if mode not in ("reel", "carousel", "mixed"):
+            mode = "reel"
+        return strategy.generate_batch(
+            account_id, brand,
+            count=int(payload["count"]),
+            days=int(payload.get("days", 1)),
+            mode=mode,
+        )
+    created = strategy.plan_ahead(
+        account_id, brand,
+        days=int(payload.get("days", 3)),
+    )
+    return {"planned": created}
+
+
+# ── links, funnel, analytics ────────────────────────────────────────────────
+@app.get("/api/accounts/{account_id}/links")
+def api_links(account_id: int, _: bool = Auth) -> Any:
+    return {
+        "links": flinks.link_stats(account_id),
+        "bio_url": flinks.bio_url(
+            q1("SELECT handle FROM accounts WHERE id=?", (account_id,))["handle"]  # type: ignore[index]
+        ),
+        "conversion_webhook": f"{settings().public_url.rstrip('/')}/c/"
+                              f"{flinks.conversion_token(account_id)}",
+    }
+
+
+@app.post("/api/accounts/{account_id}/links")
+def api_create_link(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    url = str(payload.get("target_url", "")).strip()
+    if not url:
+        raise HTTPException(400, "target_url required")
+    return flinks.create_link(
+        account_id, url,
+        label=payload.get("label", ""),
+        product=payload.get("product", ""),
+        price=float(payload.get("price") or 0),
+        in_bio=bool(payload.get("in_bio")),
+        bio_order=int(payload.get("bio_order") or 0),
+    )
+
+
+@app.delete("/api/links/{link_id}")
+def api_delete_link(link_id: int, _: bool = Auth) -> Any:
+    ex("DELETE FROM links WHERE id=?", (link_id,))
+    return {"ok": True}
+
+
+@app.get("/api/accounts/{account_id}/funnel")
+def api_funnel(account_id: int, _: bool = Auth) -> Any:
+    return {
+        **dm.funnel_stats(account_id),
+        "engagement": engage.engagement_stats(account_id),
+        "needs_attention": engage.needs_attention(account_id),
+    }
+
+
+@app.post("/api/accounts/{account_id}/dm-rules")
+def api_create_rule(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    keyword = str(payload.get("keyword", "")).strip()
+    reply = str(payload.get("reply_text", "")).strip()
+    if not keyword or not reply:
+        raise HTTPException(400, "keyword and reply_text required")
+    rule_id = dm.create_rule(
+        account_id, keyword, reply_text=reply,
+        link_id=payload.get("link_id"),
+        cap_per_day=int(payload.get("cap_per_day") or 150),
+    )
+    return {"id": rule_id}
+
+
+@app.delete("/api/dm-rules/{rule_id}")
+def api_delete_rule(rule_id: int, _: bool = Auth) -> Any:
+    ex("DELETE FROM dm_rules WHERE id=?", (rule_id,))
+    return {"ok": True}
+
+
+@app.post("/api/comments/{comment_id}/handled")
+def api_mark_handled(comment_id: int, _: bool = Auth) -> Any:
+    engage.mark_handled(comment_id)
+    return {"ok": True}
+
+
+@app.get("/api/accounts/{account_id}/audio")
+def api_audio(account_id: int, _: bool = Auth) -> Any:
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+    caps = effective_capabilities(dict(account))
+    tracks = rows_to_dicts(q(
+        """SELECT audio_id,title,artist,duration_ms,trending_rank,used_count,
+                  trials, (CASE WHEN trials>0 THEN reward_sum/trials ELSE 0 END) AS est
+             FROM audio_tracks WHERE account_id=?
+            ORDER BY trending_rank ASC LIMIT 40""",
+        (account_id,),
+    ))
+    return {
+        **audio.library_status(account_id),
+        "tracks": tracks,
+        "viral": audio.viral_now(account_id),
+        "top": audio.top_tracks(account_id),
+        "supported": caps.get("trending_audio", False),
+        "use_trending_audio": bool(account["use_trending_audio"]),
+        "trial_rate": float(account["trial_rate"]),
+        "trial_supported": caps.get("trial_reels", False),
+    }
+
+
+@app.post("/api/accounts/{account_id}/audio/refresh")
+def api_audio_refresh(account_id: int, _: bool = Auth) -> Any:
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+    try:
+        adapter = for_account(dict(account))
+    except Exception as exc:
+        raise HTTPException(400, f"adapter unavailable: {exc}")
+    cached = audio.refresh_trending(dict(account), adapter, force=True)
+    return {"cached": cached, **audio.library_status(account_id)}
+
+
+@app.get("/api/accounts/{account_id}/audio/search")
+def api_audio_search(
+    account_id: int, q_str: str = "", audio_type: str = "", limit: int = 24,
+    q: str = "", _: bool = Auth,
+) -> Any:
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+    try:
+        adapter = for_account(dict(account))
+    except Exception:
+        adapter = None
+    query = q or q_str
+    tracks = audio.search_viral_zone(
+        account_id, adapter, query=query, audio_type=audio_type, limit=limit,
+    )
+    return {"tracks": tracks, "query": query}
+
+
+@app.post("/api/posts/{post_id}/audio")
+def api_assign_post_audio(post_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    audio_id = str(payload.get("audio_id") or "").strip()
+    if not audio_id:
+        raise HTTPException(400, "audio_id required")
+    mix_mode = str(payload.get("mix_mode") or "voice_bed")
+    try:
+        assigned = audio.assign_post_audio(post_id, audio_id, mix_mode=mix_mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "audio": assigned}
+
+
+@app.get("/api/accounts/{account_id}/analytics")
+def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
+    since = now() - days * 86400
+    growth = rows_to_dicts(q(
+        """SELECT captured_at, followers, reach_28d FROM account_metrics
+            WHERE account_id=? AND captured_at > ? ORDER BY captured_at""",
+        (account_id, since),
+    ))
+    by_format = rows_to_dicts(q(
+        """SELECT p.format,
+                  COUNT(DISTINCT p.id) posts,
+                  AVG(m.reach) avg_reach,
+                  AVG(m.saves) avg_saves,
+                  AVG(m.shares) avg_shares
+             FROM posts p JOIN metrics m ON m.post_id = p.id
+            WHERE p.account_id=? AND p.published_at > ?
+            GROUP BY p.format""",
+        (account_id, since),
+    ))
+    return {
+        "growth": growth,
+        "by_format": by_format,
+        "arms": strategy.leaderboard(account_id),
+        "format_mix": strategy.current_format_mix(account_id),
+        "revenue": flinks.revenue_summary(account_id, days),
+        "top_posts": flinks.top_earning_posts(account_id),
+        "rate_limits": usage(account_id),
+    }
+
+
+# ── system ──────────────────────────────────────────────────────────────────
+@app.get("/api/events")
+def api_events(limit: int = 80, level: str = "", _: bool = Auth) -> Any:
+    sql = "SELECT * FROM events"
+    params: list[Any] = []
+    if level:
+        sql += " WHERE level=?"
+        params.append(level)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(min(limit, 300))
+    events = rows_to_dicts(q(sql, params))
+    for e in events:
+        e["data"] = jload(e["data"], {})
+    return {"events": events}
+
+
+@app.get("/api/system")
+def api_system(_: bool = Auth) -> Any:
+    from ..content.brand import fonts_available
+    from ..content.render_video import ffmpeg_available
+    from .. import llm
+
+    return {
+        "memory": memory.snapshot(),
+        "scheduler": scheduler.status(),
+        "dry_run": flags.dry_run(),
+        "autopilot": flags.autopilot(),
+        "ffmpeg": ffmpeg_available(),
+        "fonts": fonts_available(),
+        "llm": {"provider": settings().llm_provider, "live": llm.available()},
+        "private_adapter_enabled": settings().enable_private_adapter,
+        "public_url": settings().public_url,
+        "config_gaps": settings().is_production_ready(),
+        "palettes": list(PALETTES.keys()),
+        "topics": hashtags.topics_available(),
+    }
+
+
+@app.post("/api/flags")
+def api_set_flags(payload: dict = Body(...), _: bool = Auth) -> Any:
+    """Flip dry run / autopilot / ad flags without editing .env or restarting."""
+    if "dry_run" in payload:
+        flags.set_dry_run(bool(payload["dry_run"]))
+    if "autopilot" in payload:
+        flags.set_autopilot(bool(payload["autopilot"]))
+    if "ad_dry_run" in payload:
+        flags.set_ad_dry_run(bool(payload["ad_dry_run"]))
+    if "ad_autopilot" in payload:
+        flags.set_ad_autopilot(bool(payload["ad_autopilot"]))
+    return {"ok": True, **flags.snapshot()}
+
+
+@app.post("/api/jobs/{job_id}/run")
+def api_run_job(job_id: str, _: bool = Auth) -> Any:
+    return scheduler.run_now(job_id)
+
+
+# ── autonomous paid ads ─────────────────────────────────────────────────────
+@app.get("/api/accounts/{account_id}/ads")
+def api_ads_overview(account_id: int, _: bool = Auth) -> Any:
+    from ..ads import planner as ad_planner
+
+    ad_acc = ad_planner.get_ad_account(account_id)
+    if ad_acc:
+        ad_acc.pop("access_token_enc", None)
+        ad_acc.pop("capi_token_enc", None)
+
+    campaigns = rows_to_dicts(q(
+        "SELECT * FROM ad_campaigns WHERE account_id=? ORDER BY id ASC", (account_id,),
+    ))
+    ad_sets = rows_to_dicts(q(
+        "SELECT * FROM ad_sets WHERE account_id=? ORDER BY id ASC", (account_id,),
+    ))
+    audiences = rows_to_dicts(q(
+        "SELECT * FROM ad_audiences WHERE account_id=? ORDER BY id ASC", (account_id,),
+    ))
+    creatives = []
+    for cr in rows_to_dicts(q(
+        "SELECT * FROM ad_creatives WHERE account_id=? ORDER BY id DESC LIMIT 40", (account_id,),
+    )):
+        cr["gif_url"] = f"/m/{pathlib.Path(cr['gif_path']).name}" if cr.get("gif_path") else ""
+        cr["video_url"] = f"/m/{pathlib.Path(cr['video_path']).name}" if cr.get("video_path") else ""
+        creatives.append(cr)
+
+    ads_list = []
+    tot = {"impressions": 0, "clicks": 0, "lpv": 0, "spend_cents": 0, "purchases": 0, "rev_cents": 0}
+    for ad in rows_to_dicts(q("SELECT * FROM ads WHERE account_id=? ORDER BY id DESC", (account_id,))):
+        latest = q1("SELECT * FROM ad_metrics WHERE ad_id=? ORDER BY id DESC LIMIT 1", (ad["id"],))
+        m = dict(latest) if latest else {}
+        ad["metrics"] = m
+        tot["impressions"] += int(m.get("impressions") or 0)
+        tot["clicks"] += int(m.get("clicks") or 0)
+        tot["lpv"] += int(m.get("landing_page_views") or 0)
+        tot["spend_cents"] += int(m.get("spend_cents") or 0)
+        tot["purchases"] += int(m.get("purchases") or 0)
+        tot["rev_cents"] += int(m.get("purchase_value_cents") or 0)
+        ads_list.append(ad)
+
+    tot["ctr"] = round(tot["clicks"] / tot["impressions"], 4) if tot["impressions"] else 0.0
+    tot["roas"] = round(tot["rev_cents"] / tot["spend_cents"], 2) if tot["spend_cents"] else 0.0
+
+    decisions = rows_to_dicts(q(
+        "SELECT * FROM ad_decisions WHERE account_id=? ORDER BY id DESC LIMIT 30", (account_id,),
+    ))
+    capi = rows_to_dicts(q(
+        "SELECT id, event_id, event_name, value_cents, currency, status, created_at "
+        "FROM capi_events WHERE account_id=? ORDER BY id DESC LIMIT 20", (account_id,),
+    ))
+    return {
+        "ad_account": ad_acc,
+        "summary": tot,
+        "audiences": audiences,
+        "campaigns": campaigns,
+        "ad_sets": ad_sets,
+        "creatives": creatives,
+        "ads": ads_list,
+        "decisions": decisions,
+        "capi_events": capi,
+    }
+
+
+@app.post("/api/accounts/{account_id}/ads/connect")
+def api_ads_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    from ..ads import planner as ad_planner
+
+    row = ad_planner.ensure_ad_account(
+        account_id,
+        ad_account_id=payload.get("ad_account_id"),
+        pixel_id=payload.get("pixel_id"),
+        page_id=payload.get("page_id"),
+        ig_user_id=payload.get("ig_user_id"),
+        access_token=payload.get("access_token"),
+        capi_token=payload.get("capi_token"),
+        daily_budget_cap_cents=payload.get("daily_budget_cap_cents"),
+        blog_share=payload.get("blog_share"),
+        target_cpa_cents=payload.get("target_cpa_cents"),
+        target_roas=payload.get("target_roas"),
+        autopilot=payload.get("autopilot"),
+        mode=payload.get("mode"),
+    )
+    row.pop("access_token_enc", None)
+    row.pop("capi_token_enc", None)
+    return {"ok": True, "ad_account": row}
+
+
+@app.post("/api/accounts/{account_id}/ads/plan")
+def api_ads_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
+    from ..ads import planner as ad_planner
+
+    return ad_planner.plan_funnel_campaigns(
+        account_id,
+        blog_share=payload.get("blog_share"),
+        render_media=bool(payload.get("render_media", False)),
+        activate=payload.get("activate"),
+    )
+
+
+@app.post("/api/accounts/{account_id}/ads/sync")
+def api_ads_sync(account_id: int, _: bool = Auth) -> Any:
+    from ..ads import optimizer as ad_opt
+
+    return ad_opt.sync_ad_metrics(account_id)
+
+
+@app.post("/api/accounts/{account_id}/ads/optimize")
+def api_ads_optimize(account_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
+    from ..ads import optimizer as ad_opt
+
+    ad_opt.sync_ad_metrics(account_id)
+    return ad_opt.evaluate_and_optimize(
+        account_id,
+        apply_changes=payload.get("apply_changes"),
+    )
+
+
+@app.post("/api/accounts/{account_id}/ads/campaign/{campaign_id}/status")
+def api_ads_campaign_status(
+    account_id: int, campaign_id: int, payload: dict = Body(...), _: bool = Auth,
+) -> Any:
+    from ..ads import meta_ads, planner as ad_planner
+
+    status = str(payload.get("status") or "PAUSED").upper()
+    if status not in ("ACTIVE", "PAUSED"):
+        raise HTTPException(400, "status must be ACTIVE or PAUSED")
+    cmp_row = q1(
+        "SELECT * FROM ad_campaigns WHERE id=? AND account_id=?",
+        (campaign_id, account_id),
+    )
+    if not cmp_row:
+        raise HTTPException(404, "campaign not found")
+
+    ad_acc = ad_planner.ensure_ad_account(account_id)
+    client = meta_ads.for_ad_account(ad_acc)
+    if cmp_row["meta_campaign_id"]:
+        client.update_campaign(str(cmp_row["meta_campaign_id"]), status=status)
+    ex("UPDATE ad_campaigns SET status=?, updated_at=? WHERE id=?", (status, now(), campaign_id))
+    ex("UPDATE ad_sets SET status=? WHERE campaign_id=?", (status, campaign_id))
+    ex(
+        "UPDATE ads SET status=? WHERE ad_set_id IN (SELECT id FROM ad_sets WHERE campaign_id=?)",
+        (status, campaign_id),
+    )
+    return {"ok": True, "status": status}
+
+
+@app.post("/api/accounts/{account_id}/ads/creative/{creative_id}/render")
+def api_ads_render_creative(account_id: int, creative_id: int, _: bool = Auth) -> Any:
+    from ..content import brand as bmod, render_hyperframes, render_image, render_video
+
+    cr = q1("SELECT * FROM ad_creatives WHERE id=? AND account_id=?", (creative_id, account_id))
+    acc = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not cr or not acc:
+        raise HTTPException(404, "creative not found")
+    brand = brand_for(dict(acc))
+    prod = brand.primary_product()
+    slides = [
+        {"type": "cover", "kicker": "BALANCE BODY BLUEPRINT", "text": cr["headline"], "support": cr["primary_text"][:90]},
+        {"type": "body", "index": 1, "label": "GUIDE", "text": cr["primary_text"][:100], "support": ""},
+        {"type": "cta", "text": "Tap to read & unlock the guide", "product": prod or {}},
+    ]
+    video_path = ""
+    if render_hyperframes.enabled():
+        try:
+            video_path = render_hyperframes.render(
+                slides, brand, "general", name=f"adcr{creative_id}", archetype=cr["archetype"],
+            )
+        except Exception:
+            video_path = ""
+    if not video_path:
+        frames = render_image.render_reel_frames(slides, brand, "general")
+        video_path = render_video.render_reel(frames, [s["text"] for s in slides], loop=True)
+    gif_path = render_video.mp4_to_gif(
+        video_path, out_path=str(settings().media_path / f"adcr{creative_id}.gif"),
+        width=540, fps=15,
+    )
+    ex("UPDATE ad_creatives SET video_path=?, gif_path=? WHERE id=?", (video_path, gif_path, creative_id))
+    return {
+        "ok": True,
+        "video_url": f"/m/{pathlib.Path(video_path).name}",
+        "gif_url": f"/m/{pathlib.Path(gif_path).name}",
+    }
+
+
+@app.get("/api/accounts/{account_id}/ads/blogger-snippet")
+def api_ads_blogger_snippet(account_id: int, _: bool = Auth) -> Any:
+    from ..ads import planner as ad_planner
+
+    return ad_planner.blogger_snippet(account_id)
+
+
+# ── executive pitch & shareable results report ─────────────────────────────
+@app.get("/api/accounts/{account_id}/report")
+def api_report(account_id: int, days: int = 30, format: str = "json", _: bool = Auth) -> Any:
+    from .. import report as rpt
+
+    try:
+        if format.lower() in ("md", "markdown"):
+            return PlainTextResponse(rpt.render_report_markdown(account_id))
+        return rpt.build_pitch_report(account_id, days=days)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/r/{token}", response_class=HTMLResponse)
+def public_pitch_report(token: str) -> Any:
+    from .. import report as rpt
+
+    acct = rpt.resolve_report_account(token)
+    if not acct:
+        raise HTTPException(404, "report link not found")
+    return HTMLResponse(rpt.render_report_html(int(acct["id"])))
+
+
+# ── static ──────────────────────────────────────────────────────────────────
+_web = settings().web_path
+if _web.exists():
+    app.mount("/static", StaticFiles(directory=str(_web)), name="static")

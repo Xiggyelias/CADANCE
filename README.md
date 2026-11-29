@@ -1,0 +1,317 @@
+# Cadence
+
+An autonomous Instagram growth engine that turns a blog into a feed, runs itself,
+and optimises for sales rather than likes — on a $5/month VPS.
+
+Built for [balancebodyblueprint.blogspot.com](https://balancebodyblueprint.blogspot.com/),
+but it works with any RSS/Atom feed.
+
+```
+blog feed  →  atomiser  →  strategy  →  renderer  →  Instagram  →  insights
+                  ↑                                      ↓            ↓
+                  └────────── learner ←── conversions ←── link router
+```
+
+---
+
+## What it actually does
+
+**Reads your blog.** Polls the feed, walks the archive, and breaks every article
+into reusable pieces — hooks, tips, myths, mistakes, FAQs, stats. Your blog's
+127 posts became **1,831 content pieces**, roughly a year of posting.
+
+**Decides what to post.** A Thompson-sampling bandit over
+`topic × format × hook style × hour`, so it finds what works on *your* audience
+instead of applying generic advice. The format mix is clamped to roughly
+55–70% Reels / 20–30% carousels, which is what the 2026 reach data supports:
+Reels win cold reach, carousels win saves.
+
+**Makes the media.** Supports two rendering modes controlled by
+`CADENCE_RENDER_BACKEND` (`auto` | `hyperframes` | `builtin`):
+- **Built-in lightweight renderer** (`Pillow` + `ffmpeg` + kinetic word stagger):
+  runs on a $5/month, 1 GB VPS (~300 MB peak) with no headless browser required.
+- **HyperFrames cinema renderer** (`story_cinema` HTML/Chromium + neural
+  `edge-tts` / OpenAI TTS narration): generates story-led 9:16 Reels whose cuts
+  and animations lock directly to spoken `WordBoundary` pause timestamps, plus
+  palette GIFs (`CADENCE_GENERATE_GIF=true`) for blog, DM, and ad placements.
+
+**Writes the caption.** Hook → payoff → an explicit reason to *send* the post →
+one call to action. Works with no API key at all; plug in Claude or GPT for more
+range and the structure stays enforced either way.
+
+**Adds the music.** Via Instagram's Audio API (shipped June 2026), so trending
+audio is attached by id and mixed by Instagram — legitimate, unlike the
+embed-a-commercial-track trick most automation tools use. Falls back to your own
+royalty-free library. See [MUSIC.md](docs/MUSIC.md).
+
+**Engineers for reach.** Seamless loops (replays are watch time), hard-cut first
+frames (skip rate is decided in 3 seconds), send-triggering captions that name a
+specific person, **Trial Reels** to test content on non-followers before
+spending your audience on it, and daily recycling of proven old posts into new
+formats. See [VIRAL.md](docs/VIRAL.md).
+
+**Publishes and replies.** Official Graph API. Then the part that earns money:
+someone comments `RESET`, and Cadence DMs them the guide and replies publicly
+under their comment so everyone scrolling sees the offer work.
+
+**Closes the loop.** Every outbound link is trackable, so a sale attaches to the
+post that caused it — and the learner starts favouring content that *sells*,
+not content that merely performs.
+
+---
+
+## The comment-to-DM funnel
+
+This is the system's best feature and the reason it's built on the official API.
+
+Instagram's **Private Replies** lets you send one DM to anyone who comments on
+your post, within 7 days. It is fully sanctioned — no private API, no ban risk.
+And it is the highest-converting mechanic on the platform, because:
+
+- the person **asked for it**, so the DM is welcome rather than spam
+- comments are heavily weighted by the ranker, so the CTA that drives sales also
+  drives reach
+
+Almost nothing else on Instagram does both at once. Cadence creates a trigger
+per product automatically from the offers it finds on your blog.
+
+Guards: one DM per comment ever, a per-rule daily cap, whole-word matching
+(`resetting my routine` will not fire `RESET`), and nothing sends in dry run.
+
+---
+
+## Running on a small VPS
+
+Target: **1 vCPU / 1 GB RAM**, the $4–6/month tier anywhere.
+
+Measured on this build: **36 MB idle**, 110–180 MB running, ~300 MB peak during
+a Reel render.
+
+What makes that possible is mostly what is *absent*:
+
+| Instead of | Cadence uses | Saves |
+|---|---|---|
+| Postgres | SQLite in WAL mode | ~150 MB |
+| Redis + Celery | APScheduler, 1 thread, SQLite queue | ~80 MB |
+| Selenium / Puppeteer | the HTTP API directly | ~250 MB |
+| React + node_modules | 35 KB of vanilla JS | a build step |
+| An image model | Pillow primitives | a GPU |
+| lxml | stdlib HTML parsing | ~25 MB |
+
+Plus: a memory guard that defers heavy jobs instead of risking the OOM killer,
+`ffmpeg -threads 1`, one canvas open at a time, a bounded font cache, and a
+`MemoryMax` in the unit file so systemd restarts cleanly if anything ever leaks.
+
+---
+
+## Install
+
+### On a VPS (Debian/Ubuntu)
+
+```bash
+git clone <this repo> /opt/cadence && cd /opt/cadence
+sudo bash deploy/install.sh yourdomain.com
+```
+
+Sets up swap, ffmpeg, fonts, the venv, systemd, nginx and a TLS certificate,
+and prints your dashboard password.
+
+### With Docker
+
+```bash
+cp .env.example .env
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+Put a TLS proxy in front and set `CADENCE_PUBLIC_URL` to that domain. On a 1 GB
+box the native install is still the better choice — the Docker daemon costs
+60–90 MB you could spend on a Reel render.
+
+### Locally
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt     # Windows: .venv\Scripts\pip
+cp .env.example .env
+python run.py seed-blog "https://balancebodyblueprint.blogspot.com/" yourhandle
+python run.py serve
+```
+
+Open <http://localhost:8080>. It starts in **dry run**: everything plans,
+renders and queues, nothing reaches Instagram.
+
+---
+
+## First 30 minutes
+
+1. **`python run.py doctor`** — checks ffmpeg, fonts, memory, config.
+2. **Seed the blog** (above). Watch the library fill.
+3. **Dashboard → Queue → Plan 3 days.** Read the captions. Look at the slides.
+4. **Connect Instagram** — Settings → Connection. See
+   [docs/SETUP_GRAPH_API.md](docs/SETUP_GRAPH_API.md). You need a Business or
+   Creator account linked to a Facebook Page.
+5. **Set `CADENCE_PUBLIC_URL`** to your real domain. Instagram fetches media
+   from your server, so localhost cannot work.
+6. **Funnel tab** — copy your bio link into Instagram. Point your Selar
+   webhook at the conversion URL.
+7. **Flip `CADENCE_DRY_RUN=false`.** Leave autopilot off for a week and approve
+   posts by hand. Turn it on once the queue is consistently right.
+
+---
+
+## Multiple accounts
+
+Add as many as you like — each has its own blog sources, brand kit, palette,
+timezone, posting rate, library, strategy model, links and funnel. They share
+one process and one database, which is the point: three accounts cost the same
+RAM as one.
+
+The rate limiter is per account, so they never contend.
+
+---
+
+## Configuration
+
+Everything is in `.env` (see `.env.example`). The ones that matter:
+
+| Variable | Why it matters |
+|---|---|
+| `CADENCE_DRY_RUN` | `true` until you've reviewed the queue. |
+| `CADENCE_AUTOPILOT` | `false` keeps the approval queue. Per-account override in the UI. |
+| `CADENCE_PUBLIC_URL` | Instagram fetches media from here. Must be a real HTTPS domain. |
+| `CADENCE_SECRET_KEY` | Encrypts stored tokens. `openssl rand -hex 32`. |
+| `CADENCE_MAX_RSS_MB` | Memory ceiling. 380 on a 1 GB box. |
+| `CADENCE_LLM_PROVIDER` | `offline` (default, free) / `anthropic` / `openai`. |
+
+---
+
+## Two adapters
+
+**Graph API (default).** Official, sanctioned, stable. Does Reels, carousels,
+images, Stories, insights, comment replies and the DM funnel — everything that
+earns money here.
+
+**Private API (off by default).** Drives Instagram's internal mobile API with
+your password. **This violates the Instagram Terms of Use and can get the
+account permanently disabled.** It exists only for cold DMs, follow/unfollow and
+writing the bio link — the first two of which are also the fastest way to lose
+an account, and buy followers who never purchase anything.
+
+You do not need it. Read [docs/ADAPTERS.md](docs/ADAPTERS.md) before enabling it.
+
+---
+
+## What it will not do
+
+Deliberate limits, not missing features:
+
+- **Never answers a medical question.** Anything that reads as a personal health
+  question is flagged for you and left alone — no template, no model.
+- **Never posts about sensitive subjects unaided.** Your blog has an Addiction
+  section, and an earlier build cheerfully queued a carousel titled
+  *Sex Addiction*. Articles on addiction, eating disorders, self-harm, grief and
+  similar are ingested and visible, but never atomised and never scheduled.
+  Those need a person deciding tone and framing — not a template engine and a
+  bandit optimising for shares.
+- **Softens unsupportable claims.** "cure", "guaranteed", "melts fat",
+  "overnight results" are rewritten before a caption is saved.
+- **No cold DMs on the official adapter.** Instagram offers no API for it, by
+  design, and that is the right design.
+- **No follower-count vanity.** The reward function weights sends, saves and
+  attributed revenue above likes.
+- **No engagement pods, no bought followers, no hashtag stuffing.** The hashtag
+  blocklist actively strips `#followforfollow` and its relatives, because that
+  engagement never converts and pollutes your reach pool.
+
+---
+
+## Commands
+
+```bash
+python run.py serve                     # dashboard + scheduler
+python run.py doctor                    # environment, hyperframes & voiceover check
+python run.py status                    # what works, what is missing, go-live blockers
+python run.py seed-blog <url> <handle>  # create an account from a blog
+python run.py sync-catalog [handle]     # re-scan blog & storefront books into links/DMs
+python run.py sync-music                # download curated royalty-free beats into data/music
+python run.py generate-reels 15         # queue 15 unique non-duplicate Reels
+python run.py generate-carousels 3      # queue unique photo-backed 4:5 Carousels
+python run.py report [--save]           # generate shareable Pitch & Results report
+python run.py once                      # one full pipeline cycle
+python run.py preview <post_id>         # render one post, print the caption
+python run.py render-gif <post_id>      # render HyperFrames Reel MP4 + palette GIF
+python run.py ads-plan [handle]         # plan blog-first & book-sales Meta Ads funnel
+python run.py ads-optimize [handle]     # sync ad metrics & run autonomous optimizer
+python run.py ads-status [handle]       # inspect active campaigns, audiences & CAPI
+python run.py backup                    # snapshot the database now
+python run.py style                     # show or set palette and layout
+python run.py test                      # run all offline verification suites
+python scripts/style_preview.py         # render palette + layout comparison sheets
+python scripts/reel_preview.py          # lay a rendered reel out as a filmstrip
+```
+
+---
+
+## Docs
+
+- [SETUP_GRAPH_API.md](docs/SETUP_GRAPH_API.md) — getting Instagram credentials
+- [ADS_AUTONOMY.md](docs/ADS_AUTONOMY.md) — blog-first Meta Ads, CAPI, targeting & GIF workflows
+- [VIRAL.md](docs/VIRAL.md) — what drives reach, what's automated, what needs you
+- [MUSIC.md](docs/MUSIC.md) — trending audio, licensing, and which track to pick
+- [ADAPTERS.md](docs/ADAPTERS.md) — official vs private, and the real risks
+- [CONVERSIONS.md](docs/CONVERSIONS.md) — wiring Selar/Gumroad sales back in
+- [STRATEGY.md](docs/STRATEGY.md) — how the learner works and how to tune it
+- [DEPLOY_DOKPLOY.md](docs/DEPLOY_DOKPLOY.md) — deploying on Dokploy, and the optional HyperFrames renderer
+
+---
+
+## Layout
+
+```
+cadence/
+  config.py        settings, env aliases, token encryption
+  flags.py         runtime DRY_RUN / AUTOPILOT toggles stored in SQLite
+  db.py            SQLite WAL schema, backups metadata, and helpers
+  memory.py        soft RSS headroom guard
+  backup.py        nightly SQLite snapshots
+  pipeline.py      plan → render → publish → measure → learn → ads
+  scheduler.py     APScheduler single-thread job runner
+  instagram/       base · graph · private · mock · ratelimit
+  ads/             compliance · targeting · meta_ads · planner · optimizer
+  content/         ingest · atomizer · story · voiceover · anim_worlds
+                   brand · captions · hashtags · audio · strategy
+                   render_image · render_kinetic · render_video · render_hyperframes
+  growth/          dm (comment→DM funnel) · engage (comment triage)
+  funnel/          links (redirects, bio page, Selar/CAPI attribution)
+  llm/             offline templates · Anthropic · OpenAI client wrapper
+  api/app.py       FastAPI: dashboard, media routes, redirects, webhooks
+  web/             the dashboard (zero build step)
+  assets/          music/ (royalty-free beds) · scenes/ (full-bleed 9:16 plates)
+deploy/            install.sh · systemd · nginx · Dockerfile · dokploy/
+docs/              setup, viral reach, audio API, ads autonomy, conversions, Dokploy
+scripts/           smoke_test.py · test_ads_gif_hyperframes.py · style_preview.py · reel_preview.py
+```
+
+---
+
+## Licence
+
+Yours. Use it, change it, sell with it.
+
+---
+
+## Is it deployed?
+
+Not unless you ran `deploy/install.sh` on a server. `python run.py serve` on
+your own machine is a local instance — useful for reviewing the queue, but it
+**cannot publish**, because Instagram fetches media from a public URL and
+`localhost` is not one.
+
+Run this at any time for a straight answer:
+
+```powershell
+python run.py status
+```
+
+It reports what works, what is missing, and what specifically blocks going
+live — and exits non-zero if there are blockers, so it works in a deploy check.

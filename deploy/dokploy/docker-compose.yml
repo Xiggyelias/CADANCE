@@ -1,0 +1,154 @@
+# Cadence on Dokploy
+# ─────────────────────────────────────────────────────────────────────────────
+# Paste this into Dokploy as a Docker Compose service. Dokploy supplies Traefik
+# and Let's Encrypt, so the labels below are all the routing you need.
+#
+# Why this matters beyond convenience: Instagram fetches every rendered image
+# and video from a public URL. Running locally, nothing can publish. The domain
+# Dokploy gives you is what turns this from a demo into a live system — set
+# CADENCE_PUBLIC_URL to it and the last blocker clears.
+#
+# Set DOMAIN in Dokploy's Environment tab, e.g. cadence.yourdomain.com
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  cadence:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+
+    environment:
+      # Dokploy injects these from its Environment tab.
+      CADENCE_PUBLIC_URL: "https://${DOMAIN}"
+      CADENCE_HOST: "0.0.0.0"
+      CADENCE_PORT: "8080"
+      CADENCE_DB_PATH: "/app/data/cadence.db"
+      CADENCE_MEDIA_DIR: "/app/data/media"
+
+      # Safety first: the container starts in dry run. Flip it from the
+      # dashboard's "Go live" button once the queue looks right — no redeploy.
+      CADENCE_DRY_RUN: "${CADENCE_DRY_RUN:-true}"
+      CADENCE_AUTOPILOT: "${CADENCE_AUTOPILOT:-false}"
+
+      # Required. Generate once with: openssl rand -hex 32
+      CADENCE_SECRET_KEY: "${CADENCE_SECRET_KEY:?set CADENCE_SECRET_KEY in Dokploy}"
+      CADENCE_ADMIN_PASSWORD: "${CADENCE_ADMIN_PASSWORD:?set CADENCE_ADMIN_PASSWORD in Dokploy}"
+
+      # Instagram — see docs/SETUP_GRAPH_API.md
+      META_APP_ID: "${META_APP_ID:-}"
+      META_APP_SECRET: "${META_APP_SECRET:-}"
+      META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
+
+      # Captions: 'offline' needs no key and costs nothing.
+      CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+
+      # Leave headroom for one reel render on a small host.
+      CADENCE_MAX_RSS_MB: "${CADENCE_MAX_RSS_MB:-380}"
+      CADENCE_FFMPEG_THREADS: "${CADENCE_FFMPEG_THREADS:-1}"
+
+      # Optional: hand reel rendering to the hyperframes sidecar below (`auto`
+      # uses it when running and cleanly falls back to builtin on a 1 GB host).
+      CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-auto}"
+      CADENCE_HYPERFRAMES_MODE: "${CADENCE_HYPERFRAMES_MODE:-auto}"
+      CADENCE_HYPERFRAMES_URL: "${CADENCE_HYPERFRAMES_URL:-http://hyperframes:8787}"
+      CADENCE_GENERATE_GIF: "${CADENCE_GENERATE_GIF:-true}"
+
+      # Neural storyteller narration (free `edge-tts` / optional OpenAI TTS)
+      CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-true}"
+      CADENCE_VOICEOVER_PROVIDER: "${CADENCE_VOICEOVER_PROVIDER:-auto}"
+      CADENCE_VOICEOVER_VOICE: "${CADENCE_VOICEOVER_VOICE:-}"
+
+      # Optional autonomous Meta Ads & CAPI (defaults stay simulated & paused)
+      META_AD_ACCOUNT_ID: "${META_AD_ACCOUNT_ID:-}"
+      META_PIXEL_ID: "${META_PIXEL_ID:-}"
+      META_CAPI_TOKEN: "${META_CAPI_TOKEN:-}"
+      CADENCE_AD_DRY_RUN: "${CADENCE_AD_DRY_RUN:-true}"
+      CADENCE_AD_AUTOPILOT: "${CADENCE_AD_AUTOPILOT:-false}"
+      CADENCE_AD_DAILY_BUDGET_CAP_CENTS: "${CADENCE_AD_DAILY_BUDGET_CAP_CENTS:-2500}"
+      CADENCE_AD_BLOG_SHARE: "${CADENCE_AD_BLOG_SHARE:-0.70}"
+
+    volumes:
+      # Everything that would hurt to lose: the SQLite database (encrypted
+      # Instagram tokens, the content library, what the model has learned),
+      # rendered media, and the nightly backups.
+      - cadence-data:/app/data
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.cadence.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.cadence.entrypoints=websecure"
+      - "traefik.http.routers.cadence.tls.certresolver=letsencrypt"
+      - "traefik.http.services.cadence.loadbalancer.server.port=8080"
+      # Instagram pulls media over this route; a reel can be 20 MB, so don't
+      # let a proxy buffer limit truncate it.
+      - "traefik.http.middlewares.cadence-buf.buffering.maxResponseBodyBytes=0"
+      - "traefik.http.routers.cadence.middlewares=cadence-buf"
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 60s
+      timeout: 8s
+      start_period: 40s
+      retries: 3
+
+    # A reel render peaks near 300 MB. 768 MB gives that room plus the web
+    # layer; raise it if you also enable the hyperframes profile.
+    deploy:
+      resources:
+        limits:
+          memory: ${CADENCE_MEM_LIMIT:-768M}
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    security_opt:
+      - no-new-privileges:true
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # OPTIONAL: HyperFrames renderer (HTML → MP4, via Chromium)
+  #
+  # Off by default. Start it with:  docker compose --profile hyperframes up -d
+  #
+  # Read this before enabling. HyperFrames renders by launching Chromium with
+  # Puppeteer, screenshotting every frame, then encoding with ffmpeg
+  # (src/capture/launchCaptureBrowser.ts → captureCompositionFrame.ts). That is
+  # 1-2 GB of RAM while rendering, on top of Cadence. It will NOT fit on the
+  # 1 GB box Cadence was built for — you need 4 GB minimum for both.
+  #
+  # Cadence's built-in ffmpeg renderer stays the default precisely because it
+  # does not need a browser. Enable this only if you want HyperFrames'
+  # richer motion and have the host for it.
+  # ───────────────────────────────────────────────────────────────────────────
+  hyperframes:
+    profiles: ["hyperframes"]
+    build:
+      context: ../..
+      dockerfile: deploy/dokploy/Dockerfile.hyperframes
+    restart: unless-stopped
+    environment:
+      PORT: "8787"
+      # Chromium needs a real /dev/shm or it crashes mid-render on large frames.
+      PUPPETEER_DISABLE_DEV_SHM_USAGE: "false"
+    shm_size: "1gb"
+    volumes:
+      - cadence-data:/app/data
+    expose:
+      - "8787"
+    deploy:
+      resources:
+        limits:
+          memory: ${HYPERFRAMES_MEM_LIMIT:-2g}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  cadence-data:

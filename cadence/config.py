@@ -1,0 +1,167 @@
+"""Configuration, paths and the secrets box.
+
+Everything is env-driven with working defaults so the app boots on a bare VPS
+with no .env at all (in DRY_RUN).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import pathlib
+from functools import lru_cache
+
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(ROOT / ".env"), env_file_encoding="utf-8", extra="ignore"
+    )
+
+    # core
+    secret_key: str = Field("", alias="CADENCE_SECRET_KEY")
+    db_path: str = Field("./data/cadence.db", alias="CADENCE_DB_PATH")
+    media_dir: str = Field("./data/media", alias="CADENCE_MEDIA_DIR")
+    host: str = Field("127.0.0.1", alias="CADENCE_HOST")
+    port: int = Field(8080, alias="CADENCE_PORT")
+    public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")
+
+    # safety
+    dry_run: bool = Field(True, alias="CADENCE_DRY_RUN")
+    autopilot: bool = Field(False, alias="CADENCE_AUTOPILOT")
+    max_rss_mb: int = Field(420, alias="CADENCE_MAX_RSS_MB")
+    admin_password: str = Field("", alias="CADENCE_ADMIN_PASSWORD")
+
+    # meta / graph
+    meta_app_id: str = Field("", alias="META_APP_ID")
+    meta_app_secret: str = Field("", alias="META_APP_SECRET")
+    meta_webhook_verify_token: str = Field("", alias="META_WEBHOOK_VERIFY_TOKEN")
+    graph_version: str = Field("v22.0", alias="META_GRAPH_VERSION")
+
+    # meta / paid ads & conversions API
+    meta_ad_account_id: str = Field("", alias="META_AD_ACCOUNT_ID")
+    meta_pixel_id: str = Field("", alias="META_PIXEL_ID")
+    meta_capi_token: str = Field("", alias="META_CAPI_TOKEN")
+    ad_dry_run: bool = Field(True, alias="CADENCE_AD_DRY_RUN")
+    ad_autopilot: bool = Field(False, alias="CADENCE_AD_AUTOPILOT")
+    ad_daily_budget_cap_cents: int = Field(2500, alias="CADENCE_AD_DAILY_BUDGET_CAP_CENTS")
+    ad_blog_share: float = Field(0.70, alias="CADENCE_AD_BLOG_SHARE")
+
+    # llm
+    llm_provider: str = Field("offline", alias="CADENCE_LLM_PROVIDER")
+    anthropic_api_key: str = Field("", alias="ANTHROPIC_API_KEY")
+    anthropic_model: str = Field("claude-opus-5", alias="ANTHROPIC_MODEL")
+    openai_api_key: str = Field("", alias="OPENAI_API_KEY")
+    openai_base_url: str = Field("https://api.openai.com/v1", alias="OPENAI_BASE_URL")
+    openai_model: str = Field("gpt-4o-mini", alias="OPENAI_MODEL")
+    gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
+    gemini_model: str = Field("gemini-3.1-flash-lite", alias="GEMINI_MODEL")
+    groq_api_key: str = Field("", alias="GROQ_API_KEY")
+    groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
+
+    # media
+    ffmpeg_bin: str = Field("ffmpeg", alias="FFMPEG_BIN")
+    ffmpeg_threads: int = Field(1, alias="CADENCE_FFMPEG_THREADS")
+    render_concurrency: int = Field(1, alias="CADENCE_RENDER_CONCURRENCY")
+    # auto = prefer HyperFrames when sidecar/local CLI+Chrome is available, else builtin.
+    # builtin = Pillow + ffmpeg (~300 MB peak, no browser).
+    # hyperframes = force HTML/motion compositions (sidecar HTTP or local CLI).
+    render_backend: str = Field("auto", alias="CADENCE_RENDER_BACKEND")
+    hyperframes_url: str = Field(
+        "", validation_alias=AliasChoices("CADENCE_HYPERFRAMES_URL", "HYPERFRAMES_URL")
+    )
+    hyperframes_mode: str = Field("auto", alias="CADENCE_HYPERFRAMES_MODE")
+    hyperframes_browser_path: str = Field(
+        "",
+        validation_alias=AliasChoices(
+            "CADENCE_HYPERFRAMES_BROWSER_PATH", "HYPERFRAMES_BROWSER_PATH"
+        ),
+    )
+    generate_gif: bool = Field(True, alias="CADENCE_GENERATE_GIF")
+    voiceover_enabled: bool = Field(True, alias="CADENCE_VOICEOVER_ENABLED")
+    voiceover_provider: str = Field("auto", alias="CADENCE_VOICEOVER_PROVIDER")
+    voiceover_voice: str = Field("", alias="CADENCE_VOICEOVER_VOICE")
+
+    # private adapter
+    enable_private_adapter: bool = Field(False, alias="CADENCE_ENABLE_PRIVATE_ADAPTER")
+
+    # ---- derived ----
+    @property
+    def db_file(self) -> pathlib.Path:
+        p = pathlib.Path(self.db_path)
+        if not p.is_absolute():
+            p = ROOT / p
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def media_path(self) -> pathlib.Path:
+        p = pathlib.Path(self.media_dir)
+        if not p.is_absolute():
+            p = ROOT / p
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def assets_path(self) -> pathlib.Path:
+        return ROOT / "cadence" / "assets"
+
+    @property
+    def web_path(self) -> pathlib.Path:
+        return ROOT / "cadence" / "web"
+
+    def fernet_key(self) -> bytes:
+        """Derive a stable Fernet key from the secret.
+
+        If no secret is configured we fall back to a machine-local one so the
+        app still runs; tokens encrypted with it do not survive a host change,
+        which is noisy but safe (worse would be storing them in plaintext).
+        """
+        seed = self.secret_key or f"cadence-dev-{ROOT}"
+        return base64.urlsafe_b64encode(hashlib.sha256(seed.encode()).digest())
+
+    def is_production_ready(self) -> list[str]:
+        """Return a list of human-readable blockers for going live."""
+        gaps: list[str] = []
+        if not self.secret_key:
+            gaps.append("CADENCE_SECRET_KEY is unset — tokens are encrypted with a host-derived fallback key.")
+        if not self.meta_app_id or not self.meta_app_secret:
+            gaps.append("META_APP_ID / META_APP_SECRET unset — the Graph adapter cannot publish.")
+        if self.public_url.startswith("http://localhost"):
+            gaps.append("CADENCE_PUBLIC_URL is still localhost — trackable links will not resolve for viewers.")
+        if not self.admin_password and self.host not in ("127.0.0.1", "localhost"):
+            gaps.append("Dashboard is bound to a public interface with no CADENCE_ADMIN_PASSWORD.")
+        return gaps
+
+
+@lru_cache(maxsize=1)
+def settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]
+
+
+def secrets_box():
+    from cryptography.fernet import Fernet
+
+    return Fernet(settings().fernet_key())
+
+
+def encrypt(value: str) -> str:
+    if not value:
+        return ""
+    return secrets_box().encrypt(value.encode()).decode()
+
+
+def decrypt(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        return secrets_box().decrypt(value.encode()).decode()
+    except Exception:
+        return ""
+
+
+os.environ.setdefault("PYTHONUNBUFFERED", "1")

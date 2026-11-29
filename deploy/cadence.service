@@ -1,0 +1,48 @@
+[Unit]
+Description=Cadence — autonomous Instagram growth engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_USER__
+WorkingDirectory=__APP_DIR__
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=__APP_DIR__/.venv/bin/python run.py serve
+
+Restart=always
+RestartSec=8
+
+# ── resource limits ─────────────────────────────────────────────────────────
+# MemoryMax is a hard stop above the app's own soft ceiling: if a bug ever
+# leaks, systemd restarts the service instead of letting the OOM killer pick a
+# victim at random (which on a 1 GB box is often sshd).
+MemoryMax=620M
+MemoryHigh=480M
+CPUWeight=80
+# ffmpeg is the only CPU-heavy thing here; keep it from starving the web layer.
+Nice=5
+IOWeight=70
+
+# ── hardening ───────────────────────────────────────────────────────────────
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=__APP_DIR__/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cadence
+
+[Install]
+WantedBy=multi-user.target

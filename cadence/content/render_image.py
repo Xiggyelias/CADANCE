@@ -1,0 +1,737 @@
+"""Image rendering with Pillow: carousels, single posts, story frames.
+
+Everything is drawn from primitives — no stock photos, no external assets, no
+model inference. That is a deliberate trade: generated imagery would look
+better in isolation but needs a GPU or an API bill, and typographic slides
+actually outperform decorated ones for saveable "how-to" content, which is the
+format this blog's material suits.
+
+Memory discipline:
+  * one canvas open at a time, explicitly closed
+  * RGB not RGBA (25% less resident per canvas)
+  * noise via Image.effect_noise (C-level) rather than per-pixel Python
+  * a 1080×1350 RGB canvas is ~4.4 MB; peak render footprint stays under 20 MB
+"""
+from __future__ import annotations
+
+import math
+import pathlib
+import random
+import textwrap
+import time
+from typing import Any, Sequence
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from ..config import settings
+from .brand import Brand, Palette, load_font
+
+FEED = (1080, 1350)       # 4:5 — the tallest the feed allows, so most screen
+STORY = (1080, 1920)      # 9:16
+SQUARE = (1080, 1080)
+
+MARGIN = 92
+
+
+# ── text metrics ────────────────────────────────────────────────────────────
+def text_size(draw: ImageDraw.ImageDraw, text: str, font) -> tuple[int, int]:
+    box = draw.textbbox((0, 0), text, font=font)
+    return box[2] - box[0], box[3] - box[1]
+
+
+def wrap_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
+    """Greedy wrap by measured width — textwrap's character counting is wrong
+    for proportional faces and produces ragged slides."""
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    cur = words[0]
+    for word in words[1:]:
+        trial = f"{cur} {word}"
+        if text_size(draw, trial, font)[0] <= max_w:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    lines.append(cur)
+    return lines
+
+
+def fit_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    box: tuple[int, int],
+    *,
+    weight: str = "bold",
+    max_size: int = 112,
+    min_size: int = 30,
+    line_spacing: float = 1.18,
+) -> tuple[Any, list[str], int]:
+    """Binary-search the largest font size whose wrapped text fits `box`.
+
+    Returns (font, lines, line_height).
+    """
+    max_w, max_h = box
+    lo, hi = min_size, max_size
+    best = (load_font(min_size, weight), [text], min_size)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        font = load_font(mid, weight)
+        lines = wrap_to_width(draw, text, font, max_w)
+        lh = int(mid * line_spacing)
+        if len(lines) * lh <= max_h and all(
+            text_size(draw, l, font)[0] <= max_w for l in lines
+        ):
+            best = (font, lines, lh)
+            lo = mid + 2
+        else:
+            hi = mid - 2
+    return best
+
+
+def draw_lines(
+    draw: ImageDraw.ImageDraw,
+    lines: Sequence[str],
+    x: int,
+    y: int,
+    font,
+    line_h: int,
+    fill: tuple[int, int, int],
+    align: str = "left",
+    max_w: int = 0,
+) -> int:
+    for line in lines:
+        lx = x
+        if align in ("center", "right") and max_w:
+            w = text_size(draw, line, font)[0]
+            lx = x + (max_w - w) // 2 if align == "center" else x + (max_w - w)
+        draw.text((lx, y), line, font=font, fill=fill)
+        y += line_h
+    return y
+
+
+# ── backgrounds ─────────────────────────────────────────────────────────────
+def _vertical_gradient(size: tuple[int, int], top: tuple, bottom: tuple) -> Image.Image:
+    """Build a 1×H strip and stretch it — O(H) instead of O(W·H)."""
+    w, h = size
+    strip = Image.new("RGB", (1, h))
+    px = strip.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        # ease-in-out so the blend has no visible midpoint band
+        t = t * t * (3 - 2 * t)
+        px[0, y] = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+    out = strip.resize(size, Image.BILINEAR)
+    strip.close()
+    return out
+
+
+def _add_grain(img: Image.Image, strength: int = 9) -> Image.Image:
+    """A whisper of noise. Flat digital gradients read as cheap; grain reads as
+    print."""
+    noise = Image.effect_noise(img.size, strength).convert("L")
+    noise = noise.filter(ImageFilter.GaussianBlur(0.4))
+    out = Image.blend(img, Image.merge("RGB", (noise, noise, noise)), 0.045)
+    noise.close()
+    return out
+
+
+def make_canvas(size: tuple[int, int], pal: Palette, variant: str = "soft") -> Image.Image:
+    if variant == "flat":
+        img = Image.new("RGB", size, pal.bg)
+    elif variant == "accent":
+        img = _vertical_gradient(size, pal.accent, _mix(pal.accent, pal.bg, 0.35))
+    else:
+        img = _vertical_gradient(size, pal.bg, pal.bg_alt)
+
+    img = _add_grain(img)
+
+    # One large, very soft radial bloom. Subtle depth without looking like a
+    # 2010s web gradient.
+    w, h = size
+    bloom = Image.new("L", (w // 6, h // 6), 0)
+    bd = ImageDraw.Draw(bloom)
+    cx = random.randint(int(w * 0.15), int(w * 0.85)) // 6
+    cy = random.randint(int(h * 0.08), int(h * 0.45)) // 6
+    r = max(w, h) // 14
+    bd.ellipse((cx - r, cy - r, cx + r, cy + r), fill=70)
+    bloom = bloom.resize(size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(90))
+    glow = Image.new("RGB", size, _mix(pal.bg, (255, 255, 255), 0.7))
+    img = Image.composite(glow, img, bloom)
+    bloom.close()
+    glow.close()
+    return img
+
+
+def _mix(a: tuple, b: tuple, t: float) -> tuple[int, int, int]:
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))  # type: ignore[return-value]
+
+
+def _with_scene_backdrop(
+    img: Image.Image, topic: str, pal: Palette, strength: float = 0.22
+) -> Image.Image:
+    """Subtly blend the topic's editorial studio photo into cover/CTA canvases.
+
+    Keeps typography crisp (>7:1 contrast) and preserves palette hue identity
+    while grounding Carousels and Stories in the same visual world as Reels.
+    """
+    try:
+        from .anim_worlds import SCENE_PHOTOS
+
+        fname = (SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"])[0]
+        photo_p = settings().assets_path / "scenes" / fname
+        if not photo_p.exists():
+            return img
+        w, h = img.size
+        with Image.open(photo_p) as src:
+            rgb = src.convert("RGB")
+        sw, sh = rgb.size
+        scale = max(w / max(1, sw), h / max(1, sh))
+        nw, nh = max(w, int(sw * scale)), max(h, int(sh * scale))
+        resized = rgb.resize((nw, nh), Image.BILINEAR)
+        rgb.close()
+        x0 = (nw - w) // 2
+        y0 = (nh - h) // 2
+        cropped = resized.crop((x0, y0, x0 + w, y0 + h))
+        resized.close()
+        blended = Image.blend(img, cropped, max(0.05, min(0.32, strength)))
+        cropped.close()
+        img.close()
+        # Subtle scrim wash toward pal.bg ensures text stays effortlessly legible.
+        wash = Image.new("RGB", (w, h), pal.bg)
+        out = Image.blend(blended, wash, 0.35)
+        blended.close()
+        wash.close()
+        return out
+    except Exception:
+        return img
+
+
+# ── components ──────────────────────────────────────────────────────────────
+def chip(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    label: str,
+    pal: Palette,
+    *,
+    filled: bool = True,
+    size: int = 30,
+) -> tuple[int, int]:
+    font = load_font(size, "semibold")
+    pad_x, pad_y = 26, 15
+    tw, th = text_size(draw, label, font)
+    x, y = xy
+    w, h = tw + pad_x * 2, th + pad_y * 2
+    radius = h // 2
+    if filled:
+        draw.rounded_rectangle((x, y, x + w, y + h), radius=radius, fill=pal.accent)
+        draw.text((x + pad_x, y + pad_y - 2), label, font=font, fill=pal.accent_ink)
+    else:
+        draw.rounded_rectangle(
+            (x, y, x + w, y + h), radius=radius, outline=pal.ink_soft, width=2
+        )
+        draw.text((x + pad_x, y + pad_y - 2), label, font=font, fill=pal.ink_soft)
+    return w, h
+
+
+def accent_rule(draw: ImageDraw.ImageDraw, x: int, y: int, pal: Palette, w: int = 96) -> None:
+    draw.rounded_rectangle((x, y, x + w, y + 9), radius=5, fill=pal.accent)
+
+
+def index_badge(
+    draw: ImageDraw.ImageDraw, xy: tuple[int, int], n: int, pal: Palette, d: int = 92
+) -> None:
+    x, y = xy
+    draw.ellipse((x, y, x + d, y + d), fill=pal.accent)
+    font = load_font(int(d * 0.47), "bold")
+    label = str(n)
+    tw, th = text_size(draw, label, font)
+    draw.text((x + (d - tw) / 2, y + (d - th) / 2 - d * 0.06), label,
+              font=font, fill=pal.accent_ink)
+
+
+def footer(
+    draw: ImageDraw.ImageDraw,
+    size: tuple[int, int],
+    handle: str,
+    pal: Palette,
+    *,
+    page: tuple[int, int] | None = None,
+    note: str = "",
+) -> None:
+    w, h = size
+    font = load_font(28, "medium")
+    y = h - MARGIN + 6
+    if handle:
+        draw.text((MARGIN, y), f"@{handle.lstrip('@')}", font=font, fill=pal.ink_soft)
+    if note:
+        nf = load_font(24, "regular")
+        draw.text((MARGIN, y - 36), note, font=nf, fill=_mix(pal.ink_soft, pal.bg, 0.35))
+    if page:
+        cur, total = page
+        label = f"{cur}/{total}"
+        tw = text_size(draw, label, font)[0]
+        draw.text((w - MARGIN - tw, y), label, font=font, fill=pal.ink_soft)
+
+
+def swipe_cue(draw: ImageDraw.ImageDraw, size: tuple[int, int], pal: Palette) -> None:
+    """A small arrow on the cover. Measurably lifts carousel completion, which
+    is what the ranking cares about."""
+    w, h = size
+    font = load_font(26, "semibold")
+    label = "swipe"
+    tw, th = text_size(draw, label, font)
+    x = w - MARGIN - tw - 46
+    y = h - MARGIN - 112
+    draw.text((x, y), label, font=font, fill=pal.ink_soft)
+    ax = x + tw + 14
+    ay = y + th // 2
+    draw.line((ax, ay, ax + 22, ay), fill=pal.accent, width=4)
+    draw.line((ax + 14, ay - 8, ax + 23, ay), fill=pal.accent, width=4)
+    draw.line((ax + 14, ay + 8, ax + 23, ay), fill=pal.accent, width=4)
+
+
+# ── slide renderers ─────────────────────────────────────────────────────────
+def _content_region(size: tuple[int, int], *, has_footer: bool = True) -> tuple[int, int]:
+    """(top, height) of the area a slide may draw its content block into."""
+    _, h = size
+    top = MARGIN
+    bottom = h - MARGIN - (116 if has_footer else 40)
+    return top, bottom - top
+
+
+def _block_origin(region: tuple[int, int], group_h: int, bias: float = 0.42) -> int:
+    """Place a measured block inside a region.
+
+    Optical centre sits a little above geometric centre — a block centred at
+    exactly 50% reads as sagging. 0.42 is the standard editorial bias. If the
+    block is taller than the region we just start at the top and let it run.
+    """
+    top, height = region
+    if group_h >= height:
+        return top
+    return int(top + (height - group_h) * bias)
+
+
+def frame_border(draw: ImageDraw.ImageDraw, size: tuple[int, int],
+                 pal: Palette, inset: int = 46) -> None:
+    """Hairline rectangle just inside the edge — the 'framed' layout."""
+    w, h = size
+    draw.rounded_rectangle(
+        (inset, inset, w - inset, h - inset),
+        radius=18, outline=_mix(pal.ink_soft, pal.bg, 0.55), width=2,
+    )
+
+
+def _cover_centered(
+    text: str, brand: Brand, topic: str, *, size=FEED, kicker: str = "",
+    subtitle: str = "", page: tuple[int, int] | None = None,
+) -> Image.Image:
+    """Poster treatment: centred type between two hairline rules.
+
+    Quieter and more formal than the editorial layout. It suits short hooks —
+    a long headline centred over five lines gets hard to read, so the type
+    scale is capped lower here on purpose.
+    """
+    pal = brand.palette_for(topic)
+    img = make_canvas(size, pal, "soft")
+    img = _with_scene_backdrop(img, topic, pal, strength=0.22)
+    draw = ImageDraw.Draw(img)
+    w, h = size
+    inner = w - MARGIN * 2
+    region = _content_region(size)
+
+    sub_budget = 170 if subtitle else 0
+    kicker_h = 44 if kicker else 0
+    font, lines, lh = fit_text(
+        draw, text, (inner, region[1] - sub_budget - kicker_h - 150),
+        weight="bold", max_size=92, min_size=38, line_spacing=1.14,
+    )
+    slines: list[str] = []
+    sfont = None
+    slh = 0
+    if subtitle:
+        sfont, slines, slh = fit_text(
+            draw, subtitle, (inner - 80, sub_budget), weight="regular",
+            max_size=36, min_size=22,
+        )
+        slines = slines[:3]
+
+    rule_gap = 34
+    group_h = (kicker_h + 2 + rule_gap + len(lines) * lh + rule_gap + 2
+               + (len(slines) * slh + 20 if slines else 0))
+    y = _block_origin(region, group_h, bias=0.44)
+
+    if kicker:
+        kfont = load_font(26, "semibold")
+        label = kicker.upper()
+        tw = text_size(draw, label, kfont)[0]
+        draw.text(((w - tw) / 2, y), label, font=kfont, fill=pal.accent)
+        y += kicker_h
+
+    rule_w = min(inner, 220)
+    draw.line(((w - rule_w) / 2, y, (w + rule_w) / 2, y), fill=pal.accent, width=2)
+    y += rule_gap
+
+    y = draw_lines(draw, lines, MARGIN, y, font, lh, pal.ink,
+                   align="center", max_w=inner)
+
+    y += rule_gap - 8
+    draw.line(((w - rule_w) / 2, y, (w + rule_w) / 2, y),
+              fill=_mix(pal.ink_soft, pal.bg, 0.5), width=1)
+    y += 24
+
+    if slines and sfont:
+        draw_lines(draw, slines, MARGIN + 40, y, sfont, slh, pal.ink_soft,
+                   align="center", max_w=inner - 80)
+
+    if page and page[1] > 1:
+        swipe_cue(draw, size, pal)
+    footer(draw, size, brand.handle, pal, page=page)
+    return img
+
+
+def _layout_of(brand: Brand) -> str:
+    layout = getattr(brand, "layout", "editorial") or "editorial"
+    return layout if layout in ("editorial", "centered", "framed") else "editorial"
+
+
+def render_cover(
+    text: str, brand: Brand, topic: str, *, size=FEED, kicker: str = "",
+    subtitle: str = "", page: tuple[int, int] | None = None,
+) -> Image.Image:
+    layout = _layout_of(brand)
+    if layout == "centered":
+        return _cover_centered(text, brand, topic, size=size, kicker=kicker,
+                               subtitle=subtitle, page=page)
+
+    pal = brand.palette_for(topic)
+    img = make_canvas(size, pal, "soft")
+    img = _with_scene_backdrop(img, topic, pal, strength=0.22)
+    draw = ImageDraw.Draw(img)
+    w, h = size
+    framed = layout == "framed"
+    margin = MARGIN + (34 if framed else 0)
+    if framed:
+        frame_border(draw, size, pal)
+    inner = w - margin * 2
+    top, height = _content_region(size)
+    region = (top + 30, height - 60) if framed else (top, height)
+
+    # ── measure ──
+    kicker_h = 60 if kicker else 26
+    gap_after_kicker = 44 if kicker else 34
+    sub_budget = 190 if subtitle else 0
+    head_budget = region[1] - kicker_h - gap_after_kicker - sub_budget - 40
+
+    font, lines, lh = fit_text(
+        draw, text, (inner, head_budget), weight="bold", max_size=116, min_size=40
+    )
+    head_h = len(lines) * lh
+
+    slines: list[str] = []
+    sfont = None
+    slh = 0
+    if subtitle:
+        sfont, slines, slh = fit_text(
+            draw, subtitle, (inner, sub_budget), weight="regular",
+            max_size=40, min_size=24,
+        )
+        slines = slines[:3]
+    sub_h = (len(slines) * slh + 34) if slines else 0
+
+    group_h = kicker_h + gap_after_kicker + head_h + sub_h
+
+    # ── draw ──
+    y = _block_origin(region, group_h)
+    if kicker:
+        _, ch = chip(draw, (margin, y), kicker.upper(), pal, filled=True, size=28)
+        y += ch + gap_after_kicker
+    else:
+        accent_rule(draw, margin, y + 10, pal)
+        y += kicker_h + gap_after_kicker - 26
+
+    y = draw_lines(draw, lines, margin, y, font, lh, pal.ink)
+
+    if slines and sfont:
+        y += 34
+        draw_lines(draw, slines, margin, y, sfont, slh, pal.ink_soft)
+
+    if page and page[1] > 1:
+        swipe_cue(draw, size, pal)
+    footer(draw, size, brand.handle, pal, page=page)
+    return img
+
+
+def render_body(
+    text: str, brand: Brand, topic: str, *, index: int = 0, size=FEED,
+    support: str = "", page: tuple[int, int] | None = None, label: str = "",
+) -> Image.Image:
+    layout = _layout_of(brand)
+    pal = brand.palette_for(topic)
+    img = make_canvas(size, pal, "flat")
+    draw = ImageDraw.Draw(img)
+    w, h = size
+
+    framed = layout == "framed"
+    centred = layout == "centered"
+    margin = MARGIN + (34 if framed else 0)
+    if framed:
+        frame_border(draw, size, pal)
+    inner = w - margin * 2
+    top, height = _content_region(size)
+    region = (top + 30, height - 60) if framed else (top, height)
+
+    # ── measure ──
+    if index:
+        head_mark_h, gap = 92, 44
+    elif label:
+        head_mark_h, gap = 60, 40
+    else:
+        head_mark_h, gap = 26, 34
+
+    sup_budget = 230 if support else 0
+    body_budget = region[1] - head_mark_h - gap - sup_budget - 40
+    font, lines, lh = fit_text(
+        draw, text, (inner, body_budget), weight="bold", max_size=82, min_size=34
+    )
+    body_h = len(lines) * lh
+
+    slines: list[str] = []
+    sfont = None
+    slh = 0
+    if support:
+        sfont, slines, slh = fit_text(
+            draw, support, (inner, sup_budget), weight="regular",
+            max_size=38, min_size=23,
+        )
+        slines = slines[:5]
+    sup_h = (len(slines) * slh + 62) if slines else 0
+
+    group_h = head_mark_h + gap + body_h + sup_h
+
+    # ── draw ──
+    y = _block_origin(region, group_h)
+    align = "center" if centred else "left"
+
+    if index:
+        bx = (w - 92) // 2 if centred else margin
+        index_badge(draw, (bx, y), index, pal)
+        y += head_mark_h + gap
+    elif label:
+        cw = text_size(draw, label.upper(), load_font(27, "semibold"))[0] + 52
+        lx = (w - cw) // 2 if centred else margin
+        _, ch = chip(draw, (lx, y), label.upper(), pal, filled=False, size=27)
+        y += ch + gap
+    else:
+        rx = (w - 96) // 2 if centred else margin
+        accent_rule(draw, rx, y + 8, pal)
+        y += head_mark_h + gap - 26
+
+    y = draw_lines(draw, lines, margin, y, font, lh, pal.ink,
+                   align=align, max_w=inner)
+
+    if slines and sfont:
+        y += 34
+        if centred:
+            draw.line(((w - 54) / 2, y, (w + 54) / 2, y), fill=pal.accent, width=4)
+        else:
+            draw.line((margin, y, margin + 54, y), fill=pal.accent, width=4)
+        y += 28
+        draw_lines(draw, slines, margin, y, sfont, slh, pal.ink_soft,
+                   align=align, max_w=inner)
+
+    footer(draw, size, brand.handle, pal, page=page)
+    return img
+
+
+def render_quote(text: str, brand: Brand, topic: str, *, size=FEED,
+                 page: tuple[int, int] | None = None) -> Image.Image:
+    pal = brand.palette_for(topic)
+    img = make_canvas(size, pal, "accent")
+    draw = ImageDraw.Draw(img)
+    w, h = size
+    inner = w - MARGIN * 2
+    ink = pal.accent_ink
+    soft = _mix(pal.accent_ink, pal.accent, 0.35)
+
+    if _layout_of(brand) == "framed":
+        draw.rounded_rectangle(
+            (46, 46, w - 46, h - 46), radius=18,
+            outline=_mix(pal.accent_ink, pal.accent, 0.55), width=2,
+        )
+
+    qfont = load_font(190, "bold")
+    draw.text((MARGIN - 10, MARGIN - 40), "“", font=qfont, fill=soft)
+
+    box = (inner, h - MARGIN * 2 - 300)
+    font, lines, lh = fit_text(draw, text, box, weight="bold", max_size=96, min_size=36)
+    total = len(lines) * lh
+    y = (h - total) // 2
+    draw_lines(draw, lines, MARGIN, y, font, lh, ink, align="left", max_w=inner)
+
+    # The shared footer draws in ink_soft, which is unreadable on an accent
+    # field. Earlier this called it and then tried to paint over the result
+    # with a fill=None rectangle, which PIL renders as a black outline — a
+    # visible box across the bottom of every quote slide. Draw it correctly
+    # instead of covering it up.
+    ffont = load_font(28, "medium")
+    fy = h - MARGIN + 6
+    if brand.handle:
+        draw.text((MARGIN, fy), f"@{brand.handle.lstrip('@')}", font=ffont, fill=soft)
+    if page:
+        plabel = f"{page[0]}/{page[1]}"
+        pw = text_size(draw, plabel, ffont)[0]
+        draw.text((w - MARGIN - pw, fy), plabel, font=ffont, fill=soft)
+    return img
+
+
+def render_cta(
+    brand: Brand, topic: str, *, size=FEED, headline: str = "",
+    keyword: str = "", product: dict[str, Any] | None = None,
+    page: tuple[int, int] | None = None,
+) -> Image.Image:
+    """The last slide. Its only job is to convert attention into a click or a
+    comment, so it carries exactly one instruction."""
+    pal = brand.palette_for(topic)
+    img = make_canvas(size, pal, "soft")
+    img = _with_scene_backdrop(img, topic, pal, strength=0.22)
+    draw = ImageDraw.Draw(img)
+    w, h = size
+    inner = w - MARGIN * 2
+    region = _content_region(size)
+
+    if _layout_of(brand) == "framed":
+        frame_border(draw, size, pal)
+
+    head = headline or "Want the full routine?"
+    if keyword:
+        instruction = f"Comment “{keyword}” and I'll send it to you."
+    elif product:
+        price = product.get("price")
+        price_s = f" · ${price:.2f}".rstrip("0").rstrip(".") if price else ""
+        instruction = f"{product.get('label') or 'The full guide'}{price_s} — link in bio."
+    else:
+        instruction = "Full write-up is linked in my bio."
+
+    # ── measure ──
+    rule_h, gap = 9, 60
+    chip_h = 92 if keyword else 0
+    font, lines, lh = fit_text(
+        draw, head, (inner, region[1] * 0.42), weight="bold", max_size=90, min_size=40
+    )
+    ifont, ilines, ilh = fit_text(
+        draw, instruction, (inner, 250), weight="semibold", max_size=50, min_size=27
+    )
+    group_h = (rule_h + gap + len(lines) * lh + 50
+               + len(ilines) * ilh + (chip_h + 48 if keyword else 0))
+
+    # ── draw ──
+    y = _block_origin(region, group_h, bias=0.40)
+    accent_rule(draw, MARGIN, y, pal, w=72)
+    y += gap
+
+    y = draw_lines(draw, lines, MARGIN, y, font, lh, pal.ink)
+    y += 50
+    y = draw_lines(draw, ilines, MARGIN, y, ifont, ilh, pal.ink_soft)
+
+    if keyword:
+        y += 48
+        chip(draw, (MARGIN, y), keyword.upper(), pal, filled=True, size=46)
+
+    footer(draw, size, brand.handle, pal, page=page, note=brand.disclaimer)
+    return img
+
+
+# ── public API ──────────────────────────────────────────────────────────────
+def _out_path(prefix: str, ext: str = "jpg") -> pathlib.Path:
+    stamp = f"{int(time.time())}{random.randint(1000, 9999)}"
+    return settings().media_path / f"{prefix}_{stamp}.{ext}"
+
+
+def save(img: Image.Image, path: pathlib.Path, *, quality: int = 90) -> str:
+    """Instagram re-encodes everything, so there is no point shipping a 4 MB
+    JPEG. 90 at 1080 wide looks identical after their pass and uploads faster."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path, "JPEG", quality=quality, optimize=True, progressive=True,
+             subsampling=1)
+    img.close()
+    return str(path)
+
+
+def render_carousel(
+    slides: list[dict[str, Any]], brand: Brand, topic: str, *, size=FEED
+) -> list[str]:
+    """Render a deck. `slides` is a list of
+    {"type": cover|body|quote|cta, "text": ..., "support": ..., "index": ...}.
+    """
+    total = len(slides)
+    paths: list[str] = []
+    for i, slide in enumerate(slides, start=1):
+        page = (i, total)
+        stype = slide.get("type", "body")
+        if stype == "cover":
+            img = render_cover(
+                slide.get("text", ""), brand, topic, size=size,
+                kicker=slide.get("kicker", ""), subtitle=slide.get("support", ""),
+                page=page,
+            )
+        elif stype == "quote":
+            img = render_quote(slide.get("text", ""), brand, topic, size=size, page=page)
+        elif stype == "cta":
+            img = render_cta(
+                brand, topic, size=size, headline=slide.get("text", ""),
+                keyword=slide.get("keyword", ""), product=slide.get("product"),
+                page=page,
+            )
+        else:
+            img = render_body(
+                slide.get("text", ""), brand, topic, size=size,
+                index=int(slide.get("index") or 0), support=slide.get("support", ""),
+                label=slide.get("label", ""), page=page,
+            )
+        paths.append(save(img, _out_path(f"slide{i:02d}")))
+    return paths
+
+
+def render_single(text: str, brand: Brand, topic: str, *, support: str = "",
+                  kicker: str = "") -> str:
+    img = render_cover(text, brand, topic, kicker=kicker, subtitle=support)
+    return save(img, _out_path("post"))
+
+
+def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = "",
+                       support: str = "") -> str:
+    if keyword:
+        img = render_cta(brand, topic, size=STORY, headline=text, keyword=keyword)
+    else:
+        img = render_cover(text, brand, topic, size=STORY, subtitle=support)
+    return save(img, _out_path("story"))
+
+
+def render_reel_frames(
+    slides: list[dict[str, Any]], brand: Brand, topic: str
+) -> list[str]:
+    """Vertical frames for the video renderer to animate."""
+    paths: list[str] = []
+    total = len(slides)
+    for i, slide in enumerate(slides, start=1):
+        stype = slide.get("type", "body")
+        if stype == "cover":
+            img = render_cover(slide.get("text", ""), brand, topic, size=STORY,
+                               kicker=slide.get("kicker", ""),
+                               subtitle=slide.get("support", ""))
+        elif stype == "cta":
+            img = render_cta(brand, topic, size=STORY, headline=slide.get("text", ""),
+                             keyword=slide.get("keyword", ""),
+                             product=slide.get("product"))
+        elif stype == "quote":
+            img = render_quote(slide.get("text", ""), brand, topic, size=STORY)
+        else:
+            img = render_body(slide.get("text", ""), brand, topic, size=STORY,
+                              index=int(slide.get("index") or 0),
+                              support=slide.get("support", ""),
+                              label=slide.get("label", ""))
+        paths.append(save(img, _out_path(f"frame{i:02d}"), quality=92))
+    return paths
