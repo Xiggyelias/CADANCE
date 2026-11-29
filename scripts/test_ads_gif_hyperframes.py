@@ -358,6 +358,10 @@ def main() -> int:
     check("GET /r/{token} serves standalone printable HTML results pitch deck",
           r_pub.status_code == 200 and "Results &amp; Growth Pitch" in r_pub.text)
 
+    r_cat = client_http.post(f"/api/accounts/{aid}/sync-catalog")
+    check("POST /api/accounts/{aid}/sync-catalog wires links and DM triggers",
+          r_cat.status_code == 200 and r_cat.json().get("ok") is True)
+
     print(f"\nAds/GIF/HyperFrames checks: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

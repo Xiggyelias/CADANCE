@@ -175,7 +175,6 @@ def cmd_seed_blog(url: str, handle: str = "") -> int:
     from cadence.content import atomizer, ingest
     from cadence.content.brand import Brand
     from cadence.funnel import links as flinks
-    from cadence.growth import dm
 
     init_db()
     handle = (handle or url.split("//")[-1].split(".")[0]).lstrip("@")[:30]
@@ -215,29 +214,16 @@ def cmd_seed_blog(url: str, handle: str = "") -> int:
         print(f"      {k['kind']:<10} {k['n']:>4}  (avg quality {k['avg_q']:.2f})")
 
     # Lift all offers the blog & its Selar storefront sell into bio links + DM triggers.
-    from cadence.db import jload
-
-    products = ingest.discover_catalog(account_id)
-    acct = dict(q1("SELECT * FROM accounts WHERE id=?", (account_id,)))  # type: ignore[arg-type]
-    brand = Brand.from_json(jload(acct["brand_json"], {}))
-    brand.handle = handle
-    brand.blog_url = url
+    res = ingest.sync_account_catalog(account_id, blog_url=url)
+    products = res["products"]
     if products:
-        brand.products = products[:8]
-        ex("UPDATE accounts SET brand_json=? WHERE id=?",
-           (jdump(brand.to_json()), account_id))
-
-        made = flinks.ensure_default_links(account_id, brand)
-        rules = dm.ensure_rules_for_brand(account_id, brand)
         print(f"  Found {len(products)} book(s)/guide(s) across blog & storefront "
-              f"→ {made} bio link(s), {rules} DM trigger(s)")
-        for p in brand.products:
+              f"→ {res['links_made']} bio link(s), {res['rules_made']} DM trigger(s)")
+        for p in products:
             price = f" ${p['price']:.2f}" if p.get("price") else ""
             topics_s = ",".join(p.get("topics") or [])
             print(f"      {(p.get('label') or p['url'])[:54]}{price}  [{topics_s}]")
     else:
-        ex("UPDATE accounts SET brand_json=? WHERE id=?",
-           (jdump(brand.to_json()), account_id))
         print("  No digital products detected — add links by hand in the dashboard.")
 
     print(f"\n  Bio page:  {flinks.bio_url(handle)}")
@@ -526,10 +512,6 @@ def _pick_account_row(handle: str = "") -> dict | None:
 
 def cmd_sync_catalog(handle: str = "") -> int:
     from cadence.content import ingest
-    from cadence.content.brand import Brand
-    from cadence.db import jload
-    from cadence.funnel import links as flinks
-    from cadence.growth import dm
 
     init_db()
     acct = _pick_account_row(handle)
@@ -537,32 +519,12 @@ def cmd_sync_catalog(handle: str = "") -> int:
         print("  No account configured yet.")
         return 1
     aid = int(acct["id"])
-    products = ingest.discover_catalog(aid)
-    brand = Brand.from_json(jload(acct["brand_json"], {}))
-    brand.handle = acct["handle"]
-    if acct.get("blog_url"):
-        brand.blog_url = acct["blog_url"]
-    if products:
-        brand.products = products[:8]
-    ex("UPDATE accounts SET brand_json=? WHERE id=?", (jdump(brand.to_json()), aid))
-    made = flinks.ensure_default_links(aid, brand)
-    rules = dm.ensure_rules_for_brand(aid, brand)
-
-    # Refresh queued posts so each matches its real topic book CTA
-    updated_posts = 0
-    for prow in q(
-        "SELECT id, topic, cta_keyword FROM posts WHERE account_id=? AND status IN ('planned','ready','awaiting_approval')",
-        (aid,),
-    ):
-        prod = brand.product_for_topic(prow["topic"])
-        new_kw = (dm.keyword_from_label(prod["label"]) if prod else "") or dm.TOPIC_KEYWORD.get(prow["topic"], "GUIDE")
-        if new_kw and new_kw != prow["cta_keyword"]:
-            ex("UPDATE posts SET cta_keyword=? WHERE id=?", (new_kw, prow["id"]))
-            updated_posts += 1
-
-    print(f"\n  @{acct['handle']}: {len(brand.products)} catalog product(s) → "
-          f"{made} bio link(s), {rules} DM rule(s), {updated_posts} queued post(s) updated")
-    for p in brand.products:
+    res = ingest.sync_account_catalog(aid, blog_url=acct.get("blog_url") or "")
+    products = res["products"]
+    print(f"\n  @{acct['handle']}: {len(products)} catalog product(s) → "
+          f"{res['links_made']} bio link(s), {res['rules_made']} DM rule(s), "
+          f"{res['posts_updated']} queued post(s) updated")
+    for p in products:
         print(f"    - {(p.get('label') or p['url'])[:56]}  ${float(p.get('price') or 0):.2f}  "
               f"topics={p.get('topics')}")
     print()

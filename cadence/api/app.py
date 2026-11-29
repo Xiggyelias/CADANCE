@@ -571,9 +571,26 @@ def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> A
     except Exception as exc:
         raise HTTPException(400, f"Could not verify: {exc}")
 
-    # Long-lived Graph tokens last 60 days. Record the expiry so the dashboard
-    # can warn before publishing silently starts failing.
+    # Long-lived Graph tokens last 60 days; System User tokens never expire (0).
     expires = now() + 60 * 86400 if adapter_name == "graph" else 0
+    if adapter_name == "graph" and payload.get("access_token"):
+        s = settings()
+        if s.meta_app_id and s.meta_app_secret:
+            try:
+                import httpx as _hx
+
+                dbg = _hx.get(
+                    f"https://graph.facebook.com/{s.graph_version}/debug_token",
+                    params={
+                        "input_token": str(payload["access_token"]).strip(),
+                        "access_token": f"{s.meta_app_id}|{s.meta_app_secret}",
+                    },
+                    timeout=8.0,
+                ).json().get("data") or {}
+                if dbg.get("is_valid") and "expires_at" in dbg:
+                    expires = int(dbg["expires_at"] or 0)
+            except Exception:
+                pass
     ex("UPDATE accounts SET status='active', last_error='', token_expires_at=? WHERE id=?",
        (expires, account_id))
     ex(
@@ -614,8 +631,16 @@ def api_add_source(account_id: int, payload: dict = Body(...), _: bool = Auth) -
     result = ingest.poll_source(source)
     if payload.get("backfill"):
         result["backfilled"] = ingest.backfill_source(source, max_pages=6)
-    atoms = atomizer.atomise_pending(account_id, limit=30)
-    return {"ok": True, "source_id": source_id, "atoms": atoms, **result}
+    atoms = atomizer.atomise_pending(account_id, limit=60 if payload.get("backfill") else 30)
+    catalog = ingest.sync_account_catalog(account_id, blog_url=url) if payload.get("backfill") else {}
+    return {"ok": True, "source_id": source_id, "atoms": atoms, "catalog": catalog, **result}
+
+
+@app.post("/api/accounts/{account_id}/sync-catalog")
+def api_sync_catalog(account_id: int, _: bool = Auth) -> Any:
+    if not q1("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+        raise HTTPException(404, "no such account")
+    return {"ok": True, **ingest.sync_account_catalog(account_id)}
 
 
 @app.post("/api/accounts/{account_id}/atomise")
@@ -844,6 +869,11 @@ def api_audio_refresh(account_id: int, _: bool = Auth) -> Any:
     account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
     if not account:
         raise HTTPException(404, "no such account")
+    try:
+        if len(audio.load_local_library()) < 2:
+            audio.sync_free_viral_tracks()
+    except Exception:
+        pass
     try:
         adapter = for_account(dict(account))
     except Exception as exc:

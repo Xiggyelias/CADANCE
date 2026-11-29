@@ -730,3 +730,53 @@ def discover_catalog(account_id: int) -> list[dict[str, Any]]:
     out = list(products_by_url.values())
     out.sort(key=lambda x: (-float(x.get("price") or 0), x.get("label", "")))
     return out[:12]
+
+
+def sync_account_catalog(account_id: int, blog_url: str = "") -> dict[str, Any]:
+    """Discover blog & storefront products, save onto brand, and wire links/DM rules."""
+    from ..db import jdump, jload, q1
+    from ..funnel import links as flinks
+    from ..growth import dm
+    from .brand import Brand
+
+    acct_row = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not acct_row:
+        return {"products": [], "links_made": 0, "rules_made": 0, "posts_updated": 0}
+    acct = dict(acct_row)
+    products = discover_catalog(account_id)
+    brand = Brand.from_json(jload(acct.get("brand_json"), {}))
+    brand.handle = acct["handle"]
+    if blog_url:
+        brand.blog_url = blog_url
+    elif not brand.blog_url:
+        src = q1("SELECT url FROM sources WHERE account_id=? ORDER BY id LIMIT 1", (account_id,))
+        if src and src["url"]:
+            root = _blog_root_from_source(src["url"])
+            brand.blog_url = (root + "/") if root else str(src["url"])
+    if products:
+        brand.products = products[:8]
+    ex("UPDATE accounts SET brand_json=? WHERE id=?", (jdump(brand.to_json()), account_id))
+
+    links_made = 0
+    rules_made = 0
+    if products:
+        links_made = flinks.ensure_default_links(account_id, brand)
+        rules_made = dm.ensure_rules_for_brand(account_id, brand)
+
+    posts_updated = 0
+    for prow in q(
+        "SELECT id, topic, cta_keyword FROM posts WHERE account_id=? AND status IN ('planned','ready','awaiting_approval')",
+        (account_id,),
+    ):
+        prod = brand.product_for_topic(prow["topic"])
+        new_kw = (dm.keyword_from_label(prod["label"]) if prod else "") or dm.TOPIC_KEYWORD.get(prow["topic"], "GUIDE")
+        if new_kw and new_kw != prow["cta_keyword"]:
+            ex("UPDATE posts SET cta_keyword=? WHERE id=?", (new_kw, prow["id"]))
+            posts_updated += 1
+
+    return {
+        "products": brand.products,
+        "links_made": links_made,
+        "rules_made": rules_made,
+        "posts_updated": posts_updated,
+    }
