@@ -683,6 +683,27 @@ check("graph can private-reply", caps["private_reply"] is True)
 check("graph cannot cold-DM", caps["cold_dm"] is False)
 check("graph cannot follow/unfollow", caps["follow_unfollow"] is False)
 
+from cadence.instagram.graph import GraphAdapter   # noqa: E402
+_ga = GraphAdapter("17841400000000001", "tok_test")
+_ga_calls = []
+def _mock_ga_get(path, **params):
+    _ga_calls.append((path, params))
+    if path == _ga.ig_user_id:
+        return {"id": path, "username": "u", "followers_count": 38, "follows_count": 7, "media_count": 82}
+    if path == "ig_audio":
+        return {"audio": [{"audio_id": "a1", "title": "Track", "display_artist": "Artist", "duration_in_ms": 15000}]}
+    return {"audio_id": path, "title": "Track", "display_artist": "Artist", "duration_in_ms": 15000}
+_ga.get = _mock_ga_get   # type: ignore[method-assign]
+_vstats = _ga.verify()
+check("graph verify avoids invalid account_type field",
+      "account_type" not in _ga_calls[0][1].get("fields", "") and _vstats.followers == 38)
+_atracks = _ga.search_audio("calm", limit=1)
+check("graph search_audio reads 'audio' response array",
+      len(_atracks) == 1 and _atracks[0].audio_id == "a1")
+_ainfo = _ga.audio_info("a1")
+check("graph audio_info passes user_id",
+      _ga_calls[-1][1].get("user_id") == _ga.ig_user_id and _ainfo is not None and _ainfo.title == "Track")
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

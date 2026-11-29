@@ -113,17 +113,20 @@ class GraphAdapter(Adapter):
 
     # ── verification / profile ──────────────────────────────────────────────
     def verify(self) -> ProfileStats:
+        # graph.facebook.com IGUser nodes do not expose `account_type` (only
+        # graph.instagram.com does); any account reachable here is Business/Creator.
         data = self.get(
             self.ig_user_id,
-            fields="id,username,account_type,followers_count,follows_count,media_count",
+            fields="id,username,followers_count,follows_count,media_count",
         )
-        acct = (data.get("account_type") or "").upper()
-        if acct not in ("BUSINESS", "MEDIA_CREATOR", "CREATOR"):
-            raise AuthError(
-                f"Account type is {acct or 'UNKNOWN'}. Instagram's publishing API only "
-                "works on Business or Creator accounts — convert it in the Instagram app "
-                "(Settings → Account type) and link it to a Facebook Page."
-            )
+        if "account_type" in data:
+            acct = (data.get("account_type") or "").upper()
+            if acct not in ("BUSINESS", "MEDIA_CREATOR", "CREATOR"):
+                raise AuthError(
+                    f"Account type is {acct or 'UNKNOWN'}. Instagram's publishing API only "
+                    "works on Business or Creator accounts — convert it in the Instagram app "
+                    "(Settings → Account type) and link it to a Facebook Page."
+                )
         return ProfileStats(
             followers=int(data.get("followers_count", 0)),
             following=int(data.get("follows_count", 0)),
@@ -463,7 +466,7 @@ class GraphAdapter(Adapter):
             return []
 
         out: list[AudioTrack] = []
-        for item in data.get("data", []):
+        for item in (data.get("audio") or data.get("data") or []):
             aid = str(item.get("audio_id") or item.get("id") or "")
             if not aid:
                 continue
@@ -485,6 +488,7 @@ class GraphAdapter(Adapter):
         try:
             item = self.get(
                 audio_id,
+                user_id=self.ig_user_id,
                 fields="audio_id,title,display_artist,duration_in_ms,is_ads_eligible",
             )
         except PublishError:
