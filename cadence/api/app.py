@@ -43,6 +43,14 @@ from ..pipeline import brand_for, publish_post, render_post
 
 app = FastAPI(title="Cadence", docs_url=None, redoc_url=None, openapi_url=None)
 
+
+@app.middleware("http")
+async def _no_stale_ui_cache(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
+
 SESSION_COOKIE = "cadence_session"
 SESSION_TTL = 30 * 86400
 
@@ -100,9 +108,10 @@ def _shutdown() -> None:
 # ── dashboard shell ─────────────────────────────────────────────────────────
 @app.get("/", response_class=HTMLResponse)
 def dashboard(cadence_session: str | None = Cookie(default=None)) -> Any:
+    hdrs = {"Cache-Control": "no-store, no-cache, must-revalidate"}
     if not valid_session(cadence_session):
-        return FileResponse(settings().web_path / "login.html")
-    return FileResponse(settings().web_path / "index.html")
+        return FileResponse(settings().web_path / "login.html", headers=hdrs)
+    return FileResponse(settings().web_path / "index.html", headers=hdrs)
 
 
 @app.post("/login")
