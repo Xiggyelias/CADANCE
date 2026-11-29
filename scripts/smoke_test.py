@@ -455,6 +455,11 @@ gaps_ok = all(slots[i + 1] - slots[i] >= rl_mod.MIN_GAP["publish"] for i in rang
 check("scheduled slots enforce anti-spam minimum gap", gaps_ok)
 burst_ok = not any(slots[i + 3] - slots[i] < 3 * 3600 for i in range(len(slots) - 3))
 check("scheduled slots keep rolling 3h burst cap safe", burst_ok)
+check("new generation waits >=60m before publishing", min(slots) >= now() + 3500)
+s1 = [{"type": "cover", "text": "The quiet trap inside late dinner", "voiceover": "Picture eating healthy all day [pause] then losing focus right after dark"}]
+s2 = [{"type": "cover", "text": "The quiet trap inside late dinners", "voiceover": "Picture eating healthy all day [pause] then losing focus right after nightfall"}]
+is_dup, _ = strategy._is_near_duplicate(s2, s2[0]["text"], set(), {"another"}, [strategy._text_shingles(s1, s1[0]["text"])])
+check("shingle overlap guard blocks near-duplicate scripts", is_dup)
 
 section("Audio")
 

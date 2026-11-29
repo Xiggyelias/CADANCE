@@ -454,7 +454,9 @@ def next_slots(
 
     cooldown_until, _ = ratelimit.active_cooldown(account_id, "publish")
     local_now = dt.datetime.now(tz)
-    earliest_ts = max(int(local_now.timestamp()) + 600, cooldown_until + 300)
+    # Wait at least 60 minutes after generation before publishing so freshly generated
+    # posts sit in the studio queue and ride the Timing Brain instead of uploading at once.
+    earliest_ts = max(int(local_now.timestamp()) + 3600, cooldown_until + 600)
 
     curve = {h["hour"]: h["score"] for h in hour_attention_scores(account_id)}
     burst_max, burst_win_s = ratelimit.BURST_LIMITS.get("publish", (4, 3 * 3600))
@@ -601,11 +603,47 @@ def _story_fingerprint(slides: list[dict[str, Any]], title: str = "") -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
-def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int]]:
-    """Return (story_fps, normalized_titles, recent_article_ids) already used."""
+def _text_shingles(slides: list[dict[str, Any]], title: str = "") -> set[str]:
+    """Build 3-word shingles across opening headline and narration to catch near-dupes."""
+    blob = " ".join([
+        title or "",
+        *[str(s.get("voiceover") or s.get("text") or "") for s in slides[:2]],
+    ])
+    words = re.findall(r"[a-z0-9']+", re.sub(r"\[pause\]", " ", blob.lower()))
+    if len(words) < 3:
+        return set(words)
+    return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
+
+
+def _is_near_duplicate(
+    slides: list[dict[str, Any]],
+    cand_title: str,
+    seen_fps: set[str],
+    seen_titles: set[str],
+    seen_shingle_sets: list[set[str]],
+) -> tuple[bool, str]:
+    fp = _story_fingerprint(slides, cand_title)
+    t_norm = re.sub(r"\W+", " ", cand_title.lower()).strip()
+    if fp in seen_fps or (t_norm and t_norm in seen_titles):
+        return True, fp
+    sh = _text_shingles(slides, cand_title)
+    if len(sh) >= 6:
+        for prev in seen_shingle_sets:
+            if not prev:
+                continue
+            inter = len(sh & prev)
+            union = len(sh | prev)
+            if union and (inter / union) >= 0.50:
+                return True, fp
+    return False, fp
+
+
+def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], list[set[str]]]:
+    """Return (story_fps, normalized_titles, recent_article_ids, shingle_sets) already used."""
     fps: set[str] = set()
     titles: set[str] = set()
     recent_arts: set[int] = set()
+    shingle_sets: list[set[str]] = []
     rows = q(
         """SELECT title, article_id, slides_json, story_fp
              FROM posts
@@ -617,15 +655,18 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int]]:
         t_norm = re.sub(r"\W+", " ", str(r["title"] or "").lower()).strip()
         if t_norm:
             titles.add(t_norm)
+        sl = jload(r["slides_json"], []) if r["slides_json"] else []
         if r["story_fp"]:
             fps.add(str(r["story_fp"]))
-        elif r["slides_json"]:
-            sl = jload(r["slides_json"], [])
-            if isinstance(sl, list):
-                fps.add(_story_fingerprint(sl, str(r["title"] or "")))
-        if idx < 24 and r["article_id"]:
+        elif isinstance(sl, list) and sl:
+            fps.add(_story_fingerprint(sl, str(r["title"] or "")))
+        if idx < 80 and isinstance(sl, list):
+            sh = _text_shingles(sl, str(r["title"] or ""))
+            if sh:
+                shingle_sets.append(sh)
+        if idx < 100 and r["article_id"]:
             recent_arts.add(int(r["article_id"]))
-    return fps, titles, recent_arts
+    return fps, titles, recent_arts, shingle_sets
 
 
 def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
@@ -642,7 +683,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     fmt = arm["format"]
     hook_style = arm["hook_style"]
 
-    seen_fps, seen_titles, recent_arts = _seen_fingerprints(account_id)
+    seen_fps, seen_titles, recent_arts, seen_shingles = _seen_fingerprints(account_id)
     used_ids: set[int] = set()
     excl_hooks: set[int] = set()
     chosen_data: dict[str, Any] | None = None
@@ -736,10 +777,9 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             slides = slides[:1]
 
         cand_title = (slides[0]["text"] if fmt == "reel" and slides else hook_atom["text"])[:180]
-        fp = _story_fingerprint(slides, cand_title)
-        t_norm = re.sub(r"\W+", " ", cand_title.lower()).strip()
+        is_dupe, fp = _is_near_duplicate(slides, cand_title, seen_fps, seen_titles, seen_shingles)
 
-        if fp not in seen_fps and (not t_norm or t_norm not in seen_titles):
+        if not is_dupe:
             used_ids = attempt_ids
             chosen_data = {
                 "topic": actual_topic,

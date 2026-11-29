@@ -279,10 +279,26 @@ def _story_beats_from_atoms(
         f"At first, you trust the surface story. [pause] Everyone repeats the same advice about {clean_title.lower()} — without seeing what breaks.",
         f"Picture following every rule by the book. [pause] Then one hidden habit around {trap_raw.lower()} shifts everything quietly.",
         f"Everything looks completely healthy from the outside. [pause] Yet beneath {clean_title.lower()}, a quiet trap steals your energy.",
+        f"You keep telling yourself tomorrow will feel easier. [pause] Right inside {clean_title.lower()} sits the real reason things drag.",
+        f"Most routines look balanced on day one. [pause] What quietly unravels them hides around {clean_title.lower()}.",
+    )
+    twists = (
+        f"On paper nothing seems wrong. [pause] Yet hours later, {trap_raw.lower()} leaves you wondering what drained the day.",
+        f"Here is the unseen crack. [pause] Because of {trap_raw.lower()}, effort gets spent without moving the needle.",
+        f"Notice what happens underneath. [pause] Once {trap_raw.lower()} slips in unnoticed, the whole rhythm loses steadiness.",
+        f"Look one layer deeper. [pause] Every time {trap_raw.lower()} repeats, your baseline resets quietly back to zero.",
+        f"What feels harmless in the moment has a cost. [pause] Hours later, {trap_raw.lower()} catches up when discipline runs thin.",
+    )
+    shifts = (
+        f"You never needed extremes. [pause] Once you make one quiet shift — {tip_raw.lower()} — everything begins to hold naturally.",
+        f"Keep the whole plan surprisingly light. [pause] Simply anchor {tip_raw.lower()} and let momentum return on its own.",
+        f"The calmer alternative takes almost no friction. [pause] Start with {tip_raw.lower()} and watch the slump disappear.",
+        f"Real balance stops fighting your clock. [pause] Put {tip_raw.lower()} first once, and the rest of the day follows.",
+        f"Relief lives in the smallest adjustment. [pause] Swap in {tip_raw.lower()} cleanly — no strict rules required.",
     )
     vo_m = openers[seed % len(openers)]
-    vo_t = f"On paper nothing seems wrong. [pause] Yet hours later, {trap_raw.lower()} leaves you wondering what drained the day."
-    vo_s = f"You never needed extremes. [pause] Once you make one quiet shift — {tip_raw.lower()} — everything begins to hold naturally."
+    vo_t = twists[(seed * 3 + 1) % len(twists)]
+    vo_s = shifts[(seed * 5 + 2) % len(shifts)]
     return vo_m, vo_t, vo_s
 
 
@@ -399,16 +415,29 @@ def craft_reel_story(
 
     kw_spoken = keyword.upper().strip()
     prod_label = _clean_phrase(str((product or {}).get("label") or "the guide"), max_words=5).rstrip(".")
-    if topic == "nutrition" and kw_spoken and not dyn_spec:
-        vo_cta = (
-            f"That glaze uses fifty sneaky aliases across ordinary pantry jars. "
-            f"[pause] I exposed every hidden name and simple swap inside Chapter Two — comment {kw_spoken}, and I'll send the page."
+    cta_payoff = arc["payoff"]
+    if kw_spoken:
+        cta_variants = (
+            f"And that single shift is only where Chapter Two of {prod_label} begins. [pause] Comment {kw_spoken}, and I'll send you the exact pages.",
+            f"The fuller step-by-step map sits inside Chapter Two of {prod_label}. [pause] Drop {kw_spoken} below, and I'll send it straight to you.",
+            f"We laid out all these quiet swaps inside {prod_label}. [pause] Comment {kw_spoken} and check your DMs for the guide.",
+            f"Stop guessing piece by piece — Chapter Two of {prod_label} connects the whole rhythm. [pause] Reply {kw_spoken} and I'll send the link.",
+            f"Want the complete routine cleanly organized on one page? [pause] Comment {kw_spoken} for {prod_label} and I'll send it over.",
         )
-    elif kw_spoken:
-        vo_cta = (
-            f"And that single shift is only where Chapter Two of {prod_label} begins. "
-            f"[pause] Comment {kw_spoken}, and I'll send you the exact pages."
+        payoff_variants = (
+            arc["payoff"],
+            f"Every habit swap is mapped inside {prod_label}.",
+            f"See the complete Chapter Two checklist in {prod_label}.",
+            f"Full daily blueprint lives inside {prod_label}.",
         )
+        if topic == "nutrition" and not dyn_spec:
+            vo_cta = (
+                f"That glaze uses fifty sneaky aliases across ordinary pantry jars. "
+                f"[pause] I exposed every hidden name and simple swap inside Chapter Two — comment {kw_spoken}, and I'll send the page."
+            )
+        else:
+            vo_cta = cta_variants[h_hash % len(cta_variants)]
+            cta_payoff = payoff_variants[h_hash % len(payoff_variants)]
     else:
         vo_cta = "See the rest of the swaps and full guide on Balance Body Blueprint via the link in bio."
 
@@ -453,7 +482,7 @@ def craft_reel_story(
         {
             "type": "cta",
             "chapter": "CHAPTER TWO",
-            "text": arc["payoff"],
+            "text": cta_payoff,
             "voiceover": vo_cta,
             "keyword": keyword,
             "product": product,

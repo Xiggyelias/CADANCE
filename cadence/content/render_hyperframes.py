@@ -935,6 +935,7 @@ def _render_via_local_cli(html: str, name: str, *, fmt: str, fps: int,
         env = {
             **os.environ,
             "HYPERFRAMES_BROWSER_PATH": browser,
+            "PUPPETEER_EXECUTABLE_PATH": browser,
             "HYPERFRAMES_TELEMETRY": "0",
         }
         try:
@@ -985,17 +986,22 @@ def render(
 
     out = ""
     if mode in ("sidecar", "auto") and has_sidecar:
-        out = _render_via_sidecar(
-            composition, name, fmt=fmt, fps=effective_fps,
-            gif_loop=gif_loop, timeout_s=timeout_s,
-        )
-    elif mode in ("local", "auto") and local_available():
-        out = _render_via_local_cli(
-            composition, name, fmt=fmt, fps=effective_fps,
-            gif_loop=gif_loop, timeout_s=min(timeout_s, 420.0),
-        )
-    else:
-        raise HyperFramesUnavailable("neither HYPERFRAMES_URL nor local CLI+Chrome available")
+        try:
+            out = _render_via_sidecar(
+                composition, name, fmt=fmt, fps=effective_fps,
+                gif_loop=gif_loop, timeout_s=timeout_s,
+            )
+        except HyperFramesUnavailable:
+            if mode == "sidecar" or not local_available():
+                raise
+    if not out:
+        if mode in ("local", "auto") and local_available():
+            out = _render_via_local_cli(
+                composition, name, fmt=fmt, fps=effective_fps,
+                gif_loop=gif_loop, timeout_s=min(timeout_s, 420.0),
+            )
+        else:
+            raise HyperFramesUnavailable("neither HYPERFRAMES_URL nor local CLI+Chrome available")
 
     log_event(
         f"hyperframes rendered {name} ({fmt})",

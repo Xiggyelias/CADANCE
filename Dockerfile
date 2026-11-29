@@ -7,16 +7,32 @@
 #
 #   docker compose -f deploy/docker-compose.yml up -d
 
+FROM node:22-bookworm-slim AS hf
+ENV PUPPETEER_SKIP_DOWNLOAD=1 \
+    NODE_ENV=production
+RUN npm install -g "hyperframes@0.9.7" && npm cache clean --force
+
 FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    PUPPETEER_SKIP_DOWNLOAD=1 \
+    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+    HYPERFRAMES_BROWSER_PATH=/usr/bin/chromium
 
-# ffmpeg is the only heavy dependency; fonts-dejavu is the typography fallback.
-RUN apt-get update \
+COPY --from=hf /usr/local/bin/node /usr/local/bin/node
+COPY --from=hf /usr/local/lib/node_modules/hyperframes /usr/local/lib/node_modules/hyperframes
+
+# ffmpeg + Chromium + Node 22 binary for HyperFrames studio cinema Reels in single container.
+RUN ln -sf /usr/local/lib/node_modules/hyperframes/bin/hyperframes.mjs /usr/local/bin/hyperframes \
+ && chmod +x /usr/local/bin/hyperframes \
+ && apt-get update \
  && apt-get install -y --no-install-recommends \
-      ffmpeg fonts-dejavu-core curl ca-certificates unzip \
+      ffmpeg chromium \
+      fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
+      curl ca-certificates unzip dumb-init \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -38,7 +54,7 @@ RUN mkdir -p cadence/assets/fonts && \
 
 COPY . .
 
-RUN useradd --system --uid 10001 cadence \
+RUN useradd --system --create-home --uid 10001 cadence \
  && mkdir -p /app/data/media /app/data/music /app/data/backups /app/data/previews \
  && chown -R cadence:cadence /app/data
 USER cadence
@@ -54,4 +70,5 @@ ENV CADENCE_HOST=0.0.0.0 \
 HEALTHCHECK --interval=60s --timeout=8s --start-period=25s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 
+ENTRYPOINT ["dumb-init", "--"]
 CMD ["python", "run.py", "serve"]

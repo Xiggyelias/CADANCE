@@ -12,11 +12,16 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from typing import Any
 
 from ..config import settings
 from ..db import log_event
+
+_PACE_LOCK = threading.Lock()
+_LAST_CALL_TS = 0.0
+_MIN_CALL_GAP_S = 1.4
 
 
 class LLMError(RuntimeError):
@@ -132,7 +137,13 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
     with httpx.Client(timeout=90.0) as c:
-        for attempt in range(2):
+        for attempt in range(3):
+            with _PACE_LOCK:
+                global _LAST_CALL_TS
+                wait = _MIN_CALL_GAP_S - (time.monotonic() - _LAST_CALL_TS)
+                if wait > 0:
+                    time.sleep(wait)
+                _LAST_CALL_TS = time.monotonic()
             r = c.post(
                 f"{base_url}/chat/completions",
                 headers=headers,
@@ -143,8 +154,10 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
                     "temperature": temperature,
                 },
             )
-            if r.status_code in (429, 502, 503, 504) and attempt == 0:
-                time.sleep(1.2)
+            if r.status_code in (429, 502, 503, 504) and attempt < 2:
+                retry_hdr = r.headers.get("retry-after", "")
+                delay = float(retry_hdr) if retry_hdr.isdigit() else (2.5 * (attempt + 1))
+                time.sleep(min(10.0, delay))
                 continue
             r.raise_for_status()
             data = r.json()
