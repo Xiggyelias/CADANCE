@@ -15,7 +15,7 @@ services:
   cadence:
     build:
       context: ../..
-      dockerfile: deploy/Dockerfile
+      dockerfile: Dockerfile
     restart: unless-stopped
 
     environment:
@@ -40,8 +40,12 @@ services:
       META_APP_SECRET: "${META_APP_SECRET:-}"
       META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
 
-      # Captions: 'offline' needs no key and costs nothing.
+      # Captions: 'offline' needs no key and costs nothing; set 'gemini' for free AI tier.
       CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.1-flash-lite}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      GROQ_MODEL: "${GROQ_MODEL:-llama-3.3-70b-versatile}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
 

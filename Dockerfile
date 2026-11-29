@@ -39,7 +39,7 @@ RUN mkdir -p cadence/assets/fonts && \
 COPY . .
 
 RUN useradd --system --uid 10001 cadence \
- && mkdir -p /app/data/media \
+ && mkdir -p /app/data/media /app/data/music /app/data/backups /app/data/previews \
  && chown -R cadence:cadence /app/data
 USER cadence
 

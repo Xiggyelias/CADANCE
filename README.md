@@ -287,7 +287,9 @@ cadence/
   api/app.py       FastAPI: dashboard, media routes, redirects, webhooks
   web/             the dashboard (zero build step)
   assets/          music/ (royalty-free beds) · scenes/ (full-bleed 9:16 plates)
-deploy/            install.sh · systemd · nginx · Dockerfile · dokploy/
+Dockerfile         root container image (COPY . . → python run.py serve)
+.dockerignore      excludes .git, .env, data/, and caches from image builds
+deploy/            install.sh · systemd · nginx · docker-compose · dokploy/
 docs/              setup, viral reach, audio API, ads autonomy, conversions, Dokploy
 scripts/           smoke_test.py · test_ads_gif_hyperframes.py · style_preview.py · reel_preview.py
 ```

@@ -17,4 +17,5 @@
 Dockerfile* eol=lf
 .env.example eol=lf
 .gitignore eol=lf
+.dockerignore eol=lf
 .gitattributes eol=lf
