@@ -707,6 +707,20 @@ if render_video.ffmpeg_available():
 
     for p in (flat, paced):
         pathlib.Path(p).unlink(missing_ok=True)
+
+    kin = render_video.render_kinetic_reel(
+        slides[:3], rbrand, "energy", loop=True,
+        scene_durations=[2.4, 2.4, 2.4],
+        word_events=[
+            {"text": "Hidden", "start": 0.2, "end": 0.6},
+            {"text": "sleep", "start": 0.65, "end": 1.1},
+            {"text": "habits", "start": 1.4, "end": 1.9},
+        ],
+    )
+    kin_info = render_video.probe(kin)
+    check("kinetic voiceover-synced reel renders cleanly",
+          pathlib.Path(kin).exists() and kin_info["duration_s"] >= 7.0, str(kin_info))
+    pathlib.Path(kin).unlink(missing_ok=True)
 else:
     print("  skip  reel rendering (ffmpeg not found)")
 

@@ -20,6 +20,7 @@ copied, which is what keeps this at roughly the same render time as before.
 """
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 import math
 import pathlib
 import random
@@ -33,7 +34,7 @@ from .brand import Brand, Palette, load_font
 from .render_image import (
     MARGIN, STORY, _block_origin, _content_region, _mix, accent_rule,
     draw_lines, fit_text, footer, frame_border, index_badge, make_canvas,
-    text_size,
+    scene_backdrop_image, text_size,
 )
 
 FPS = 30
@@ -116,15 +117,96 @@ def _draw_words(img: Image.Image, draw: ImageDraw.ImageDraw,
                       fill=_mix(base[:3], fill, p))
 
 
+def _group_word_cues(
+    word_events: list[dict[str, Any]], max_words: int = 4
+) -> list[dict[str, Any]]:
+    """Group WordBoundary events into punchy phrases, splitting cleanly at speech pauses."""
+    cleaned = [w for w in (word_events or []) if str(w.get("text") or "").strip()]
+    groups: list[dict[str, Any]] = []
+    cur: list[dict[str, Any]] = []
+    for w in cleaned:
+        if cur:
+            prev_end = float(cur[-1].get("end", 0.0))
+            cur_start = float(w.get("start", 0.0))
+            if (cur_start - prev_end) >= 0.13:
+                groups.append({
+                    "start": float(cur[0].get("start", 0.0)),
+                    "end": prev_end,
+                    "words": cur,
+                })
+                cur = []
+        cur.append(w)
+        tx = str(w.get("text") or "").strip()
+        if len(cur) >= max_words or tx.endswith((".", "!", "?", ",")):
+            groups.append({
+                "start": float(cur[0].get("start", 0.0)),
+                "end": float(cur[-1].get("end", 0.0)),
+                "words": cur,
+            })
+            cur = []
+    if cur:
+        groups.append({
+            "start": float(cur[0].get("start", 0.0)),
+            "end": float(cur[-1].get("end", 0.0)),
+            "words": cur,
+        })
+    return groups
+
+
+def _draw_live_caption(
+    img: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    t_global: float,
+    cues: list[dict[str, Any]],
+    pal: Palette,
+) -> None:
+    """Draw active spoken phrase near lower-third safe zone with active word highlight."""
+    active = None
+    for c in cues:
+        if c["start"] - 0.06 <= t_global <= c["end"] + 0.14:
+            active = c
+            break
+    if not active:
+        return
+
+    words = active["words"]
+    font = load_font(38, "semibold")
+    sp = text_size(draw, " ", font)[0]
+    widths = [text_size(draw, str(w["text"]).strip(), font)[0] for w in words]
+    line_w = sum(widths) + sp * max(0, len(words) - 1)
+    pad_x, pad_y = 26, 14
+    w, h = img.size
+    box_w = min(w - MARGIN, line_w + pad_x * 2)
+    box_h = 68
+    bx = (w - box_w) // 2
+    by = h - 355
+    draw.rounded_rectangle(
+        (bx, by, bx + box_w, by + box_h),
+        radius=18,
+        fill=(8, 11, 15),
+        outline=_mix(pal.accent, (255, 255, 255), 0.15),
+        width=2,
+    )
+    cx = bx + max(pad_x, (box_w - line_w) // 2)
+    ty = by + 13
+    for w_item, ww in zip(words, widths):
+        tx = str(w_item["text"]).strip()
+        is_now = float(w_item.get("start", 0.0)) - 0.04 <= t_global <= float(w_item.get("end", 0.0)) + 0.06
+        col = pal.accent if is_now else (244, 246, 248)
+        draw.text((cx, ty), tx, font=font, fill=col)
+        cx += ww + sp
+
+
 # ── slide timeline ──────────────────────────────────────────────────────────
 class Slide:
     """Everything needed to draw one slide at an arbitrary time."""
 
     def __init__(self, spec: dict[str, Any], brand: Brand, pal: Palette,
-                 size: tuple[int, int], duration: float, index_in_deck: int):
+                 size: tuple[int, int], duration: float, index_in_deck: int,
+                 *, topic: str = "general", has_captions: bool = False,
+                 total_slides: int = 4):
         self.spec = spec
         self.brand = brand
-        self.pal = pal
         self.size = size
         self.duration = duration
         self.kind = spec.get("type", "body")
@@ -132,15 +214,35 @@ class Slide:
 
         variant = "accent" if self.kind == "quote" else (
             "soft" if self.kind in ("cover", "cta") else "flat")
-        self.bg = make_canvas(size, pal, variant)
-        self.ink = pal.accent_ink if self.kind == "quote" else pal.ink
-        self.soft = (_mix(pal.accent_ink, pal.accent, 0.35)
-                     if self.kind == "quote" else pal.ink_soft)
+        photo_bg = scene_backdrop_image(
+            topic, size, index=index_in_deck, total_slides=total_slides,
+            scrim=(10, 13, 18), scrim_alpha=0.58,
+        )
+        if photo_bg is not None:
+            self.bg = photo_bg
+            self.pal = _dc_replace(
+                pal,
+                bg=(10, 13, 18),
+                ink=(246, 247, 244),
+                ink_soft=(196, 206, 214),
+                accent=(111, 216, 168),
+                accent_ink=(6, 37, 26),
+            )
+            self.ink = self.pal.ink
+            self.soft = self.pal.ink_soft
+        else:
+            self.bg = make_canvas(size, pal, variant)
+            self.pal = pal
+            self.ink = pal.accent_ink if self.kind == "quote" else pal.ink
+            self.soft = (_mix(pal.accent_ink, pal.accent, 0.35)
+                         if self.kind == "quote" else pal.ink_soft)
 
         probe = ImageDraw.Draw(self.bg)
         w, h = size
         inner = w - MARGIN * 2
         region = _content_region(size)
+        if has_captions:
+            region = (region[0], max(500, region[1] - 240))
 
         badge_h = 0
         if self.kind == "cover" and spec.get("kicker"):
@@ -174,7 +276,7 @@ class Slide:
         head_h = len(self.lines) * self.line_h
         sup_h = (len(self.sup_lines) * self.sup_lh + 56) if self.sup_lines else 0
         group = badge_h + gap + head_h + sup_h
-        self.y0 = _block_origin(region, group, bias=0.42)
+        self.y0 = _block_origin(region, group, bias=0.36 if has_captions else 0.42)
         self.head_y = self.y0 + badge_h + gap
         self.words = _layout_words(probe, self.lines, self.font,
                                    MARGIN, self.head_y, self.line_h)
@@ -272,40 +374,50 @@ class Slide:
                     draw.text((MARGIN + pad_x, cy + pad_y - 3), label,
                               font=f, fill=pal.accent_ink)
 
-        # progress bar: tells the viewer how much is left, which measurably
-        # helps completion on text content
+        # progress bar comfortably above bottom IG overlay and @handle
+        bar_y = h - 185 if h >= 1600 else h - 58
         total_w = w - MARGIN * 2
         draw.rounded_rectangle(
-            (MARGIN, h - 58, MARGIN + total_w, h - 52),
+            (MARGIN, bar_y, MARGIN + total_w, bar_y + 6),
             radius=3, fill=_mix(pal.bg, self.soft, 0.25))
         done = self.deck_progress(t)
         if done > 0:
             draw.rounded_rectangle(
-                (MARGIN, h - 58, MARGIN + max(6, int(total_w * done)), h - 52),
+                (MARGIN, bar_y, MARGIN + max(6, int(total_w * done)), bar_y + 6),
                 radius=3, fill=pal.accent)
+
+        if self._cues:
+            _draw_live_caption(img, draw, self.t_start + t, self._cues, pal)
 
         footer(draw, self.size, self.brand.handle, pal)
         return img
 
     # Filled in by the composer so each slide knows its place in the deck.
     deck_progress = staticmethod(lambda t: 0.0)  # type: ignore[assignment]
+    t_start: float = 0.0
+    _cues: list[dict[str, Any]] = []
 
 
 def render_frames(slides: list[dict[str, Any]], brand: Brand, topic: str,
                   durations: list[float], *, size=STORY,
-                  out_dir: pathlib.Path | None = None) -> tuple[pathlib.Path, int, float]:
+                  out_dir: pathlib.Path | None = None,
+                  word_events: list[dict[str, Any]] | None = None,
+                  loop_tail_s: float = 0.0) -> tuple[pathlib.Path, int, float]:
     """Write the full frame sequence. Returns (dir, frame_count, total_seconds)."""
     pal = brand.palette_for(topic)
     out = pathlib.Path(out_dir or tempfile.mkdtemp(prefix="cadence-kin-"))
     out.mkdir(parents=True, exist_ok=True)
 
+    cues = _group_word_cues(word_events or [])
     total = sum(durations)
     built: list[Slide] = []
     elapsed = 0.0
     for i, (spec, dur) in enumerate(zip(slides, durations)):
-        s = Slide(spec, brand, pal, size, dur, i)
+        s = Slide(spec, brand, pal, size, dur, i, topic=topic, has_captions=bool(cues), total_slides=len(slides))
         start = elapsed
-        s.deck_progress = (lambda t, _s=start, _d=dur: (_s + t) / total)  # type: ignore[assignment]
+        s.t_start = start
+        s._cues = cues
+        s.deck_progress = (lambda t, _s=start: (_s + t) / total)  # type: ignore[assignment]
         built.append(s)
         elapsed += dur
 
@@ -320,6 +432,20 @@ def render_frames(slides: list[dict[str, Any]], brand: Brand, topic: str,
             img.close()
             n += 1
         s.bg.close()
+
+    # Cross-dissolve the final frames seamlessly into frame 0 in Pillow so ffmpeg
+    # encodes a straight linear image sequence with zero complex filtergraphs.
+    tail_frames = int(round(max(0.0, loop_tail_s) * FPS))
+    if tail_frames >= 3 and n > tail_frames * 3:
+        for k in range(tail_frames):
+            src_idx = n - tail_frames + k
+            dst_p = out / f"f{src_idx:05d}.jpg"
+            head_p = out / f"f{k:05d}.jpg"
+            alpha = (k + 1) / (tail_frames + 1)
+            with Image.open(dst_p) as tail_im, Image.open(head_p) as head_im:
+                blended = Image.blend(tail_im.convert("RGB"), head_im.convert("RGB"), alpha)
+            blended.save(dst_p, "JPEG", quality=88, optimize=False, subsampling=1)
+            blended.close()
 
     return out, n, total
 

@@ -168,6 +168,59 @@ def _mix(a: tuple, b: tuple, t: float) -> tuple[int, int, int]:
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))  # type: ignore[return-value]
 
 
+_SCENE_ARCS: dict[str, tuple[str, ...]] = {
+    "energy":      ("energy_dark.jpg", "nutrition_slump.jpg", "wellbeing_table.jpg", "energy_sunrise.jpg"),
+    "weight_loss": ("fatloss_burnout.jpg", "nutrition_label_scan.jpg", "nutrition_prep_clean.jpg", "fatloss_shift.jpg"),
+    "nutrition":   ("nutrition_hook_bowl.jpg", "nutrition_label_scan.jpg", "nutrition_prep_clean.jpg", "nutrition_plate.jpg"),
+    "skincare":    ("skincare_chaos.jpg", "wellbeing_overwhelm.jpg", "energy_sunrise.jpg", "skincare_calm.jpg"),
+    "fitness":     ("fitness_heavy.jpg", "fatloss_burnout.jpg", "fatloss_shift.jpg", "fitness_home.jpg"),
+    "wellbeing":   ("wellbeing_overwhelm.jpg", "energy_dark.jpg", "energy_sunrise.jpg", "wellbeing_table.jpg"),
+}
+
+
+def scene_backdrop_image(
+    topic: str, size: tuple[int, int], index: int = 0, *,
+    total_slides: int = 4, scrim: tuple[int, int, int] = (11, 14, 18), scrim_alpha: float = 0.58,
+) -> Image.Image | None:
+    """Load an editorial scene photo progressing from tension to resolution across slides."""
+    try:
+        from .anim_worlds import SCENE_BROLL, SCENE_PHOTOS
+
+        pair = SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"]
+        arc = _SCENE_ARCS.get(topic)
+        pool = list(SCENE_BROLL.get(topic) or []) or list(arc or (pair[0], "wellbeing_overwhelm.jpg", "energy_sunrise.jpg", pair[-1]))
+        pool = [fn if (settings().assets_path / "scenes" / fn).exists() else pair[-1] for fn in pool]
+        # Keep the opening on problem/tension and final slide on calm resolution.
+        if total_slides > 1 and index >= total_slides - 1:
+            fname = pool[-1]
+        elif index == 0:
+            fname = pool[0]
+        else:
+            fname = pool[index % len(pool)]
+        photo_p = settings().assets_path / "scenes" / fname
+        if not photo_p.exists():
+            return None
+        w, h = size
+        with Image.open(photo_p) as src:
+            rgb = src.convert("RGB")
+        sw, sh = rgb.size
+        scale = max(w / max(1, sw), h / max(1, sh))
+        nw, nh = max(w, int(sw * scale)), max(h, int(sh * scale))
+        resized = rgb.resize((nw, nh), Image.BILINEAR)
+        rgb.close()
+        x0 = (nw - w) // 2
+        y0 = (nh - h) // 2
+        cropped = resized.crop((x0, y0, x0 + w, y0 + h))
+        resized.close()
+        veil = Image.new("RGB", (w, h), scrim)
+        out = Image.blend(cropped, veil, max(0.25, min(0.85, scrim_alpha)))
+        cropped.close()
+        veil.close()
+        return out
+    except Exception:
+        return None
+
+
 def _with_scene_backdrop(
     img: Image.Image, topic: str, pal: Palette, strength: float = 0.22
 ) -> Image.Image:
@@ -262,7 +315,8 @@ def footer(
 ) -> None:
     w, h = size
     font = load_font(28, "medium")
-    y = h - MARGIN + 6
+    # Leave extra bottom clearance on tall 9:16 Reels so IG overlays/zoom never clip @handle.
+    y = (h - MARGIN - 46) if h >= 1600 else (h - MARGIN + 6)
     if handle:
         draw.text((MARGIN, y), f"@{handle.lstrip('@')}", font=font, fill=pal.ink_soft)
     if note:

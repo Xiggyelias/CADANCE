@@ -189,6 +189,31 @@ def render_post(post_id: int) -> bool:
                 if bed_title and not choice.preview_title:
                     choice.preview_title = bed_title
 
+            def _attach_reel_audio(mp4_path: str) -> str:
+                if vo_plan.ok and vo_plan.audio_path:
+                    cues = render_hyperframes.resolve_visual_cues(
+                        list(vo_plan.scene_durations or []),
+                        list(vo_plan.word_events or []),
+                    )
+                    if use_preview_bed and bed_path:
+                        choice.baked_music = True
+                    # `audio_volume` stores 1..100 IG API mix level; map ducked preview
+                    # gain smoothly above normalized -15 LUFS bed so beat breathes under speech.
+                    bed_gain = max(0.28, min(0.42, choice.audio_volume / 100.0 + 0.14))
+                    return render_video.mix_voiceover_and_music(
+                        mp4_path,
+                        vo_plan.audio_path,
+                        music_path=(bed_path if use_preview_bed else None),
+                        music_volume=bed_gain,
+                        cut_times=list(cues["cut_times"]),
+                    )
+                if bed_path and use_preview_bed:
+                    choice.baked_music = True
+                    return render_video.mux_audio(
+                        mp4_path, bed_path, volume=max(0.45, choice.audio_volume / 100.0),
+                    )
+                return mp4_path
+
             if render_hyperframes.enabled():
                 # Richer motion when the sidecar or local CLI is up. It is
                 # explicitly optional, so a failure here is not a failed post.
@@ -200,69 +225,52 @@ def render_post(post_id: int) -> bool:
                         hook_style=hook_style,
                         voiceover_plan=vo_plan,
                     )
-                    if vo_plan.ok and vo_plan.audio_path:
-                        cues = render_hyperframes.resolve_visual_cues(
-                            list(vo_plan.scene_durations or []),
-                            list(vo_plan.word_events or []),
-                        )
-                        cut_pts = list(cues["cut_times"])
-                        if use_preview_bed and bed_path:
-                            choice.baked_music = True
-                        # `audio_volume` stores 1..100 IG API mix level; map ducked preview
-                        # gain smoothly above normalized -15 LUFS bed so beat breathes under speech.
-                        bed_gain = max(0.28, min(0.42, choice.audio_volume / 100.0 + 0.14))
-                        hf_mp4 = render_video.mix_voiceover_and_music(
-                            hf_mp4,
-                            vo_plan.audio_path,
-                            music_path=(bed_path if use_preview_bed else None),
-                            music_volume=bed_gain,
-                            cut_times=cut_pts,
-                        )
-                    elif bed_path and use_preview_bed:
-                        choice.baked_music = True
-                        hf_mp4 = render_video.mux_audio(
-                            hf_mp4, bed_path, volume=max(0.45, choice.audio_volume / 100.0),
-                        )
-                    media = [hf_mp4]
-                    # Close visual loop cleanly inside the final quiet musical resolve tail.
-                    if media:
-                        media = [render_video.close_loop(
-                            media[0], tail_s=0.55 if vo_plan.ok else render_video.LOOP_TAIL_S
-                        )]
+                    hf_mp4 = _attach_reel_audio(hf_mp4)
+                    media = [render_video.close_loop(
+                        hf_mp4, tail_s=0.55 if vo_plan.ok else render_video.LOOP_TAIL_S
+                    )]
                 except render_hyperframes.HyperFramesUnavailable as exc:
                     log_event(
                         f"hyperframes unavailable, using the builtin renderer: {exc}",
                         level="warn", scope="render", post_id=post_id,
                     )
             if not media:
-                # Kinetic path: every frame drawn, so words arrive on a
-                # stagger instead of whole slides cross-fading. The old
-                # still-per-slide renderer is kept as the fallback because it
-                # needs a fraction of the frames — useful if a host is too
-                # slow, or if this ever fails on an odd slide script.
-                fallback_aud = (bed_path if use_preview_bed else
-                                (choice.local_path if choice.source == "local" else None))
+                # Built-in kinetic studio path: editorial photo backdrops, synced
+                # spoken captions when voiceover is active, and native seamless loop.
+                fallback_aud = (
+                    None if vo_plan.ok
+                    else (bed_path if use_preview_bed else
+                          (choice.local_path if choice.source == "local" else None))
+                )
                 try:
-                    media = [render_video.render_kinetic_reel(
+                    kin_mp4 = render_video.render_kinetic_reel(
                         slides, brand, topic,
                         audio_path=fallback_aud,
                         audio_volume=choice.audio_volume,
                         loop=True,
                         target_duration_s=target,
-                    )]
+                        scene_durations=(list(vo_plan.scene_durations) if vo_plan.ok else None),
+                        word_events=(list(vo_plan.word_events) if vo_plan.ok else None),
+                    )
+                    if vo_plan.ok:
+                        kin_mp4 = _attach_reel_audio(kin_mp4)
+                    media = [kin_mp4]
                 except Exception as exc:
                     log_event(
                         f"kinetic render failed, falling back to stills: {exc}",
                         level="warn", scope="render", post_id=post_id,
                     )
                     frames = render_image.render_reel_frames(slides, brand, topic)
-                    media = [render_video.render_reel(
+                    still_mp4 = render_video.render_reel(
                         frames, texts,
                         audio_path=fallback_aud,
                         audio_volume=choice.audio_volume,
                         loop=True,
                         target_duration_s=target,
-                    )]
+                    )
+                    if vo_plan.ok:
+                        still_mp4 = _attach_reel_audio(still_mp4)
+                    media = [still_mp4]
             if media and settings().generate_gif:
                 try:
                     gif_path = render_video.mp4_to_gif(

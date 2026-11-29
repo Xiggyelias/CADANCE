@@ -785,11 +785,12 @@ function postCard(p) {
   const [cls, label] = STATUS[p.status] || ['idle', p.status];
   const m = p.metrics || {};
   const open = S.expanded.has(p.id);
-  const previewSrc = p.gif_url || (p.media?.length && !String(p.media[0]).endsWith('.mp4') ? p.media[0] : '');
-  const thumbInner = previewSrc
-    ? `<img class="thumb" src="${esc(previewSrc)}" alt="" loading="lazy">`
-    : (p.media?.length && String(p.media[0]).endsWith('.mp4')
-      ? `<video class="thumb" src="${esc(p.media[0])}" muted loop playsinline autoplay></video>`
+  const vidSrc = (p.media || []).find((m) => String(m).endsWith('.mp4'));
+  const imgSrc = (p.media || []).find((m) => !String(m).endsWith('.mp4')) || p.gif_url || '';
+  const thumbInner = vidSrc
+    ? `<video class="thumb ratio-9x16" src="${esc(vidSrc)}" muted loop playsinline autoplay preload="metadata"></video>`
+    : (imgSrc
+      ? `<img class="thumb" src="${esc(imgSrc)}" alt="" loading="lazy">`
       : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'not<br>rendered'}</div>`);
   const thumb = `<div onclick="UI.inspectPost(${p.id})" style="cursor:pointer" title="Open in Studio Screening Room">${thumbInner}</div>`;
 
@@ -1664,7 +1665,7 @@ const UI = {
     const isFourFive = (p.format === 'carousel' || p.format === 'image');
     if (vids.length) {
       stageHtml = `<div class="phone-frame">
-        <video src="${esc(vids[0])}" controls autoplay playsinline loop></video>
+        <video src="${esc(vids[0])}" controls autoplay playsinline loop preload="auto"></video>
       </div>`;
     } else if (imgs.length) {
       stageHtml = `<div class="phone-frame ratio-4x5">
@@ -1723,7 +1724,8 @@ const UI = {
     } else if (p.status === 'awaiting_approval') {
       actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.approve(${p.id})">Approve</button>` + actionBtns;
     } else if (p.status === 'ready' || p.status === 'approved') {
-      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.publishNow(${p.id})">Publish now</button>` + actionBtns;
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.publishNow(${p.id})">Publish now</button>
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.rerender(${p.id})">Re-render</button>` + actionBtns;
     }
 
     rawModal(`<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:16px">
@@ -1757,6 +1759,7 @@ const UI = {
           <div class="beat" style="margin-bottom:12px">
             <div class="bh">Audio &amp; Mix</div>
             <div class="bt">&#9834; ${esc(audioLine)}</div>
+            ${audio.preview_url ? `<audio controls preload="none" src="${esc(safeUrl(audio.preview_url))}" style="width:100%;height:32px;margin-top:8px"></audio>` : ''}
           </div>
           <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);margin-top:14px">Voiceover &amp; Storyboard</div>
           ${beatsHtml}

@@ -347,6 +347,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   background: var(--surface-3); object-fit: cover; display: block;
   border: 1px solid var(--line);
 }
+.post .thumb.ratio-9x16 { aspect-ratio: 9/16; object-fit: contain; background: #07080A; }
 .post .thumb.ph {
   display: grid; place-items: center; color: var(--faint); font-size: 10px;
   text-align: center; padding: 8px; line-height: 1.4;
@@ -645,19 +646,19 @@ select { cursor: pointer; }
   scrollbar-width: thin;
 }
 .studio-card {
-  flex: 0 0 184px; background: var(--surface); border: 1px solid var(--line);
+  flex: 0 0 166px; background: var(--surface); border: 1px solid var(--line);
   border-radius: var(--r-lg); overflow: hidden; cursor: pointer;
   display: flex; flex-direction: column;
   transition: transform 160ms var(--ease), border-color 160ms var(--ease);
 }
 .studio-card:hover { transform: translateY(-2px); border-color: rgba(111,216,168,.42); }
 .studio-card .stage {
-  position: relative; aspect-ratio: 9/13; background: linear-gradient(160deg, #161A20, #0C0E12);
+  position: relative; aspect-ratio: 9/16; background: #080A0D;
   overflow: hidden; border-bottom: 1px solid var(--line);
 }
 .studio-card .stage img,
 .studio-card .stage video {
-  width: 100%; height: 100%; object-fit: cover; display: block;
+  width: 100%; height: 100%; object-fit: contain; display: block;
 }
 .studio-card .stage-ph {
   height: 100%; padding: 14px; display: flex; flex-direction: column;
@@ -689,14 +690,14 @@ select { cursor: pointer; }
 .modal.wide { width: min(900px, 100%); }
 .screen-room { display: grid; grid-template-columns: 280px 1fr; gap: 22px; align-items: start; }
 .phone-frame {
-  width: 100%; aspect-ratio: 9/16; max-height: 495px;
+  width: 100%; aspect-ratio: 9/16;
   border-radius: 18px; overflow: hidden; background: #07080A;
   border: 2px solid var(--line-strong); position: relative;
   display: flex; flex-direction: column; justify-content: center;
   box-shadow: 0 18px 42px rgba(0,0,0,.55);
 }
 .phone-frame.ratio-4x5 { aspect-ratio: 4/5; }
-.phone-frame video, .phone-frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.phone-frame video, .phone-frame img { width: 100%; height: 100%; object-fit: contain; display: block; background: #07080A; }
 .phone-ph {
   padding: 22px 18px; text-align: left; height: 100%;
   display: flex; flex-direction: column; justify-content: space-between;

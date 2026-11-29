@@ -107,9 +107,9 @@ def _build_filter(n: int, durs: list[float], *, motion: bool = True) -> tuple[st
         # Alternate push-in / push-out so a long deck doesn't feel mechanical.
         if motion:
             if i % 2 == 0:
-                z = f"min(1.0+0.0010*on,1.09)"
+                z = f"min(1.0+0.0005*on,1.03)"
             else:
-                z = f"max(1.09-0.0010*on,1.0)"
+                z = f"max(1.03-0.0005*on,1.0)"
             chain = (
                 f"[{i}:v]scale={W*2}:{H*2}:force_original_aspect_ratio=increase,"
                 f"crop={W*2}:{H*2},"
@@ -215,6 +215,8 @@ def render_kinetic_reel(
     crf: int = 23,
     loop: bool = True,
     target_duration_s: float = 0.0,
+    scene_durations: list[float] | None = None,
+    word_events: list[dict] | None = None,
 ) -> str:
     """Render a Reel with animated typography.
 
@@ -222,9 +224,8 @@ def render_kinetic_reel(
     on a stagger and elements can spring in. That costs frames but buys the
     thing a text Reel lives or dies on: motion the eye wants to follow.
 
-    The output is a plain image sequence, so the ffmpeg side is a single
-    encode with no xfade chain — simpler and faster than the still-based path
-    it replaces.
+    Loop dissolve happens in Pillow on the closing frames so the ffmpeg pass
+    remains a straight linear H.264 encode compatible with every ffmpeg build.
     """
     from . import render_kinetic
 
@@ -237,36 +238,34 @@ def render_kinetic_reel(
         raise RenderError("no slides to render")
 
     texts = [str(s.get("text", "")) for s in slides]
-    budget = target_duration_s - (LOOP_TAIL_S if loop else 0.0) - FIT_MARGIN_S \
-        if target_duration_s > 0 else 0.0
-    durs = plan_durations(texts, target_s=max(0.0, budget))
+    if scene_durations and len(scene_durations) == len(slides) and all(float(d) > 0 for d in scene_durations):
+        durs = [max(1.8, float(d)) for d in scene_durations]
+        if loop:
+            durs[-1] = durs[-1] + 0.55
+    else:
+        budget = target_duration_s - (LOOP_TAIL_S if loop else 0.0) - FIT_MARGIN_S \
+            if target_duration_s > 0 else 0.0
+        durs = plan_durations(texts, target_s=max(0.0, budget))
 
+    tail_s = (0.55 if word_events else LOOP_TAIL_S) if loop else 0.0
     frame_dir, n_frames, total = render_kinetic.render_frames(
-        slides, brand, topic, durs)
+        slides, brand, topic, durs, word_events=word_events, loop_tail_s=tail_s,
+    )
 
     out = _out_path()
     threads = max(1, settings().ffmpeg_threads)
     started = time.time()
 
     cmd = [settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+           "-start_number", "0",
            "-framerate", str(render_kinetic.FPS),
            "-i", str(frame_dir / "f%05d.jpg")]
 
-    filt = ""
+    filt = (
+        f"[0:v]fps={render_kinetic.FPS},setsar=1,"
+        f"scale=in_range=full:out_range=limited,format=yuv420p[v]"
+    )
     use_music = bool(audio_path and pathlib.Path(audio_path).exists())
-    if loop:
-        # Cross-dissolve the tail back into the head so the restart is
-        # invisible, the same contract as the still-based renderer.
-        tail = min(LOOP_TAIL_S, total * 0.25)
-        tail_frames = max(1, int(tail * render_kinetic.FPS))
-        filt = (f"[0:v]split=2[a][b];"
-                f"[b]trim=start_frame=0:end_frame={tail_frames},"
-                f"setpts=PTS-STARTPTS,format=yuv420p[head];"
-                f"[a]format=yuv420p[main];"
-                f"[main][head]xfade=transition=fade:duration={tail:.2f}"
-                f":offset={max(0.05, total - tail):.3f}[v]")
-    else:
-        filt = "[0:v]format=yuv420p[v]"
 
     if use_music:
         cmd += ["-stream_loop", "-1", "-i", str(audio_path)]
