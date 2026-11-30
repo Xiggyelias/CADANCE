@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 from ..db import ex, jdump, jload, log_event, now, q, q1
 from ..instagram import ratelimit
 from . import atomizer, captions, hashtags, story
+from . import hooks as psych_hooks
 from .brand import HOOK_STYLES, Brand
 
 FORMATS = ("reel", "carousel", "image", "story")
@@ -781,12 +782,35 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                 keyword=keyword,
                 seed_idx=len(seen_fps) + attempt,
             )
+            # Reels are most of the output, so the psychological hook has to
+            # reach them too — the story writer composes its own cover line
+            # from the article, which is informative but not built for the
+            # three-second gate.
+            _apply_psych_hook(slides, hook_style, actual_topic,
+                              len(body_atoms), avoid=_recent_cover_lines(account_id))
         else:
+            # A psychological style replaces the cover line with one built to
+            # survive three seconds; the article's own headline drops to the
+            # support line so the promise is still concrete. If the style
+            # cannot produce a clean line, or the line fails the first-frame
+            # gate, we keep the headline rather than ship something bent.
+            cover_text = hook_atom["text"]
+            cover_support = _clip(hook_atom.get("support", ""), 160)
+            if hook_style in psych_hooks.styles():
+                built = psych_hooks.build(
+                    hook_style, topic=actual_topic,
+                    subject=hook_atom["text"], n_points=max(2, len(body_atoms)),
+                    avoid=_recent_cover_lines(account_id),
+                )
+                if built and psych_hooks.first_frame_ok(built)[0]:
+                    cover_text = built
+                    cover_support = _clip(hook_atom["text"], 160)
+
             slides = [{
                 "type": "cover",
-                "text": hook_atom["text"],
+                "text": cover_text,
                 "kicker": actual_topic.replace("_", " "),
-                "support": _clip(hook_atom.get("support", ""), 160),
+                "support": cover_support,
             }]
             for i, atom in enumerate(body_atoms, start=1):
                 slides.append({
@@ -898,6 +922,50 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         scope="strategy", post_id=post_id, account_id=account_id,
     )
     return post_id
+
+
+def _recent_cover_lines(account_id: int, limit: int = 60) -> set[str]:
+    """Opening lines already in the queue or recently published."""
+    out: set[str] = set()
+    for r in q("""SELECT slides_json FROM posts
+                   WHERE account_id=? AND status NOT IN ('failed','skipped')
+                   ORDER BY id DESC LIMIT ?""", (account_id, limit)):
+        sl = jload(r["slides_json"], [])
+        if sl:
+            txt = str(sl[0].get("text") or "").strip()
+            if txt:
+                out.add(txt)
+    return out
+
+
+def _apply_psych_hook(slides: list[dict[str, Any]], hook_style: str,
+                      topic: str, n_points: int,
+                      avoid: set[str] | None = None) -> None:
+    """Swap a reel's cover line for a psychologically-built one, in place.
+
+    The line the story writer produced is not discarded — it moves to the
+    support line, so the hook earns the stop and the original still states
+    what the post is about. Left untouched when the style is structural, when
+    the builder declines, or when the result would not survive the gate.
+    """
+    if not slides or hook_style not in psych_hooks.styles():
+        return
+    cover = slides[0]
+    if cover.get("type") != "cover":
+        return
+
+    built = psych_hooks.build(
+        hook_style, topic=topic, subject=str(cover.get("text") or ""),
+        n_points=max(2, n_points), avoid=avoid,
+    )
+    if not built or not psych_hooks.first_frame_ok(built)[0]:
+        return
+
+    original = str(cover.get("text") or "").strip()
+    cover["text"] = built
+    if original and original.lower() != built.lower():
+        existing = str(cover.get("support") or "").strip()
+        cover["support"] = _clip(original if not existing else original, 160)
 
 
 def _clip(text: str, limit: int) -> str:

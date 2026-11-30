@@ -476,6 +476,8 @@ def api_overview(_: bool = Auth) -> Any:
 
     return {
         "accounts": out,
+        "paused": flags.paused(),
+        "pause_reason": flags.pause_reason(),
         "dry_run": flags.dry_run(),
         "autopilot": flags.autopilot(),
         "ad_dry_run": flags.ad_dry_run(),
@@ -1200,6 +1202,8 @@ def api_system(_: bool = Auth) -> Any:
 @app.post("/api/flags")
 def api_set_flags(payload: dict = Body(...), _: bool = Auth) -> Any:
     """Flip dry run / autopilot / ad flags without editing .env or restarting."""
+    if "paused" in payload:
+        flags.set_paused(bool(payload["paused"]), str(payload.get("reason") or ""))
     if "dry_run" in payload:
         flags.set_dry_run(bool(payload["dry_run"]))
     if "autopilot" in payload:

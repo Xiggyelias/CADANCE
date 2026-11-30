@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")
 
     # safety
+    # Master stop. Everything outward-facing checks this before acting.
+    paused: bool = Field(False, alias="CADENCE_PAUSED")
     dry_run: bool = Field(True, alias="CADENCE_DRY_RUN")
     autopilot: bool = Field(False, alias="CADENCE_AUTOPILOT")
     max_rss_mb: int = Field(420, alias="CADENCE_MAX_RSS_MB")

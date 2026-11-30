@@ -120,6 +120,15 @@ def last_action_ts(account_id: int, kind: str) -> int:
 
 def check(account_id: int, kind: str) -> tuple[bool, str]:
     """Can we do this now? Returns (allowed, reason_if_not)."""
+    # The master stop is checked first and for every kind. Every outward
+    # action already passes through here, so one gate covers publishing, DMs
+    # and comment replies — rather than each caller remembering to ask.
+    from .. import flags
+
+    if flags.paused():
+        why = flags.pause_reason()
+        return False, f"system paused{(': ' + why) if why else ''}"
+
     until, reason = active_cooldown(account_id, kind)
     if until > now():
         mins = max(1, (until - now()) // 60)

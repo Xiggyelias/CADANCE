@@ -87,7 +87,15 @@ TOPIC_PALETTE = {
     "general": "sage",
 }
 
-HOOK_STYLES = ("question", "mistake", "myth", "number", "plain", "contrast")
+# The first six are structural (what shape the sentence takes). The rest are
+# psychological (which mechanism makes someone stop). Both are arms the bandit
+# samples, so the account learns which actually holds ITS audience rather than
+# inheriting a guess.
+HOOK_STYLES = (
+    "question", "mistake", "myth", "number", "plain", "contrast",
+    "open_loop", "cost_reveal", "pattern_break", "identity",
+    "specificity", "false_belief", "time_anchor",
+)
 
 # Vocabulary used to match a product's NAME & DESCRIPTION to a content topic,
 # so the right offer appears under the right post even when the scraped topic

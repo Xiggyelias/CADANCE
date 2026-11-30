@@ -66,6 +66,52 @@ def ad_autopilot() -> bool:
     return stored == "1"
 
 
+def paused() -> bool:
+    """Master stop. True means nothing outward-facing may happen.
+
+    Distinct from dry_run, which is about rehearsal: dry_run still exercises
+    the whole pipeline against a mock so you can watch it work. Paused is the
+    switch you reach for when something is wrong and you want it to stop NOW —
+    no posts, no DMs, no comment replies, no ad spend — while planning and
+    rendering carry on, so the queue is ready when you resume.
+
+    Checked at the moment of each outward action rather than by stopping the
+    scheduler, so pausing takes effect immediately and mid-flight work is not
+    left half-done.
+    """
+    stored = _get("paused")
+    if stored is None:
+        return settings().paused
+    return stored == "1"
+
+
+def set_paused(value: bool, reason: str = "") -> None:
+    was = paused()
+    _set("paused", value)
+    if value:
+        _set_text("paused_reason", reason or "paused from the dashboard")
+        _set_text("paused_at", str(int(__import__("time").time())))
+    if was != value:
+        log_event(
+            f"PAUSED — all publishing, DMs and ad spend stopped{(': ' + reason) if reason else ''}"
+            if value else "RESUMED — outward actions are live again",
+            level="warn", scope="flags",
+        )
+
+
+def pause_reason() -> str:
+    row = q1("SELECT value FROM meta WHERE key=?", ("flag:paused_reason",))
+    return str(row["value"]) if row and row["value"] else ""
+
+
+def _set_text(key: str, value: str) -> None:
+    ex(
+        "INSERT INTO meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (f"flag:{key}", value),
+    )
+
+
 def set_dry_run(value: bool) -> None:
     was = dry_run()
     _set("dry_run", value)
@@ -118,6 +164,8 @@ def set_ad_autopilot(value: bool) -> None:
 
 def snapshot() -> dict[str, Any]:
     return {
+        "paused": paused(),
+        "pause_reason": pause_reason(),
         "dry_run": dry_run(),
         "autopilot": autopilot(),
         "ad_dry_run": ad_dry_run(),

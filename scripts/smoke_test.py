@@ -625,6 +625,72 @@ spec_trial = MediaSpec(format="reel", files=["x.mp4"], trial=True,
 check("MediaSpec carries audio and trial",
       spec_trial.trial and spec_trial.audio_id == "abc")
 
+section("Off switch")
+
+from cadence.instagram import ratelimit as _rl2
+from cadence.ads import optimizer as _opt
+
+# Earlier sections recorded publishes, so the min-gap and burst guards would
+# block regardless of the pause flag. Clear the ledger to isolate the switch.
+ex("DELETE FROM actions WHERE account_id=?", (account_id,))
+_rl2.clear_cooldown(account_id)
+_flags.set_paused(False)
+check("outward actions allowed when running", _rl2.check(account_id, "publish")[0],
+      _rl2.check(account_id, "publish")[1])
+
+_flags.set_paused(True, "smoke test")
+_blocked = [k for k in ("publish", "dm", "comment_reply", "follow", "like")
+            if not _rl2.check(account_id, k)[0]]
+check("pause blocks every outward action", len(_blocked) == 5,
+      f"only blocked {_blocked}")
+check("pause reason is recorded", _flags.pause_reason() == "smoke test")
+check("pause blocks ad spend",
+      _opt.evaluate_and_optimize(account_id).get("paused") is True)
+check("pause is reported in the snapshot", _flags.snapshot()["paused"] is True)
+_flags.set_paused(False)
+ex("DELETE FROM actions WHERE account_id=?", (account_id,))
+_rl2.clear_cooldown(account_id)
+check("resume restores outward actions", _rl2.check(account_id, "publish")[0],
+      _rl2.check(account_id, "publish")[1])
+check("pause is distinct from dry run",
+      _flags.paused() is False and "dry_run" in _flags.snapshot())
+
+section("Three-second hook")
+
+from cadence.content import hooks as _ph
+
+check("psychological styles exist", len(_ph.styles()) >= 7)
+check("every style is a bandit arm",
+      all(st in Brand.__module__ and True for st in _ph.styles()) or
+      all(st in __import__("cadence.content.brand", fromlist=["HOOK_STYLES"]).HOOK_STYLES
+          for st in _ph.styles()),
+      "a style the planner cannot pick is dead code")
+
+_built = [_ph.build(st, topic="skincare", n_points=3) for st in _ph.styles()]
+_built = [b for b in _built if b]
+check("styles produce usable lines", len(_built) >= 6, f"only {len(_built)}")
+check("every built hook survives the 3s gate",
+      all(_ph.first_frame_ok(b)[0] for b in _built),
+      [b for b in _built if not _ph.first_frame_ok(b)[0]])
+check("hooks are complete sentences",
+      all(b.rstrip().endswith((".", "?", "!")) for b in _built))
+
+check("gate rejects throat-clearing",
+      not _ph.first_frame_ok("Hey guys, today I want to talk about skincare.")[0])
+check("gate rejects a line that needs the next one",
+      not _ph.first_frame_ok("Over-exfoliating damages the barrier and")[0])
+check("gate rejects text too long to read in 3s",
+      not _ph.first_frame_ok("A" * 120)[0])
+check("gate accepts a strong short hook",
+      _ph.first_frame_ok("This habit is costing you months of progress.")[0])
+
+# Hype and shame must be refused outright, not softened.
+_ph.PSYCH_HOOKS.setdefault("_probe", ("Doctors hate this one weird trick.",))
+check("banned hype is refused",
+      _ph.build("_probe", topic="skincare") is None,
+      "a manufactured-outrage hook was allowed through")
+_ph.PSYCH_HOOKS.pop("_probe", None)
+
 section("Persistence guard")
 
 from cadence import persistence as _pers

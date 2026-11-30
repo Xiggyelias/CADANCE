@@ -325,7 +325,11 @@ function renderRail() {
     const over = m.rss_mb > m.ceiling_mb * 0.85;
     pills.push(`<span class="pill ${over ? 'warn' : ''}">${Math.round(m.rss_mb || 0)} / ${m.ceiling_mb} MB</span>`);
   }
-  $('#sys-pills').innerHTML = pills.join('');
+  const stopped = !!(o && o.paused);
+  $('#sys-pills').innerHTML =
+    `<button class="btn ${stopped ? 'primary' : 'danger'} sm" style="width:100%"
+       onclick="UI.togglePause()">${stopped ? 'Resume system' : 'Stop everything'}</button>`
+    + pills.join('');
 }
 
 function renderHeader() {
@@ -1818,6 +1822,19 @@ const UI = {
     const r = await act(() => API.post(`/api/accounts/${S.accountId}/atomise`));
     toast(`Created ${r.atoms} new pieces`);
     UI.loadView();
+  },
+
+  async togglePause() {
+    const on = !!(S.overview && S.overview.paused);
+    if (on) {
+      await act(() => API.post('/api/flags', { paused: false }), 'Resumed');
+    } else {
+      const why = prompt('Stop everything. Why? (optional)') ?? '';
+      await act(() => API.post('/api/flags', { paused: true, reason: why }),
+        'Stopped — nothing will post, DM or spend');
+    }
+    await loadCore();
+    render();
   },
 
   async setLive(pause) {

@@ -126,6 +126,15 @@ def _record_decision(
     }
 
 
+def _blocked_by_pause() -> bool:
+    from .. import flags
+
+    if flags.paused():
+        log_event("ad optimisation skipped — system paused", scope="ads")
+        return True
+    return False
+
+
 def evaluate_and_optimize(
     account_id: int,
     *,
@@ -133,6 +142,8 @@ def evaluate_and_optimize(
     rotate_on_fatigue: bool = True,
 ) -> dict[str, Any]:
     """Run autonomous media-buying checks and optional execution on one account."""
+    if _blocked_by_pause():
+        return {'evaluated': 0, 'applied': False, 'paused': True, 'decisions': []}
     ad_acc = ensure_ad_account(account_id)
     client = for_ad_account(ad_acc)
     autopilot_on = bool(ad_acc["autopilot"]) or flags.ad_autopilot()
