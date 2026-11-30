@@ -483,6 +483,28 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
 ]
 
 
+def close_connection() -> None:
+    """Drop this thread's connection so the database file can be replaced.
+
+    SQLite keeps the file (and its -wal/-shm siblings) open for the life of a
+    connection. On Windows that makes the file unreplaceable, and on every
+    platform it risks a restored database being mixed with a stale WAL. A
+    restore therefore has to close first and let the next connect() reopen.
+    """
+    conn = getattr(_local, "conn", None)
+    if conn is None:
+        return
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+    _local.conn = None
+
+
 def connect() -> sqlite3.Connection:
     """Thread-local connection. Cheap to call."""
     conn = getattr(_local, "conn", None)

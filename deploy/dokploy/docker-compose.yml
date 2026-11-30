@@ -78,7 +78,18 @@ services:
       # Everything that would hurt to lose: the SQLite database (encrypted
       # Instagram tokens, the content library, what the model has learned),
       # rendered media, and the nightly backups.
-      - cadence-data:/app/data
+      #
+      # A BIND MOUNT, not a named volume, and deliberately so. Dokploy keeps
+      # the `files/` directory beside a Compose service across redeploys and
+      # shows it in the UI, so the data is visible, backup-able and obviously
+      # present. A named volume is recreated if its name or the project name
+      # ever changes, and that reset is invisible until the accounts are gone.
+      #
+      # If you prefer a named volume, uncomment the one below AND the
+      # top-level `volumes:` block — but then verify it survives a redeploy
+      # before trusting it with a connected account.
+      - ../files/cadence-data:/app/data
+      # - cadence-data:/app/data
 
     labels:
       - "traefik.enable=true"
@@ -141,7 +152,7 @@ services:
       PUPPETEER_DISABLE_DEV_SHM_USAGE: "false"
     shm_size: "1gb"
     volumes:
-      - cadence-data:/app/data
+      - ../files/cadence-data:/app/data
     expose:
       - "8787"
     deploy:
@@ -154,5 +165,6 @@ services:
         max-size: "10m"
         max-file: "3"
 
-volumes:
-  cadence-data:
+# Only needed if you switch the service back to the named-volume mount above.
+# volumes:
+#   cadence-data:

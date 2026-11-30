@@ -413,6 +413,24 @@ def cmd_status() -> int:
             "with the curl in docs/CONVERSIONS.md before trusting attribution."
         )
 
+    from cadence import persistence as _pers
+    _ps = _pers.status()
+    line(_ps["persistent"], "data survives restarts",
+         f"{_ps['boots']} boot(s) seen in {_ps['data_dir']}" if _ps["persistent"]
+         else "UNPROVEN — only one boot recorded, or the marker was lost")
+    if not _ps["persistent"] and _ps["boots"] <= 1:
+        warnings.append(
+            "Persistence is unproven: restart the container once and re-run "
+            "this. If 'boots' does not increase, /app/data is NOT on a "
+            "persistent volume and every account will vanish on redeploy."
+        )
+    if _ps["previously_held"] and not _ps["accounts"]:
+        blockers.append(
+            f"The database is empty but previously held {_ps['previously_held']} "
+            "account(s) — data was lost. Check the volume mount."
+        )
+
+
     print("\n  ─── PIPELINE HEALTH ──────────────────────────────────────────\n")
     import time as _t
     _overdue = dbq(

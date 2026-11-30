@@ -59,7 +59,24 @@ RUN useradd --system --create-home --uid 10001 cadence \
  && chown -R cadence:cadence /app/data
 USER cadence
 
-VOLUME ["/app/data"]
+# NOTE: there is deliberately no `VOLUME ["/app/data"]` here.
+#
+# A bare VOLUME makes Docker create an ANONYMOUS volume when the deployment
+# does not mount anything itself. That looks like persistence and is not:
+# a platform that recreates the container on each deploy — Dokploy does —
+# attaches a brand-new anonymous volume, so the database comes back empty and
+# every connected account disappears. The failure is silent, because an empty
+# database is indistinguishable from a first run.
+#
+# Persistence must be declared by whatever runs the image, so that a missing
+# mount is a visible omission rather than a volume that quietly resets:
+#
+#   compose:  volumes: [ cadence-data:/app/data ]
+#   Dokploy:  Advanced → Volumes → mount a named volume or host path at
+#             /app/data  (for a Compose service, a ../files/... bind mount)
+#
+# cadence/persistence.py checks at startup that the directory actually came
+# back, and restores from the newest backup when it did not.
 EXPOSE 8080
 
 ENV CADENCE_HOST=0.0.0.0 \

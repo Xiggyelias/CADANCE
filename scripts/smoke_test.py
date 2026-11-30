@@ -625,6 +625,35 @@ spec_trial = MediaSpec(format="reel", files=["x.mp4"], trial=True,
 check("MediaSpec carries audio and trial",
       spec_trial.trial and spec_trial.audio_id == "abc")
 
+section("Persistence guard")
+
+from cadence import persistence as _pers
+
+_m = _pers.write_marker()
+check("marker records the install", bool(_m.get("install_id")))
+check("marker counts what is held", "accounts" in (_m.get("counts") or {}))
+_b1 = _pers.read_marker()["boots"]
+_pers.write_marker()
+check("boot count increases each start",
+      _pers.read_marker()["boots"] == _b1 + 1,
+      "without this a recycled volume cannot be told from a first run")
+
+_st = _pers.status()
+check("status reports the data directory", bool(_st.get("data_dir")))
+check("status exposes whether data persists", "persistent" in _st)
+
+# The Dockerfile must not declare an anonymous volume: it looks like
+# persistence and resets on every redeploy.
+_df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+check("Dockerfile declares no anonymous VOLUME",
+      not any(l.strip().startswith("VOLUME") for l in _df.splitlines()),
+      "a bare VOLUME gives an anonymous mount that empties on redeploy")
+
+_compose = (ROOT / "deploy" / "dokploy" / "docker-compose.yml").read_text(encoding="utf-8")
+check("compose mounts /app/data persistently",
+      "/app/data" in _compose and "../files/cadence-data" in _compose,
+      "the data directory is not mounted anywhere durable")
+
 section("Visual duplicate guard")
 
 from cadence.content import anim_worlds as _aw

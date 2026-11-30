@@ -16,3 +16,4 @@ graphify-out/
 *.tmp
 .DS_Store
 Thumbs.db
+!deploy/files/README.md

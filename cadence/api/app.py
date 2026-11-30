@@ -94,6 +94,26 @@ Auth = Depends(require_auth)
 def _startup() -> None:
     init_db()
     settings().media_path.mkdir(parents=True, exist_ok=True)
+
+    # Before anything else: did the data directory actually survive the last
+    # restart? An empty database looks identical to a first run from inside
+    # the container, so without this check a lost volume silently presents as
+    # "No accounts connected" and is lost again on the next deploy.
+    from .. import persistence
+
+    verdict = persistence.check(auto_restore=True)
+    if verdict["state"] in ("data_lost", "volume_recycled"):
+        log_event(
+            f"PERSISTENCE ALARM: {verdict['message']}",
+            level="error", scope="persistence",
+        )
+    elif verdict["state"] == "restored":
+        log_event(
+            f"recovered {verdict['accounts']} account(s) from backup after a "
+            "data-directory loss",
+            level="warn", scope="persistence",
+        )
+
     scheduler.start()
     gaps = settings().is_production_ready()
     mode = "DRY RUN" if flags.dry_run() else "LIVE"
