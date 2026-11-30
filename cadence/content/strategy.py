@@ -593,14 +593,44 @@ SLIDE_PLANS: dict[str, list[str]] = {
 }
 
 
-def _story_fingerprint(slides: list[dict[str, Any]], title: str = "") -> str:
-    """Stable SHA-256 fingerprint across spoken voiceover beats + headline copy."""
+def _rendered_titles(topic: str, slides: list[dict[str, Any]]) -> str:
+    """The big on-screen copy this post will actually display.
+
+    The script and the rendered film are not the same text. Visual titles are
+    resolved from a per-topic template and only partly overridden by the post,
+    so two Reels with entirely different scripts could still open with the
+    same two lines — which is exactly what "Hidden / in plain sight." on every
+    nutrition film was. Fingerprinting the script alone could never see it.
+    """
+    try:
+        from . import anim_worlds
+
+        spec = anim_worlds._spec_for(topic, slides)
+    except Exception:
+        return ""
+    out: list[str] = []
+    for key in ("title0", "title1a", "title1b", "title2"):
+        val = spec.get(key)
+        if isinstance(val, (tuple, list)):
+            out.append(" ".join(str(v) for v in val))
+        elif val:
+            out.append(str(val))
+    return re.sub(r"\W+", " ", " | ".join(out).lower()).strip()
+
+
+def _story_fingerprint(slides: list[dict[str, Any]], title: str = "",
+                       topic: str = "") -> str:
+    """Stable SHA-256 fingerprint across spoken beats, headline, and what is shown."""
     parts = [re.sub(r"\W+", " ", title.lower()).strip()]
     for s in slides[:4]:
         txt = (s.get("voiceover") or s.get("text") or "").strip().lower()
         txt = re.sub(r"\[pause\]|\W+", " ", txt).strip()
         if txt:
             parts.append(txt)
+    if topic:
+        shown = _rendered_titles(topic, slides)
+        if shown:
+            parts.append(shown)
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
@@ -619,11 +649,12 @@ def _text_shingles(slides: list[dict[str, Any]], title: str = "") -> set[str]:
 def _is_near_duplicate(
     slides: list[dict[str, Any]],
     cand_title: str,
+    topic: str,
     seen_fps: set[str],
     seen_titles: set[str],
     seen_shingle_sets: list[set[str]],
 ) -> tuple[bool, str]:
-    fp = _story_fingerprint(slides, cand_title)
+    fp = _story_fingerprint(slides, cand_title, topic)
     t_norm = re.sub(r"\W+", " ", cand_title.lower()).strip()
     if fp in seen_fps or (t_norm and t_norm in seen_titles):
         return True, fp
@@ -646,7 +677,7 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], l
     recent_arts: set[int] = set()
     shingle_sets: list[set[str]] = []
     rows = q(
-        """SELECT title, article_id, slides_json, story_fp
+        """SELECT title, topic, article_id, slides_json, story_fp
              FROM posts
             WHERE account_id=? AND status NOT IN ('failed','skipped')
             ORDER BY id DESC LIMIT 120""",
@@ -660,7 +691,7 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], l
         if r["story_fp"]:
             fps.add(str(r["story_fp"]))
         elif isinstance(sl, list) and sl:
-            fps.add(_story_fingerprint(sl, str(r["title"] or "")))
+            fps.add(_story_fingerprint(sl, str(r["title"] or ""), str(r["topic"] or "")))
         if idx < 80 and isinstance(sl, list):
             sh = _text_shingles(sl, str(r["title"] or ""))
             if sh:
@@ -778,7 +809,8 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             slides = slides[:1]
 
         cand_title = (slides[0]["text"] if fmt == "reel" and slides else hook_atom["text"])[:180]
-        is_dupe, fp = _is_near_duplicate(slides, cand_title, seen_fps, seen_titles, seen_shingles)
+        is_dupe, fp = _is_near_duplicate(
+            slides, cand_title, actual_topic, seen_fps, seen_titles, seen_shingles)
 
         if not is_dupe:
             used_ids = attempt_ids

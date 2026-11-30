@@ -458,7 +458,7 @@ check("scheduled slots keep rolling 3h burst cap safe", burst_ok)
 check("new generation waits >=60m before publishing", min(slots) >= now() + 3500)
 s1 = [{"type": "cover", "text": "The quiet trap inside late dinner", "voiceover": "Picture eating healthy all day [pause] then losing focus right after dark"}]
 s2 = [{"type": "cover", "text": "The quiet trap inside late dinners", "voiceover": "Picture eating healthy all day [pause] then losing focus right after nightfall"}]
-is_dup, _ = strategy._is_near_duplicate(s2, s2[0]["text"], set(), {"another"}, [strategy._text_shingles(s1, s1[0]["text"])])
+is_dup, _ = strategy._is_near_duplicate(s2, s2[0]["text"], 'skincare', set(), {"another"}, [strategy._text_shingles(s1, s1[0]["text"])])
 check("shingle overlap guard blocks near-duplicate scripts", is_dup)
 
 section("Audio")
@@ -624,6 +624,58 @@ spec_trial = MediaSpec(format="reel", files=["x.mp4"], trial=True,
                        audio_id="abc", audio_volume=80, video_volume=10)
 check("MediaSpec carries audio and trial",
       spec_trial.trial and spec_trial.audio_id == "abc")
+
+section("Visual duplicate guard")
+
+from cadence.content import anim_worlds as _aw
+
+_s_skin = [
+    {"type": "cover", "text": "Monday: new cleanser. Wednesday: flaking cheeks.",
+     "support": "One habit undoes the rest."},
+    {"type": "body", "text": "Over-exfoliating damages the barrier you want to repair.",
+     "support": "Twice a week is plenty."},
+    {"type": "body", "text": "Apply moisturiser to damp skin, not dry."},
+]
+_s_nut = [
+    {"type": "cover", "text": "3:00 PM slump. The snack drawer wins again.",
+     "support": "Every afternoon ends the same."},
+    {"type": "body", "text": "Pair protein with crunch to flatten the crash.",
+     "support": "Five snacks, zero fuss."},
+    {"type": "body", "text": "Plan the week, not the meal."},
+]
+
+_t1 = _aw._spec_for("skincare", _s_skin)["title1a"]
+_t2 = _aw._spec_for("skincare", _s_nut)["title1a"]
+check("same topic, different story -> different on-screen title", _t1 != _t2,
+      f"both rendered {_t1!r} — the per-topic template is leaking through")
+
+_fixed = ("Hidden", "in plain sight.")
+check("the template hook is not reused verbatim",
+      _t1 != _fixed and _t2 != _fixed,
+      "every post in a topic would open with the same two lines")
+
+check("short text falls back rather than mangling",
+      _aw._two_line("Short.") is None)
+check("a clause boundary becomes the line break",
+      _aw._two_line("Monday: new cleanser. Wednesday: flaking cheeks.")[0]
+      == "Monday: new cleanser.")
+
+# An unmapped topic must not silently inherit nutrition's bottle film.
+_gen = _aw._spec_for("totally_unknown_topic", _s_skin)
+check("unmapped topic does not fall back to nutrition copy",
+      _gen.get("book_title") != _aw._TOPIC_FALLBACKS["nutrition"]["book_title"]
+      or _gen["title1a"] != _aw._TOPIC_FALLBACKS["nutrition"]["title1a"],
+      "a wellbeing post would render as a nutrition film")
+
+# The fingerprint has to see what is shown, not only what is spoken.
+_fp_a = strategy._story_fingerprint(_s_skin, "A", "skincare")
+_fp_b = strategy._story_fingerprint(_s_nut, "B", "nutrition")
+check("fingerprint separates different stories", _fp_a != _fp_b)
+check("fingerprint is stable for the same story",
+      _fp_a == strategy._story_fingerprint(_s_skin, "A", "skincare"))
+check("fingerprint includes the rendered copy",
+      bool(strategy._rendered_titles("skincare", _s_skin)),
+      "visual titles are not being folded in, so identical films can slip past")
 
 section("Throughput, dedup & stall recovery")
 

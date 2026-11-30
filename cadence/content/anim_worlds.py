@@ -248,9 +248,67 @@ def scene_broll_files(topic: str) -> tuple[str, str, str, str, str]:
     return (t, t, t, c, c)
 
 
+def _two_line(text: str, *, max_chars: int = 44) -> tuple[str, str] | None:
+    """Split a sentence into two display lines for the big on-screen titles.
+
+    Breaks at a clause boundary where there is one — a full stop, dash or
+    comma reads as a deliberate line break — otherwise at the word nearest the
+    middle. Returns None when the text is too short or too long to carry the
+    beat, so the caller keeps its template.
+    """
+    text = " ".join(str(text or "").split())
+    if not (12 <= len(text) <= max_chars * 2):
+        return None
+
+    for sep in (". ", " — ", " – ", "; ", ", "):
+        if sep in text:
+            head, tail = text.split(sep, 1)
+            head, tail = head.strip(" .,;—–"), tail.strip(" .,;—–")
+            if 3 <= len(head) <= max_chars and 3 <= len(tail) <= max_chars:
+                punct = "." if sep.startswith(".") else ""
+                return (head + punct, tail if tail.endswith((".", "?", "!")) else tail + ".")
+
+    words = text.split()
+    if len(words) < 3:
+        return None
+    best, best_gap = 1, 10**6
+    running = 0
+    for i, w in enumerate(words[:-1]):
+        running += len(w) + 1
+        gap = abs(running - len(text) / 2)
+        if gap < best_gap:
+            best, best_gap = i + 1, gap
+    head = " ".join(words[:best]).strip(" ,;")
+    tail = " ".join(words[best:]).strip(" ,;")
+    if not (3 <= len(head) <= max_chars and 3 <= len(tail) <= max_chars):
+        return None
+    return (head, tail if tail.endswith((".", "?", "!")) else tail + ".")
+
+
 def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     """Assemble concise visual illustration specs cleanly without full-sentence prose duplication."""
-    fb = dict(_TOPIC_FALLBACKS.get(topic, _TOPIC_FALLBACKS["nutrition"]))
+    # An unmapped topic used to inherit nutrition's template wholesale — its
+    # bottle copy, its nutrition-label beats — so a wellbeing or general post
+    # rendered as a nutrition film. Prefer a topic that at least shares the
+    # subject matter.
+    fb = dict(_TOPIC_FALLBACKS.get(
+        topic, _TOPIC_FALLBACKS.get("wellbeing", _TOPIC_FALLBACKS["nutrition"])))
+
+    # The big on-screen titles were taken from the template and never from the
+    # post, so every Reel in a topic opened with the same two lines — the same
+    # "Hidden / in plain sight." on every nutrition film. Derive them from this
+    # post's own story and keep the template only as a last resort.
+    _titles = (
+        ("title0", 0, "text"),
+        ("title1a", 1, "text"),
+        ("title1b", 1, "support"),
+        ("title2", 2, "text"),
+    )
+    for key, idx, field in _titles:
+        src = slides[idx] if len(slides) > idx else {}
+        pair = _two_line(str(src.get(field) or ""))
+        if pair:
+            fb[key] = pair
     vs: dict[str, Any] = {}
     for s in slides:
         if isinstance(s.get("visual_spec"), dict):
