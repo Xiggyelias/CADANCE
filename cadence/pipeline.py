@@ -451,6 +451,89 @@ def job_publish(limit: int = 2) -> dict[str, Any]:
     return {"published": published}
 
 
+# How late a post may be before the watchdog treats it as stranded rather
+# than merely delayed. Two hours is past any normal render or rate-limit wait.
+OVERDUE_GRACE_S = 2 * 3600
+
+
+def job_watchdog() -> dict[str, Any]:
+    """Catch work that has fallen out of the pipeline and put it back.
+
+    Every stage moves a post forward, but nothing was watching for posts that
+    stop moving. A slot passes while the renderer is busy, or a publish is
+    held by a rate limit, and the post simply sits at its stale timestamp —
+    permanently behind the queue, never picked up again. Eleven such posts had
+    piled up before this existed, which is what "it stopped" actually was.
+
+    Three recoveries, all idempotent:
+
+      stale planned     → re-slotted to the next free slot, so it renders
+      stale approved    → published now if the rate limiter allows, else
+                          re-slotted rather than left in the past
+      stuck rendering   → released back to 'planned' (a crash mid-render
+                          leaves this status with no job polling it)
+    """
+    from .content.strategy import next_slots
+
+    report = {"reslotted": 0, "released": 0, "stranded": 0}
+    cutoff = now() - OVERDUE_GRACE_S
+
+    for account in active_accounts():
+        account_id = int(account["id"])
+        rate = float(account["posts_per_day"] or 1.5)
+
+        # A render that died leaves 'rendering' behind, which no job polls.
+        released = q(
+            """SELECT id FROM posts
+                WHERE account_id=? AND status IN ('rendering','publishing')
+                  AND scheduled_at < ?""",
+            (account_id, cutoff),
+        )
+        for row in released:
+            ex("UPDATE posts SET status='planned', media_json='[]' WHERE id=?",
+               (int(row["id"]),))
+            report["released"] += 1
+
+        overdue = q(
+            """SELECT id, status FROM posts
+                WHERE account_id=? AND scheduled_at < ?
+                  AND status IN ('planned','ready','awaiting_approval','approved')
+                ORDER BY scheduled_at ASC""",
+            (account_id, cutoff),
+        )
+        if not overdue:
+            continue
+
+        # Give them fresh slots ahead of the queue rather than letting them
+        # compete with each other at timestamps that have already gone.
+        fresh = next_slots(account_id, days=3, per_day=rate,
+                           ignore_post_ids={int(r["id"]) for r in overdue})
+        if not fresh:
+            report["stranded"] += len(overdue)
+            log_event(
+                f"watchdog: {len(overdue)} overdue post(s) for @{account['handle']} "
+                "but no free slots — check posts_per_day and the rate limits",
+                level="warn", scope="watchdog", account_id=account_id,
+            )
+            continue
+
+        for row, slot in zip(overdue, fresh):
+            ex("UPDATE posts SET scheduled_at=? WHERE id=?", (slot, int(row["id"])))
+            report["reslotted"] += 1
+
+        missed = len(overdue) - len(fresh)
+        if missed > 0:
+            report["stranded"] += missed
+
+        log_event(
+            f"watchdog recovered {min(len(overdue), len(fresh))} overdue post(s) "
+            f"for @{account['handle']}",
+            level="warn", scope="watchdog", account_id=account_id,
+        )
+
+    return report
+
+
 # ── stage: measure ──────────────────────────────────────────────────────────
 def job_measure(limit: int = 25) -> dict[str, Any]:
     captured = 0

@@ -747,12 +747,14 @@ def sync_account_catalog(account_id: int, blog_url: str = "") -> dict[str, Any]:
     brand = Brand.from_json(jload(acct.get("brand_json"), {}))
     brand.handle = acct["handle"]
     if blog_url:
-        brand.blog_url = blog_url
-    elif not brand.blog_url:
+        root = _blog_root_from_source(blog_url)
+        brand.blog_url = (root + "/") if root else blog_url
+    elif not brand.blog_url or "/feeds/" in brand.blog_url:
         src = q1("SELECT url FROM sources WHERE account_id=? ORDER BY id LIMIT 1", (account_id,))
-        if src and src["url"]:
-            root = _blog_root_from_source(src["url"])
-            brand.blog_url = (root + "/") if root else str(src["url"])
+        raw_src = (src["url"] if src and src["url"] else brand.blog_url)
+        if raw_src:
+            root = _blog_root_from_source(raw_src)
+            brand.blog_url = (root + "/") if root else str(raw_src)
     if products:
         brand.products = products[:8]
     ex("UPDATE accounts SET brand_json=? WHERE id=?", (jdump(brand.to_json()), account_id))

@@ -413,6 +413,52 @@ def cmd_status() -> int:
             "with the curl in docs/CONVERSIONS.md before trusting attribution."
         )
 
+    print("\n  ─── PIPELINE HEALTH ──────────────────────────────────────────\n")
+    import time as _t
+    _overdue = dbq(
+        "SELECT status, COUNT(*) n FROM posts WHERE scheduled_at < ? "
+        "AND status NOT IN ('published','failed','skipped') GROUP BY status",
+        (int(_t.time()) - 2 * 3600,),
+    )
+    _n_overdue = sum(int(r["n"]) for r in _overdue)
+    line(_n_overdue == 0, "stalled posts",
+         "none" if not _n_overdue
+         else f"{_n_overdue} past their slot by >2h — watchdog re-slots every 15m")
+    if _n_overdue:
+        warnings.append(
+            f"{_n_overdue} post(s) stranded past their slot. If this keeps rising, "
+            "rendering is slower than the posting rate."
+        )
+
+    _has_idx = bool(dbq(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_posts_story_fp'"))
+    line(_has_idx, "duplicate protection",
+         "enforced by the database" if _has_idx else "advisory only — index missing")
+    _dupe = q1(
+        "SELECT COUNT(*) n FROM (SELECT story_fp FROM posts WHERE story_fp != '' "
+        "GROUP BY account_id, story_fp HAVING COUNT(*) > 1)")
+    _ndupe = int(_dupe["n"]) if _dupe else 0
+    line(_ndupe == 0, "duplicate stories", "none" if not _ndupe else f"{_ndupe} group(s)")
+
+    _acct = q1("SELECT posts_per_day FROM accounts WHERE id=1")
+    if _acct:
+        from cadence.instagram import ratelimit as _rlmod
+        _h = _rlmod.health_status(1)
+        _target = float(_acct["posts_per_day"])
+        _rec = _h.get("recommended_daily_cap", 5)
+        _safe = _target <= _rec
+        line(_safe, "posting rate",
+             f"{_target:g}/day" if _safe else
+             f"{_target:g}/day — shield recommends {_rec}/day at "
+             f"{_h.get('followers', 0)} followers")
+        if not _safe:
+            warnings.append(
+                f"Posting {_target:g}/day with {_h.get('followers', 0)} followers is "
+                f"above the shield's own recommendation of {_rec}/day. Velocity is "
+                "the most common reason a young account gets action-blocked."
+            )
+        line(_h.get("status") == "healthy", "anti-spam shield", str(_h.get("status")))
+
     print("\n  ─── OPERATIONS ───────────────────────────────────────────────\n")
     line(None, "mode", "DRY RUN — nothing publishes" if flags.dry_run() else "LIVE")
     line(None, "autopilot", "on" if flags.autopilot() else "off (manual approval)")

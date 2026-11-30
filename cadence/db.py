@@ -523,6 +523,57 @@ def _migrate(conn: sqlite3.Connection) -> None:
         except sqlite3.Error:
             pass
 
+    _enforce_story_uniqueness(conn)
+
+
+def _enforce_story_uniqueness(conn: sqlite3.Connection) -> None:
+    """Make "no duplicate stories" a database guarantee, not a convention.
+
+    The planner already checks story fingerprints before queueing, but that
+    check is advisory: it runs in Python, against a snapshot, and anything
+    that inserts a post by another route — a retry, a recycle, a manual
+    re-plan, two planner runs overlapping — can slip past it. A partial unique
+    index makes the database refuse the second copy outright, so a duplicate
+    becomes an error at the point of insert rather than a surprise in the feed.
+
+    Partial (`WHERE story_fp != ''`) because older rows and formats that carry
+    no fingerprint must stay insertable.
+    """
+    try:
+        rows = conn.execute(
+            """SELECT account_id, story_fp, COUNT(*) n
+                 FROM posts WHERE story_fp != ''
+                GROUP BY account_id, story_fp HAVING n > 1"""
+        ).fetchall()
+    except sqlite3.Error:
+        return
+
+    # The index cannot be built while duplicates exist. Keep the oldest of
+    # each group — it may already be published — and release the rest.
+    for row in rows:
+        try:
+            conn.execute(
+                """UPDATE posts SET story_fp = ''
+                    WHERE account_id = ? AND story_fp = ?
+                      AND id NOT IN (
+                          SELECT id FROM posts
+                           WHERE account_id = ? AND story_fp = ?
+                           ORDER BY (status='published') DESC, id ASC LIMIT 1)""",
+                (row[0], row[1], row[0], row[1]),
+            )
+        except sqlite3.Error:
+            continue
+
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_story_fp "
+            "ON posts(account_id, story_fp) WHERE story_fp != ''"
+        )
+    except sqlite3.Error:
+        # Something still collides; leave the advisory check in charge rather
+        # than failing startup over it.
+        pass
+
 
 def init_db() -> None:
     conn = connect()

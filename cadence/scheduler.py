@@ -24,9 +24,11 @@ from .db import log_event
 _scheduler: BackgroundScheduler | None = None
 
 JOBS: list[dict[str, Any]] = [
-    {"id": "publish",      "fn": pipeline.job_publish,      "minutes": 2,
+    {"id": "watchdog",     "fn": pipeline.job_watchdog,     "minutes": 15,
+     "desc": "Recover posts that fell out of the pipeline"},
+    {"id": "publish", "grace": 3600,      "fn": pipeline.job_publish,      "minutes": 2,
      "desc": "Publish posts that are due and approved"},
-    {"id": "render",       "fn": pipeline.job_render,       "minutes": 10,
+    {"id": "render", "executor": "heavy",       "fn": pipeline.job_render,       "minutes": 10,
      "desc": "Render media for upcoming slots"},
     {"id": "funnel",       "fn": pipeline.job_funnel,       "minutes": 5,
      "desc": "Comment-to-DM funnel"},
@@ -34,7 +36,7 @@ JOBS: list[dict[str, Any]] = [
      "desc": "Classify and answer comments"},
     {"id": "measure",      "fn": pipeline.job_measure,      "minutes": 120,
      "desc": "Pull insights from Instagram"},
-    {"id": "ingest",       "fn": pipeline.job_ingest,       "minutes": 180,
+    {"id": "ingest", "executor": "heavy",       "fn": pipeline.job_ingest,       "minutes": 180,
      "desc": "Poll the blog and atomise new posts"},
     {"id": "plan",         "fn": pipeline.job_plan,         "minutes": 180,
      "desc": "Top up the content queue"},
@@ -42,7 +44,7 @@ JOBS: list[dict[str, Any]] = [
      "desc": "Fold results into the strategy model"},
     {"id": "audio",        "fn": pipeline.job_audio,        "minutes": 240,
      "desc": "Refresh the trending-audio cache"},
-    {"id": "recycle",      "fn": pipeline.job_recycle,      "minutes": 1440,
+    {"id": "recycle", "executor": "heavy",      "fn": pipeline.job_recycle,      "minutes": 1440,
      "desc": "Re-cut proven old posts into new formats"},
     {"id": "ads_sync",     "fn": pipeline.job_ads_sync,     "minutes": 60,
      "desc": "Sync paid-ad metrics and attribution"},
@@ -50,9 +52,9 @@ JOBS: list[dict[str, Any]] = [
      "desc": "Run autonomous paid-ad rules (stop-loss, scale, fatigue)"},
     {"id": "ads_plan",     "fn": pipeline.job_ads_plan,     "minutes": 360,
      "desc": "Refresh blog-first and book-sales ad funnels"},
-    {"id": "backup",       "fn": pipeline.job_backup,       "minutes": 1440,
+    {"id": "backup", "executor": "heavy",       "fn": pipeline.job_backup,       "minutes": 1440,
      "desc": "Back up the database"},
-    {"id": "housekeeping", "fn": pipeline.job_housekeeping, "minutes": 720,
+    {"id": "housekeeping", "executor": "heavy", "fn": pipeline.job_housekeeping, "minutes": 720,
      "desc": "Sweep old media, checkpoint the database"},
 ]
 
@@ -77,8 +79,23 @@ def start() -> BackgroundScheduler:
     if _scheduler and _scheduler.running:
         return _scheduler
 
+    # Two pools, not one.
+    #
+    # A HyperFrames reel takes 90-150 seconds. On a single worker, that render
+    # sits in front of the publish tick, the DM funnel and comment triage —
+    # and because `coalesce=True` collapses every run missed meanwhile, those
+    # jobs do not catch up afterwards, they simply skip. At 1-2 posts a day
+    # nobody notices. At 10-15 a day the renderer is busy most of the time and
+    # publishing silently starves, which is exactly what "it stopped" looks
+    # like from outside.
+    #
+    # `heavy` runs the long media work. `default` stays free for the short,
+    # time-critical jobs so a publish due now goes out now.
     sched = BackgroundScheduler(
-        executors={"default": ThreadPoolExecutor(max_workers=1)},
+        executors={
+            "default": ThreadPoolExecutor(max_workers=2),
+            "heavy": ThreadPoolExecutor(max_workers=1),
+        },
         job_defaults={
             "coalesce": True,
             "max_instances": 1,
@@ -95,6 +112,10 @@ def start() -> BackgroundScheduler:
             id=job["id"],
             name=job["desc"],
             jitter=min(60, job["minutes"] * 3),
+            executor=job.get("executor", "default"),
+            # A publish that was due while a render ran must still fire, so
+            # the time-critical jobs get a longer grace than the default.
+            misfire_grace_time=job.get("grace", 600),
         )
 
     sched.start()

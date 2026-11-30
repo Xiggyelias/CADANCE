@@ -1625,9 +1625,11 @@ const UI = {
     UI.loadView();
   },
   async rerender(id) {
-    toast('Rendering — a reel takes a minute or two…');
-    const r = await act(() => API.post(`/api/posts/${id}/render`));
-    toast(r.ok ? 'Rendered' : `Render failed: ${r.error}`, r.ok ? 'ok' : 'err');
+    toast('Starting studio render in background…');
+    const r = await act(() => API.post(`/api/posts/${id}/render?background=1`));
+    toast(r.async ? 'Rendering in studio — view updates automatically'
+      : (r.ok ? 'Rendered' : `Render failed: ${r.error}`), r.ok ? 'ok' : 'err');
+    await loadCore();
     UI.loadView();
   },
 

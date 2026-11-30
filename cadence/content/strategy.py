@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import random
+import sqlite3
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -834,18 +835,30 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
 
     is_trial = should_trial(account_id, arm, fmt)
 
-    post_id = ex(
-        """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
-               title,caption,hashtags_json,slides_json,media_json,atom_ids_json,
-               cta_keyword,status,scheduled_at,created_at,is_trial,story_fp)
-           VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'planned',?,?,?,?)""",
-        (
-            account_id, arm["id"], hook_atom.get("article_id"), fmt, topic, hook_style,
-            post_title, copy["caption"], jdump(copy["hashtags"]),
-            jdump(slides), jdump(sorted(used_ids)), keyword,
-            scheduled_at, now(), 1 if is_trial else 0, fp,
-        ),
-    )
+    try:
+        post_id = ex(
+            """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
+                   title,caption,hashtags_json,slides_json,media_json,atom_ids_json,
+                   cta_keyword,status,scheduled_at,created_at,is_trial,story_fp)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'planned',?,?,?,?)""",
+            (
+                account_id, arm["id"], hook_atom.get("article_id"), fmt, topic,
+                hook_style, post_title, copy["caption"], jdump(copy["hashtags"]),
+                jdump(slides), jdump(sorted(used_ids)), keyword,
+                scheduled_at, now(), 1 if is_trial else 0, fp,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        # The unique index caught a story the in-Python check missed — two
+        # planner passes racing, or a recycle landing on the same fingerprint.
+        # Burn the atoms so the next attempt picks different material, and let
+        # the caller try again rather than failing the whole planning run.
+        atomizer.mark_used(sorted(used_ids))
+        log_event(
+            f"skipped a duplicate story ({fp[:12]}…) — the database refused it",
+            level="warn", scope="strategy", account_id=account_id,
+        )
+        return None
 
     atomizer.mark_used(sorted(used_ids))
     log_event(

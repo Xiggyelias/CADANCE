@@ -625,6 +625,94 @@ spec_trial = MediaSpec(format="reel", files=["x.mp4"], trial=True,
 check("MediaSpec carries audio and trial",
       spec_trial.trial and spec_trial.audio_id == "abc")
 
+section("Throughput, dedup & stall recovery")
+
+import sqlite3 as _sq3
+from cadence import pipeline as _pl
+from cadence.content import strategy as _st
+from cadence.instagram import ratelimit as _rl
+
+# The database must refuse a duplicate story, not merely discourage one.
+ex("DELETE FROM posts WHERE story_fp='__t_dupe__'")
+_first = ex("""INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+                status,scheduled_at,created_at,story_fp)
+                VALUES(?,'reel','skincare','plain','a','a','planned',?,?,'__t_dupe__')""",
+            (account_id, now() + 3600, now()))
+_dupe_refused = False
+try:
+    ex("""INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+           status,scheduled_at,created_at,story_fp)
+           VALUES(?,'reel','skincare','plain','b','b','planned',?,?,'__t_dupe__')""",
+       (account_id, now() + 7200, now()))
+except _sq3.IntegrityError:
+    _dupe_refused = True
+check("database refuses a duplicate story", _dupe_refused,
+      "the unique index on (account_id, story_fp) is missing")
+
+_blank_ok = True
+try:
+    _b = ex("""INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+                status,scheduled_at,created_at,story_fp)
+                VALUES(?,'image','skincare','plain','nofp','c','planned',?,?,'')""",
+            (account_id, now() + 9000, now()))
+    ex("DELETE FROM posts WHERE id=?", (_b,))
+except _sq3.IntegrityError:
+    _blank_ok = False
+check("posts without a fingerprint still insert", _blank_ok,
+      "the index must be partial, or legacy rows break")
+ex("DELETE FROM posts WHERE story_fp='__t_dupe__'")
+
+# A slot that has passed must not strand a post forever.
+_stale = ex("""INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+                status,scheduled_at,created_at,story_fp)
+                VALUES(?,'reel','skincare','plain','stale','c','planned',?,?,'__t_stale__')""",
+            (account_id, now() - 9 * 3600, now()))
+_stuck = ex("""INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+                status,scheduled_at,created_at,story_fp)
+                VALUES(?,'reel','skincare','plain','stuck','c','rendering',?,?,'__t_stuck__')""",
+            (account_id, now() - 9 * 3600, now()))
+_rl.clear_cooldown(account_id)
+_wd = _pl.job_watchdog()
+_stale_row = q1("SELECT scheduled_at FROM posts WHERE id=?", (_stale,))
+_stuck_row = q1("SELECT status FROM posts WHERE id=?", (_stuck,))
+check("watchdog re-slots an overdue post",
+      _stale_row and int(_stale_row["scheduled_at"]) > now(),
+      "an overdue post stays in the past and never publishes")
+check("watchdog releases a post stuck mid-render",
+      _stuck_row and _stuck_row["status"] == "planned",
+      "'rendering' is polled by no job, so a crash strands it")
+check("watchdog reports what it did", isinstance(_wd, dict) and "reslotted" in _wd)
+ex("DELETE FROM posts WHERE story_fp IN ('__t_stale__','__t_stuck__')")
+
+# Heavy media work must not sit in front of time-critical publishing.
+from cadence import scheduler as _sched
+_jobs = {j["id"]: j for j in _sched.JOBS}
+check("render runs on its own executor",
+      _jobs.get("render", {}).get("executor") == "heavy",
+      "a 2-minute render would starve the 2-minute publish tick")
+check("publish stays on the responsive pool",
+      _jobs.get("publish", {}).get("executor", "default") == "default")
+check("publish gets a long misfire grace",
+      int(_jobs.get("publish", {}).get("grace", 0)) >= 3600,
+      "a publish missed during a render must still fire")
+check("a watchdog job is scheduled", "watchdog" in _jobs)
+
+# The slot generator has to be able to reach the requested rate.
+_slots = _st.next_slots(account_id, days=2, per_day=15.0)
+import datetime as _dt
+_per_day = {}
+for _s in _slots:
+    _k = _dt.datetime.fromtimestamp(_s).date()
+    _per_day[_k] = _per_day.get(_k, 0) + 1
+check("slot generator can reach 15/day",
+      max(_per_day.values(), default=0) >= 12,
+      f"best day only had {max(_per_day.values(), default=0)} slots")
+_gaps = [(b - a) // 60 for a, b in zip(sorted(_slots), sorted(_slots)[1:])]
+_tight = [g for g in _gaps if g < 600]
+check("slots still respect the minimum gap",
+      all(g >= _rl.MIN_GAP["publish"] // 60 for g in _tight),
+      f"tightest was {min(_tight) if _tight else 'n/a'} min")
+
 section("Pipeline retry routing")
 
 from cadence.pipeline import _fail   # noqa: E402

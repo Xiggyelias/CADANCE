@@ -748,8 +748,17 @@ def api_publish_now(post_id: int, _: bool = Auth) -> Any:
 
 
 @app.post("/api/posts/{post_id}/render")
-def api_render(post_id: int, _: bool = Auth) -> Any:
-    ex("UPDATE posts SET status='planned' WHERE id=?", (post_id,))
+def api_render(post_id: int, background: int = Query(default=0), _: bool = Auth) -> Any:
+    row = q1("SELECT format FROM posts WHERE id=?", (post_id,))
+    if not row:
+        raise HTTPException(404, "no such post")
+    ex("UPDATE posts SET status='planned', error='' WHERE id=?", (post_id,))
+    if background:
+        import threading
+
+        ex("UPDATE posts SET status='rendering' WHERE id=?", (post_id,))
+        threading.Thread(target=render_post, args=(post_id,), daemon=True).start()
+        return {"ok": True, "status": "rendering", "async": True, "media": []}
     ok = render_post(post_id)
     post = row_to_dict(q1("SELECT status,error,media_json FROM posts WHERE id=?", (post_id,)))
     media = jload(post.pop("media_json", ""), [])

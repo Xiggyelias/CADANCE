@@ -175,9 +175,9 @@ def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
         "-i", str(src),
         "-filter_complex",
         # Take the head, place it over the tail, and dissolve between them.
-        f"[0:v]split=2[a][b];"
-        f"[b]trim=0:{tail:.3f},setpts=PTS-STARTPTS,format=yuv420p[head];"
-        f"[a]format=yuv420p[main];"
+        "[0:v]split=2[a][b];"
+        f"[b]trim=0:{tail:.3f},setpts=PTS-STARTPTS,settb=AVTB,format=yuv420p[head];"
+        f"[a]settb=AVTB,format=yuv420p[main];"
         f"[main][head]xfade=transition=fade:duration={tail:.3f}"
         f":offset={offset:.3f}[v]",
         "-map", "[v]", "-map", "0:a?",

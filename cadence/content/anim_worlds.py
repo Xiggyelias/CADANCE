@@ -208,10 +208,42 @@ def load_scene_data_uri(filename: str) -> str:
     return f"data:image/jpeg;base64,{raw}"
 
 
+def _derived_cuts(topic: str) -> tuple[str, str, str, str, str] | None:
+    """Five derived cuts for this topic, if they have been built."""
+    from ..config import settings
+
+    base = settings().assets_path / "scenes" / "derived"
+    names = tuple(f"derived/{topic}_{s}.jpg"
+                  for s in ("open", "detail", "turn", "shift", "close"))
+    if all((base / n.split("/", 1)[1]).exists() for n in names):
+        return names  # type: ignore[return-value]
+    return None
+
+
 def scene_broll_files(topic: str) -> tuple[str, str, str, str, str]:
-    """Return 5-cut photography tuple (open_a, detail_b, turn, shift, close)."""
+    """Return a 5-cut photography tuple (open_a, detail_b, turn, shift, close).
+
+    Order of preference:
+
+      1. real photography for this topic (SCENE_BROLL) — always best
+      2. derived cuts from the topic's two base photos, built by
+         scripts/build_scene_variants.py: a tighter push, a colder graded
+         beat, a warm close
+      3. the original two photos padded out
+
+    Option 3 was the only behaviour until now, and it returned the same image
+    three times running, so one photo filled the first half of every Reel and
+    every Reel in a topic looked the same. Derived cuts are not a substitute
+    for real coverage, but they are genuinely different shots rather than a
+    repeated frame.
+    """
     if topic in SCENE_BROLL:
         return SCENE_BROLL[topic]
+
+    derived = _derived_cuts(topic)
+    if derived:
+        return derived
+
     t, c = SCENE_PHOTOS.get(topic, SCENE_PHOTOS["general"])
     return (t, t, t, c, c)
 
@@ -426,8 +458,14 @@ def build_story_scenes(
     blog_url: str = "",
 ) -> tuple[str, str]:
     """Return `(stage_media_html, scenes_html)` tailored to the requested story family."""
+    from urllib.parse import urlsplit
+
     sp = _spec_for(topic, slides)
-    clean_url = (blog_url or "balancebodyblueprint.blogspot.com").replace("https://", "").replace("http://", "").rstrip("/")
+    raw_b = (blog_url or "balancebodyblueprint.blogspot.com").strip()
+    if "://" not in raw_b:
+        raw_b = "https://" + raw_b
+    parsed_b = urlsplit(raw_b)
+    clean_url = (parsed_b.netloc or raw_b.split("/")[0] or "balancebodyblueprint.blogspot.com").strip()
     f0a, f0b, f1, f2, f3 = scene_broll_files(topic)
     uris = [load_scene_data_uri(f) for f in (f0a, f0b, f1, f2, f3)]
 
