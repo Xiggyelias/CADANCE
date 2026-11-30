@@ -248,6 +248,20 @@ def main() -> int:
 
     # ── 8. FastAPI routes: /l/{slug}, /c/{token}, /api/.../ads, /api/flags ───
     client_http = TestClient(app)
+    # Once CADENCE_ADMIN_PASSWORD is set — which it is in any real deployment —
+    # every /api route requires a session, so a client without one gets 401 and
+    # each check below fails for a reason that has nothing to do with ads. Sign
+    # in through the app's own /login so the test exercises the real path
+    # rather than reaching past it.
+    if config.settings().admin_password:
+        r_login = client_http.post("/login",
+                                   data={"password": config.settings().admin_password},
+                                   follow_redirects=False)
+        check("test client can sign in",
+              r_login.status_code == 303
+              and "cadence_session" in client_http.cookies,
+              f"got {r_login.status_code}")
+
     r_ov = client_http.get("/api/overview")
     check("GET /api/overview returns ad flags",
           r_ov.status_code == 200 and "ad_dry_run" in r_ov.json() and "ad_autopilot" in r_ov.json())

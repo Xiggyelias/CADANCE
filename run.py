@@ -4,6 +4,7 @@
   python run.py serve                  start the dashboard + scheduler
   python run.py setup                  interactive first-run setup
   python run.py seed-blog <url>        create an account pre-tuned for a blog
+  python run.py connect <token>        connect Instagram from one token (--probe to test only)
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
@@ -139,15 +140,21 @@ def cmd_doctor() -> int:
     print("  [info] trending audio            needs the Facebook Login auth path;")
     print("         Instagram Login cannot reach Meta's Audio API. See docs/MUSIC.md.")
 
-    accounts = q("SELECT id,handle,status,adapter,use_trending_audio,trial_rate "
-                 "FROM accounts")
+    accounts = q("SELECT id,handle,status,adapter,use_trending_audio,trial_rate,"
+                 "ig_user_id,token_enc FROM accounts")
     print(f"\n  Accounts ({len(accounts)})\n")
     for a in accounts:
         cached = q1(
             "SELECT COUNT(*) n FROM audio_tracks WHERE account_id=?", (a["id"],)
         )
+        # `status` is Cadence's own flag and says nothing about credentials, so
+        # on its own it reads "active" for an account that cannot publish at
+        # all. Report what is actually stored.
+        connected = bool(a["ig_user_id"] and a["token_enc"])
+        state = (f"{a['status']} via {a['adapter']}" if connected
+                 else f"NOT CONNECTED (no token) — python run.py connect <token>")
         bits = [
-            f"{a['status']} via {a['adapter']}",
+            state,
             f"audio={'on' if a['use_trending_audio'] else 'off'}"
             f" ({int(cached['n']) if cached else 0} cached)",
             f"trials={a['trial_rate'] * 100:.0f}%",
@@ -356,7 +363,8 @@ def cmd_status() -> int:
     for a in accounts:
         connected = bool(a["ig_user_id"])
         line(connected, f"@{a['handle']}",
-             "connected" if connected else "NOT CONNECTED — Settings → Connection")
+             "connected" if connected
+             else "NOT CONNECTED — python run.py connect <token>")
         if not connected:
             blockers.append(f"@{a['handle']} has no Instagram credentials.")
     line(bool(s.meta_app_id and s.meta_app_secret), "Meta app",
@@ -704,6 +712,96 @@ def cmd_ads_status(handle: str = "") -> int:
     return 0
 
 
+def cmd_connect(token: str, handle: str = "", *, probe_only: bool = False) -> int:
+    """Connect an Instagram account from one short-lived token.
+
+    Meta's own instructions are five curl calls and a hand-copied 17-digit id.
+    This collapses them: the token is inspected, upgraded to 60 days where
+    possible, the Page and Instagram account are discovered, the permissions
+    Cadence depends on are checked by name, and the music catalogue is probed
+    so you learn now — not in three weeks of silently local audio — whether
+    this token's login path can reach Instagram's licensed tracks.
+    """
+    from cadence.config import encrypt
+    from cadence.instagram import onboard
+    from cadence.instagram import invalidate
+
+    init_db()
+    print("\n  Connecting Instagram\n")
+    d = onboard.connect(token, handle=handle)
+    print(onboard.describe(d))
+
+    if d.error:
+        print()
+        return 1
+    if probe_only:
+        print("\n  --probe only: nothing was saved.\n")
+        return 0
+    if d.missing:
+        print("\n  Refusing to save: the token cannot do the work it would be "
+              "trusted with.\n  Re-generate it with the permissions above and "
+              "run this again.\n")
+        return 1
+
+    chosen = d.candidates[0]
+    if len(d.candidates) > 1 and not handle:
+        print(f"\n  More than one account is reachable. Taking @{chosen.username}; "
+              f"pass --handle to pick another.")
+
+    want = (handle.lstrip("@") or chosen.username or "").lower()
+    row = q1("SELECT * FROM accounts WHERE lower(handle)=?", (want,))
+    if not row:
+        # Match on the Instagram id too: the handle in Cadence may have been
+        # typed before the account was connected, or since been renamed.
+        row = q1("SELECT * FROM accounts WHERE ig_user_id=?", (chosen.ig_user_id,))
+    if not row:
+        # One account in Cadence, one reachable on Instagram: the handle was
+        # simply typed differently from the Instagram username. Attach it, but
+        # say so by name — silently binding the wrong account would be worse
+        # than refusing.
+        only = q("SELECT * FROM accounts")
+        if len(only) == 1 and not handle:
+            row = only[0]
+            print(f"\n  Cadence has one account, @{row['handle']}, and Instagram "
+                  f"offers one, @{chosen.username}. Attaching them.")
+    if not row:
+        print(f"\n  No account named @{want} in Cadence yet. Create it first so it "
+              f"carries a brand and a blog:\n      python run.py seed-blog "
+              f"<blog-url> {want}\n")
+        return 1
+
+    account_id = int(row["id"])
+    ex("""UPDATE accounts SET adapter='graph', ig_user_id=?, fb_page_id=?, token_enc=?,
+              token_expires_at=?, status='active', last_error='' WHERE id=?""",
+       (chosen.ig_user_id, chosen.page_id, encrypt(d.token), d.expires_at, account_id))
+    invalidate(account_id)
+
+    # Verify through the same adapter the scheduler will use, so a connection
+    # that only works in this script cannot be reported as success.
+    from cadence.instagram import for_account
+    try:
+        stats = for_account(dict(q1("SELECT * FROM accounts WHERE id=?", (account_id,))),
+                            fresh=True).verify()
+    except Exception as exc:
+        ex("UPDATE accounts SET status='error', last_error=? WHERE id=?",
+           (str(exc)[:300], account_id))
+        print(f"\n  Stored, but verification failed: {exc}\n")
+        return 1
+
+    ex("""INSERT INTO account_metrics(account_id,captured_at,followers,following,
+              media_count,reach_28d) VALUES(?,?,?,?,?,?)""",
+       (account_id, now(), stats.followers, stats.following, stats.media_count, 0))
+
+    print(f"\n  Connected @{chosen.username} (account {account_id}) — "
+          f"{stats.followers} followers, {stats.media_count} posts.")
+    print("  Token is stored encrypted; the dashboard will warn before it expires.")
+    if not d.audio_ok:
+        print("  Reels will use the local royalty-free library until the audio "
+              "note above is resolved.")
+    print("\n  Still in dry run. Nothing publishes until you press Go live.\n")
+    return 0
+
+
 def cmd_sync_music() -> int:
     from cadence.content import audio
 
@@ -822,6 +920,17 @@ def main() -> int:
         print(__doc__)
         return 0
     cmd = sys.argv[1]
+    if cmd == "connect":
+        args = sys.argv[2:]
+        token = next((a for a in args if not a.startswith("-")), "")
+        handle = ""
+        for i, a in enumerate(args):
+            if a == "--handle" and i + 1 < len(args):
+                handle = args[i + 1]
+        if not token:
+            print("  usage: python run.py connect <access-token> [--handle NAME] [--probe]")
+            return 1
+        return cmd_connect(token, handle, probe_only="--probe" in args)
     if cmd == "seed-blog":
         if len(sys.argv) < 3:
             print("  usage: python run.py seed-blog <url> [handle]")

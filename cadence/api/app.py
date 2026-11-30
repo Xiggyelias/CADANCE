@@ -657,6 +657,74 @@ def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> A
                                   f"{flinks.conversion_token(account_id)}"}
 
 
+@app.post("/api/accounts/{account_id}/connect-token")
+def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    """Connect from one token, discovering the rest.
+
+    The manual endpoint above needs an Instagram Business account id that Meta
+    only hands out after three chained Graph calls, and a token the caller has
+    already upgraded by hand. Every one of those steps fails the same opaque
+    way. This takes the token straight out of Graph API Explorer and works the
+    rest out, refusing to store anything if a permission Cadence depends on is
+    missing - a connection that looks fine and cannot publish is worse than no
+    connection at all.
+    """
+    from ..instagram import onboard
+
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+
+    token = str(payload.get("access_token") or "").strip()
+    if not token:
+        raise HTTPException(400, "access_token required")
+
+    found = onboard.connect(token, handle=str(account["handle"] or ""))
+    if found.error:
+        raise HTTPException(400, found.error)
+    if found.missing:
+        raise HTTPException(400, "The token is missing permissions Cadence needs: "
+                                 + ", ".join(found.missing))
+
+    chosen = found.candidates[0]
+    ex("""UPDATE accounts SET adapter='graph', ig_user_id=?, fb_page_id=?, token_enc=?,
+              token_expires_at=?, status='active', last_error='' WHERE id=?""",
+       (chosen.ig_user_id, chosen.page_id, encrypt(found.token),
+        found.expires_at, account_id))
+    invalidate(account_id)
+
+    fresh = dict(q1("SELECT * FROM accounts WHERE id=?", (account_id,)))  # type: ignore[arg-type]
+    try:
+        stats = for_account(fresh, fresh=True).verify()
+    except AuthError as exc:
+        ex("UPDATE accounts SET status='error', last_error=? WHERE id=?",
+           (str(exc)[:300], account_id))
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(400, f"Could not verify: {exc}")
+
+    ex(
+        """INSERT INTO account_metrics(account_id,captured_at,followers,following,
+               media_count,reach_28d) VALUES(?,?,?,?,?,?)""",
+        (account_id, now(), stats.followers, stats.following,
+         stats.media_count, stats.reach_28d),
+    )
+    return {
+        "ok": True,
+        "username": chosen.username,
+        "ig_user_id": chosen.ig_user_id,
+        "followers": stats.followers,
+        "media_count": stats.media_count,
+        "long_lived": found.long_lived,
+        "expires_at": found.expires_at,
+        "audio_ok": found.audio_ok,
+        "audio_note": found.audio_note,
+        "other_accounts": [c.username for c in found.candidates[1:]],
+        "conversion_webhook": f"{settings().public_url.rstrip('/')}/c/"
+                              f"{flinks.conversion_token(account_id)}",
+    }
+
+
 @app.delete("/api/accounts/{account_id}")
 def api_delete_account(account_id: int, _: bool = Auth) -> Any:
     ex("DELETE FROM accounts WHERE id=?", (account_id,))

@@ -997,6 +997,122 @@ _ainfo = _ga.audio_info("a1")
 check("graph audio_info passes user_id",
       _ga_calls[-1][1].get("user_id") == _ga.ig_user_id and _ainfo is not None and _ainfo.title == "Track")
 
+section("One-token Instagram connection")
+
+from cadence.instagram import onboard as _ob   # noqa: E402
+
+_ob_calls: list[tuple[str, dict]] = []
+_ob_replies: dict[str, dict] = {}
+
+
+def _fake_get(path, **params):
+    _ob_calls.append((path, params))
+    return _ob_replies.get(path, {})
+
+
+_real_get = _ob._get
+_ob._get = _fake_get
+os.environ["META_APP_ID"] = "555"
+os.environ["META_APP_SECRET"] = "shh"
+settings.cache_clear()
+
+# A token minted by another Meta app authenticates fine and then fails opaquely
+# at publish time, so it has to be caught at connect.
+_ob_replies["debug_token"] = {"data": {"is_valid": True, "app_id": "999",
+                                       "scopes": list(_ob.NEEDED_SCOPES)}}
+_d = _ob.inspect_token("tok")
+check("a token from the wrong Meta app is refused",
+      bool(_d.error) and "999" in _d.error, f"got {_d.error!r}")
+
+_ob_replies["debug_token"] = {"data": {"is_valid": False,
+                                       "error": {"message": "Session expired"}}}
+_d = _ob.inspect_token("tok")
+check("an invalid token reports Meta's own reason",
+      "Session expired" in (_d.error or ""), f"got {_d.error!r}")
+
+# Missing scopes are the failure that otherwise shows up weeks later.
+_ob_replies["debug_token"] = {"data": {
+    "is_valid": True, "app_id": "555", "issued_at": 1, "expires_at": 0,
+    "scopes": ["instagram_basic", "pages_show_list"]}}
+_d = _ob.inspect_token("tok")
+check("missing permissions are named, not just counted",
+      "instagram_content_publish" in _d.missing
+      and "instagram_manage_insights" in _d.missing,
+      f"got {_d.missing}")
+check("a System User token is recognised as never expiring",
+      _d.long_lived and _d.expires_at == 0)
+
+_ob_replies["debug_token"] = {"data": {
+    "is_valid": True, "app_id": "555", "issued_at": 1, "expires_at": 0,
+    "scopes": list(_ob.NEEDED_SCOPES) + list(_ob.OPTIONAL_SCOPES)}}
+_d = _ob.inspect_token("tok")
+check("a complete token passes with nothing missing",
+      not _d.error and not _d.missing and not _d.missing_optional)
+
+# Discovery: only Pages that actually carry an Instagram account count.
+_ob_replies["me/accounts"] = {"data": [
+    {"id": "p1", "name": "Empty Page"},
+    {"id": "p2", "name": "Blueprint",
+     "instagram_business_account": {"id": "17841400000000000", "username": "bbb"}},
+]}
+_cands, _err = _ob.find_accounts("tok")
+check("pages without a linked Instagram account are skipped",
+      len(_cands) == 1 and _cands[0].username == "bbb", f"got {_cands}")
+check("the Page id is kept alongside the Instagram id",
+      _cands[0].page_id == "p2" and _cands[0].ig_user_id.startswith("178414"))
+
+_ob_replies["me/accounts"] = {"data": [{"id": "p1", "name": "Empty Page"}]}
+_cands, _err = _ob.find_accounts("tok")
+check("no linked account explains how to fix it",
+      not _cands and "Business or Creator" in _err, f"got {_err!r}")
+
+# The audio probe is the whole reason the login path matters.
+_ob_replies["ig_audio"] = {"error": {"code": 200, "message": "permission denied"}}
+_ok, _note = _ob.probe_audio("1784", "tok")
+check("a refused music catalogue blames the login path",
+      not _ok and "Facebook Login" in _note, f"got {_note!r}")
+
+_ob_replies["ig_audio"] = {"audio": []}
+_ok, _note = _ob.probe_audio("1784", "tok")
+check("an empty catalogue still counts as reachable",
+      _ok, f"got {_note!r}")
+
+_ob_replies["ig_audio"] = {"audio": [{"audio_id": "a1"}]}
+_ok, _note = _ob.probe_audio("1784", "tok")
+check("a populated catalogue reports how many it saw",
+      _ok and "1 track" in _note, f"got {_note!r}")
+
+# A short-lived token must be upgraded before it is stored, or the account
+# disconnects itself an hour later.
+_ob_replies["debug_token"] = {"data": {
+    "is_valid": True, "app_id": "555", "issued_at": now(),
+    "expires_at": now() + 3600, "scopes": list(_ob.NEEDED_SCOPES)}}
+_d = _ob.inspect_token("tok")
+check("a one-hour token is not mistaken for a long-lived one", not _d.long_lived)
+
+_ob_replies["oauth/access_token"] = {"access_token": "LONG", "expires_in": 5184000}
+_newtok, _exp, _err = _ob.exchange_for_long_lived("tok")
+check("the short-lived token is exchanged", _newtok == "LONG" and not _err)
+
+_ob_replies["oauth/access_token"] = {"error": {"message": "nope"}}
+_newtok, _exp, _err = _ob.exchange_for_long_lived("tok")
+check("a failed exchange hands back the original rather than nothing",
+      _newtok == "tok" and _err == "nope")
+
+# describe() is what the operator actually reads; it must not hide a gap.
+_d = _ob.Discovery(token="t", long_lived=True, expires_at=0,
+                   missing=["instagram_content_publish"],
+                   candidates=[_ob.Candidate("178", "bbb", "p2", "Blueprint")],
+                   audio_ok=False, audio_note="refused")
+_txt = _ob.describe(_d)
+check("the report states what a missing scope breaks",
+      "publish reels" in _txt and "NOT available" in _txt, _txt)
+
+_ob._get = _real_get
+os.environ.pop("META_APP_ID", None)
+os.environ.pop("META_APP_SECRET", None)
+settings.cache_clear()
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

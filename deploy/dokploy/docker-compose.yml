@@ -36,6 +36,8 @@ services:
       CADENCE_ADMIN_PASSWORD: "${CADENCE_ADMIN_PASSWORD:?set CADENCE_ADMIN_PASSWORD in Dokploy}"
 
       # Instagram — see docs/SETUP_GRAPH_API.md
+      # Connect with: docker compose exec cadence python run.py connect <token>
+      META_GRAPH_VERSION: "${META_GRAPH_VERSION:-v22.0}"
       META_APP_ID: "${META_APP_ID:-}"
       META_APP_SECRET: "${META_APP_SECRET:-}"
       META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"

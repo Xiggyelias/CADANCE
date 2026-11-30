@@ -1934,17 +1934,26 @@ const UI = {
     const graph = a.adapter === 'graph';
     modal(`Connect @${a.handle}`,
       graph
-        ? 'From your Meta app: the Instagram Business account ID and a long-lived access token with instagram_content_publish, instagram_manage_comments and instagram_manage_messages. See docs/SETUP_GRAPH_API.md.'
+        ? 'Paste one token from Graph API Explorer. Cadence upgrades it to a 60-day token, finds the Page and the Instagram account itself, and checks the permissions it depends on before storing anything. Leave the two fields below blank unless you want to override what it finds.'
         : '<b style="color:var(--danger)">This uses Instagram\'s internal API and breaches the Terms of Use.</b> The account can be restricted or permanently disabled. Everything that earns money here works on the official API instead.',
       graph
-        ? field('ig_user_id', 'Instagram Business account ID', { required: true }) +
-          field('fb_page_id', 'Facebook Page ID', { hint: 'Optional, but useful for troubleshooting.' }) +
-          field('access_token', 'Long-lived access token', { type: 'password', required: true })
+        ? field('access_token', 'Access token', { type: 'password', required: true,
+            hint: 'Short-lived is fine — it gets exchanged for a long-lived one.' }) +
+          field('ig_user_id', 'Instagram Business account ID',
+            { hint: 'Optional. Discovered automatically.' }) +
+          field('fb_page_id', 'Facebook Page ID', { hint: 'Optional. Discovered automatically.' })
         : field('password', 'Instagram password', { type: 'password', required: true }),
       async (d) => {
         toast('Verifying with Instagram…');
-        const r = await API.post(`/api/accounts/${a.id}/connect`, { adapter: a.adapter, ...d });
-        toast(`Connected — ${fmt(r.followers)} followers`);
+        // With no ids supplied, let the server discover them. Supplying one is
+        // an explicit override, so take the manual path and change nothing else.
+        const manual = !graph || d.ig_user_id;
+        const r = manual
+          ? await API.post(`/api/accounts/${a.id}/connect`, { adapter: a.adapter, ...d })
+          : await API.post(`/api/accounts/${a.id}/connect-token`,
+                           { access_token: d.access_token });
+        toast(`Connected${r.username ? ' @' + r.username : ''} — ${fmt(r.followers)} followers`);
+        if (r.audio_note) toast(r.audio_note, r.audio_ok ? 'ok' : 'warn');
         await loadCore(); UI.loadView();
       }, 'Connect');
   },

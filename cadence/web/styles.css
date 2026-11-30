@@ -554,8 +554,11 @@ select { cursor: pointer; }
   max-width: 380px; animation: rise 190ms var(--ease);
   box-shadow: 0 12px 32px rgba(0,0,0,.45);
 }
-.toast.ok  { border-color: rgba(111,216,168,.35); }
-.toast.err { border-color: rgba(232,121,94,.35); color: var(--danger); }
+.toast.ok   { border-color: rgba(111,216,168,.35); }
+.toast.err  { border-color: rgba(232,121,94,.35); color: var(--danger); }
+/* Something worked but is worth reading — a connection that succeeded while
+   one capability stayed out of reach. Gold rather than red: nothing failed. */
+.toast.warn { border-color: rgba(226,177,118,.35); color: var(--gold); }
 
 .skel {
   background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 50%, var(--surface) 75%);
