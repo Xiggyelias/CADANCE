@@ -1113,6 +1113,39 @@ os.environ.pop("META_APP_ID", None)
 os.environ.pop("META_APP_SECRET", None)
 settings.cache_clear()
 
+section("Afrobeat / Amapiano audio & punchy Reel pacing & MongoDB mirror")
+
+from cadence import mongo_sync, persistence   # noqa: E402
+from cadence.content import voiceover as vo_mod, render_hyperframes as hf_mod, virality as vir_mod   # noqa: E402
+
+check("genre audio queries include Afrobeat, Amapiano & Noma",
+      all(g in audio_mod.GENRE_QUERIES for g in ("afrobeat", "amapiano", "noma")),
+      str(audio_mod.GENRE_QUERIES))
+check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
+      audio_mod.score_track({"audio_id": "af1", "trending_rank": 500, "last_trending_at": 0, "tags": "afrobeat,amapiano"}, topic="fitness")
+      > audio_mod.score_track({"audio_id": "gen1", "trending_rank": 500, "last_trending_at": 0, "tags": "ambient"}, topic="fitness"))
+
+check("Reel duration cap & voiceover pacing tightened for retention",
+      hf_mod.MAX_REEL_S <= 18.0 and vo_mod.PAUSE_GAP_S <= 0.20 and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
+      f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
+
+vir_pred = vir_mod.predict(
+    [{"type": "cover", "text": "Your morning bowl secretly triggers a 3pm crash"},
+     {"type": "body", "text": "Most glazed dressings pack 14g hidden sugar into 2 spoons."},
+     {"type": "body", "text": "Swap sweet glaze for olive oil + lemon once to steady focus."}],
+    fmt="carousel",
+    hook_style="contrast",
+)
+check("virality predictor returns structured score",
+      0 <= vir_pred.score <= 100 and vir_pred.hook > 0 and vir_pred.hold > 0,
+      str(vir_pred.score))
+
+check("mongo_sync defaults unconfigured cleanly", mongo_sync.configured() is False)
+check("mongo_sync push skips cleanly when unconfigured",
+      mongo_sync.push_snapshot().get("skipped") is True)
+ps = persistence.status()
+check("persistence.status exposes mongo status", isinstance(ps.get("mongo"), dict) and "configured" in ps["mongo"])
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

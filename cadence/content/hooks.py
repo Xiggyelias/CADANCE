@@ -27,6 +27,23 @@ is what makes them work:
                    to hold attention.
   time_anchor      Episodic recall: a timestamp pulls up a specific memory
                    ("3pm at your desk") instead of an abstract category.
+  anticipation     Names a payoff and puts it at the END. Watch time is the
+                   single biggest input to Reels distribution, and a viewer
+                   who knows the best part is coming stays for it. The cost of
+                   lying here is total, so the payoff must really be last.
+  stakes           Raises what is on the line rather than what is on offer.
+                   Close cousin of cost_reveal, but forward-looking: not what
+                   this already cost you, but what it is about to.
+  serial           Episode n of a named run. A viewer who watches one episode
+                   has a reason to come back for the next, which is the only
+                   hook here that compounds: it converts a view into a follow,
+                   and a follow into the next view for free.
+
+A note on "viral". There is no hook that makes a post travel; there is
+only a hook that survives the first three seconds, and a post whose body
+earns the share. Everything here works on the first problem. The predictor in
+virality.py works on the second, and it is the one that refuses a post whose
+body does not deserve the hook it was given.
 
 Two rules the whole module obeys:
 
@@ -86,7 +103,31 @@ PSYCH_HOOKS: dict[str, tuple[str, ...]] = {
         "It always hits at {time_cue}.",
         "{time_cue} — and the same thing happens every time.",
     ),
+    # The payoff is deliberately placed last. render_* and the caption builder
+    # both read this style and move the strongest point to the final frame, so
+    # the promise is kept rather than merely made.
+    "anticipation": (
+        "{number} of these work. The last one is the one that changed it.",
+        "Stay for the last one — it's the only one nobody does.",
+        "The {ordinal} one is the one people get wrong.",
+        "{number} fixes, in order of how much they matter.",
+        "Save this before the last one.",
+    ),
+    "stakes": (
+        "Get this wrong for a month and you start from zero.",
+        "This is the one that decides whether the rest works.",
+        "Skip this and the other {number} stop mattering.",
+        "One of these is quietly undoing the other {number}.",
+    ),
+    "serial": (
+        "{series}: {episode} of {episodes}.",
+        "Day {episode} of {episodes} — {topic_word}.",
+        "{series}, part {episode}. Start here if you missed it.",
+        "{episode} of {episodes}. This is the one that does the work.",
+    ),
 }
+
+ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh")
 
 # Concrete costs per topic, so cost_reveal names something real rather than
 # an abstraction. Each must be defensible from ordinary wellness writing.
@@ -159,6 +200,7 @@ def build(
     n_points: int = 3,
     rng: random.Random | None = None,
     avoid: set[str] | None = None,
+    series: dict[str, Any] | None = None,
 ) -> str | None:
     """Produce a standalone opening line, or None if this style cannot fit.
 
@@ -179,7 +221,8 @@ def build(
     order = list(templates)
     rng.shuffle(order)
     for template in order:
-        candidate = _render(template, style, topic, subject, n_points, rng)
+        candidate = _render(template, style, topic, subject, n_points, rng,
+                            series=series)
         if candidate and _norm(candidate) not in blocked:
             return candidate
     return None
@@ -190,16 +233,30 @@ def _norm(text: str) -> str:
 
 
 def _render(template: str, style: str, topic: str, subject: str,
-            n_points: int, rng: random.Random) -> str | None:
-    line = template.format(
-        topic_word=TOPIC_WORDS.get(topic, "health"),
-        cost=rng.choice(COSTS.get(topic, COSTS["general"])),
-        behaviour=rng.choice(BEHAVIOURS.get(topic, BEHAVIOURS["general"])),
-        time_cue=rng.choice(TIME_CUES.get(topic, TIME_CUES["general"])),
-        number=n_points,
-        duration=_duration_for(n_points),
-        subject=subject.rstrip("?.! "),
-    )
+            n_points: int, rng: random.Random,
+            series: Any = None) -> str | None:
+    # A serial hook without a series is a lie about a run that does not exist,
+    # so refuse rather than invent one.
+    if "{series}" in template or "{episode}" in template:
+        if not series:
+            return None
+    s = series or {}
+    try:
+        line = template.format(
+            topic_word=TOPIC_WORDS.get(topic, "health"),
+            cost=rng.choice(COSTS.get(topic, COSTS["general"])),
+            behaviour=rng.choice(BEHAVIOURS.get(topic, BEHAVIOURS["general"])),
+            time_cue=rng.choice(TIME_CUES.get(topic, TIME_CUES["general"])),
+            number=n_points,
+            ordinal=ORDINALS[min(max(n_points, 1), len(ORDINALS)) - 1],
+            duration=_duration_for(n_points),
+            subject=subject.rstrip("?.! "),
+            series=str(s.get("name") or ""),
+            episode=int(s.get("episode") or 1),
+            episodes=int(s.get("episodes") or 1),
+        )
+    except (KeyError, IndexError, ValueError):
+        return None
     line = re.sub(r"\s{2,}", " ", line).strip()
 
     if BANNED.search(line):
@@ -234,3 +291,19 @@ def first_frame_ok(text: str) -> tuple[bool, str]:
     if t.rstrip().endswith((",", "and", "or", "but", "-", "—")):
         return False, "depends on the next line"
     return True, ""
+
+
+# Styles whose promise is structural: the post has to be ORDERED a certain way
+# or the hook is a lie. The planner reads this rather than hard-coding names.
+PAYOFF_LAST = frozenset({"anticipation"})
+NEEDS_SERIES = frozenset({"serial"})
+
+
+def promises_payoff_last(style: str) -> bool:
+    """Does this style promise that the best point comes at the end?"""
+    return style in PAYOFF_LAST
+
+
+def needs_series(style: str) -> bool:
+    """Does this style only make sense inside a numbered run of posts?"""
+    return style in NEEDS_SERIES

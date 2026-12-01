@@ -175,6 +175,24 @@ CREATE TABLE IF NOT EXISTS arms (
     UNIQUE(account_id, topic, format, hook_style, hour_bucket)
 );
 
+-- ── series: a named run of posts that gives a reason to come back ─────────
+-- Every other mechanic here buys one view. A series is the only one that
+-- compounds: episode 1 is a reason to follow, and the follow pays for every
+-- episode after it. The row exists so an episode number survives a restart --
+-- "part 3 of 5" that resets to 1 is worse than never having started.
+CREATE TABLE IF NOT EXISTS series (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id    INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL,
+    topic         TEXT NOT NULL DEFAULT 'general',
+    episodes      INTEGER NOT NULL DEFAULT 5,
+    next_episode  INTEGER NOT NULL DEFAULT 1,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL,
+    UNIQUE(account_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_series_open ON series(account_id, active);
+
 -- ── funnel: trackable links, clicks, conversions ────────────────────────────
 CREATE TABLE IF NOT EXISTS links (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -475,6 +493,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("audio_tracks", "peak_rank", "INTEGER NOT NULL DEFAULT 999"),
     ("audio_tracks", "discovered_at", "INTEGER NOT NULL DEFAULT 0"),
     ("audio_tracks", "download_url", "TEXT NOT NULL DEFAULT ''"),
+    ("audio_tracks", "tags", "TEXT NOT NULL DEFAULT ''"),
     ("clicks", "ad_id", "INTEGER DEFAULT NULL"),
     ("clicks", "fbclid", "TEXT NOT NULL DEFAULT ''"),
     ("clicks", "fbp", "TEXT NOT NULL DEFAULT ''"),
@@ -545,7 +564,26 @@ def _migrate(conn: sqlite3.Connection) -> None:
         except sqlite3.Error:
             pass
 
+    _add_virality_columns(conn)
     _enforce_story_uniqueness(conn)
+
+
+def _add_virality_columns(conn) -> None:
+    """Carry the predictor's judgement on the post it judged.
+
+    Kept on the row rather than recomputed: the score that mattered is the one
+    the post was admitted with, and recomputing later against a changed
+    heuristic would quietly rewrite history.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
+    if "virality_score" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN virality_score INTEGER DEFAULT 0")
+    if "virality_json" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN virality_json TEXT DEFAULT '{}'")
+    if "series_id" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN series_id INTEGER DEFAULT NULL")
+    if "series_episode" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN series_episode INTEGER DEFAULT 0")
 
 
 def _enforce_story_uniqueness(conn: sqlite3.Connection) -> None:

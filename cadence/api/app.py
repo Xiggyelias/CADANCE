@@ -545,6 +545,11 @@ def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Aut
     allowed = {"display_name", "status", "autopilot", "timezone",
                "posts_per_day", "adapter", "use_trending_audio", "trial_rate"}
     sets, params = [], []
+    if payload.get("handle"):
+        new_handle = str(payload["handle"]).lstrip("@").strip().lower()
+        if new_handle and not q1("SELECT 1 FROM accounts WHERE handle=? AND id!=?", (new_handle, account_id)):
+            sets.append("handle=?")
+            params.append(new_handle)
     for key, value in payload.items():
         if key in allowed:
             sets.append(f"{key}=?")
@@ -576,6 +581,9 @@ def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Aut
             )
 
     invalidate(account_id)
+    from .. import mongo_sync
+
+    mongo_sync.push_async("account_update")
     return {"ok": True}
 
 
@@ -651,6 +659,9 @@ def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> A
         (account_id, now(), stats.followers, stats.following,
          stats.media_count, stats.reach_28d),
     )
+    from .. import mongo_sync
+
+    mongo_sync.push_async("connect")
     return {"ok": True, "followers": stats.followers,
             "media_count": stats.media_count,
             "conversion_webhook": f"{settings().public_url.rstrip('/')}/c/"
@@ -687,6 +698,9 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
                                  + ", ".join(found.missing))
 
     chosen = found.candidates[0]
+    new_h = chosen.username.lstrip("@").strip().lower() if chosen.username else ""
+    if new_h and not q1("SELECT 1 FROM accounts WHERE handle=? AND id!=?", (new_h, account_id)):
+        ex("UPDATE accounts SET handle=? WHERE id=?", (new_h, account_id))
     ex("""UPDATE accounts SET adapter='graph', ig_user_id=?, fb_page_id=?, token_enc=?,
               token_expires_at=?, status='active', last_error='' WHERE id=?""",
        (chosen.ig_user_id, chosen.page_id, encrypt(found.token),
@@ -709,6 +723,9 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
         (account_id, now(), stats.followers, stats.following,
          stats.media_count, stats.reach_28d),
     )
+    from .. import mongo_sync
+
+    mongo_sync.push_async("connect_token")
     return {
         "ok": True,
         "username": chosen.username,
@@ -729,6 +746,9 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
 def api_delete_account(account_id: int, _: bool = Auth) -> Any:
     ex("DELETE FROM accounts WHERE id=?", (account_id,))
     invalidate(account_id)
+    from .. import mongo_sync
+
+    mongo_sync.push_async("account_update")
     return {"ok": True}
 
 
@@ -753,6 +773,9 @@ def api_add_source(account_id: int, payload: dict = Body(...), _: bool = Auth) -
         result["backfilled"] = ingest.backfill_source(source, max_pages=6)
     atoms = atomizer.atomise_pending(account_id, limit=60 if payload.get("backfill") else 30)
     catalog = ingest.sync_account_catalog(account_id, blog_url=url) if payload.get("backfill") else {}
+    from .. import mongo_sync
+
+    mongo_sync.push_async("source")
     return {"ok": True, "source_id": source_id, "atoms": atoms, "catalog": catalog, **result}
 
 
@@ -886,16 +909,23 @@ def api_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) 
         mode = str(payload.get("mode") or payload.get("format") or "reel").lower()
         if mode not in ("reel", "carousel", "mixed"):
             mode = "reel"
-        return strategy.generate_batch(
+        out = strategy.generate_batch(
             account_id, brand,
             count=int(payload["count"]),
             days=int(payload.get("days", 1)),
             mode=mode,
         )
+        from .. import mongo_sync
+
+        mongo_sync.push_async("batch_plan")
+        return out
     created = strategy.plan_ahead(
         account_id, brand,
         days=int(payload.get("days", 3)),
     )
+    from .. import mongo_sync
+
+    mongo_sync.push_async("plan")
     return {"planned": created}
 
 
@@ -1041,6 +1071,20 @@ def api_assign_post_audio(post_id: int, payload: dict = Body(...), _: bool = Aut
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"ok": True, "audio": assigned}
+
+
+@app.get("/api/posts/{post_id}/music-preview")
+def api_post_music_preview(post_id: int, _: bool = Auth) -> Any:
+    """Serve cached IG track preview or commercial-safe bed for Studio Screening Room."""
+    row = q1("SELECT topic, audio_json FROM posts WHERE id=?", (post_id,))
+    if not row:
+        raise HTTPException(404, "post not found")
+    choice = audio.AudioChoice.from_json(jload(row["audio_json"], {}) or {})
+    path_str, _title = audio.preview_bed_path(choice, topic=str(row["topic"] or "general"))
+    if not path_str or not pathlib.Path(path_str).exists():
+        raise HTTPException(404, "no preview audio available")
+    ctype = mimetypes.guess_type(path_str)[0] or "audio/mp4"
+    return FileResponse(path_str, media_type=ctype, headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.get("/api/accounts/{account_id}/analytics")
@@ -1249,11 +1293,16 @@ def api_events(limit: int = 80, level: str = "", _: bool = Auth) -> Any:
 def api_system(_: bool = Auth) -> Any:
     from ..content.brand import fonts_available
     from ..content.render_video import ffmpeg_available
-    from .. import llm
+    from .. import llm, mongo_sync, persistence
 
     return {
         "memory": memory.snapshot(),
         "scheduler": scheduler.status(),
+        # Whether the data directory is on a volume is the single question
+        # behind "my account disappeared again", and until now it could only
+        # be answered by shelling into the container. Put it on the dashboard.
+        "persistence": persistence.status(),
+        "mongo": mongo_sync.status(),
         "dry_run": flags.dry_run(),
         "autopilot": flags.autopilot(),
         "ffmpeg": ffmpeg_available(),
@@ -1286,6 +1335,14 @@ def api_set_flags(payload: dict = Body(...), _: bool = Auth) -> Any:
 @app.post("/api/jobs/{job_id}/run")
 def api_run_job(job_id: str, _: bool = Auth) -> Any:
     return scheduler.run_now(job_id)
+
+
+@app.post("/api/system/mongo-sync")
+def api_mongo_sync(force: bool = True, _: bool = Auth) -> Any:
+    """Manually trigger an immediate SQLite -> MongoDB snapshot sync."""
+    from .. import mongo_sync
+
+    return mongo_sync.push_snapshot(reason="manual", force=force)
 
 
 # ── autonomous paid ads ─────────────────────────────────────────────────────

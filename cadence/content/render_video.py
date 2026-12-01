@@ -28,7 +28,7 @@ from ..db import log_event
 
 W, H, FPS = 1080, 1920, 30
 XFADE = 0.38
-MIN_FRAME_S, MAX_FRAME_S = 2.4, 7.0
+MIN_FRAME_S, MAX_FRAME_S = 2.2, 4.6
 MAX_TOTAL_S = 90.0
 
 # Length of the tail that fades back to the opening frame, making the loop

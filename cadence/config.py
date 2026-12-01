@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     secret_key: str = Field("", alias="CADENCE_SECRET_KEY")
     db_path: str = Field("./data/cadence.db", alias="CADENCE_DB_PATH")
     media_dir: str = Field("./data/media", alias="CADENCE_MEDIA_DIR")
+    mongo_url: str = Field("", validation_alias=AliasChoices("CADENCE_MONGO_URL", "MONGO_URL"))
     host: str = Field("127.0.0.1", alias="CADENCE_HOST")
     port: int = Field(8080, alias="CADENCE_PORT")
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")

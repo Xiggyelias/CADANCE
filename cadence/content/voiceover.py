@@ -39,18 +39,18 @@ TOPIC_VOICES: dict[str, str] = {
     "general":     "en-US-AndrewNeural",
 }
 
-DEFAULT_RATE = "+0%"
-PAUSE_GAP_S = 0.28
-BEAT_GAP_S = 0.16
-END_TAIL_S = 0.48
+DEFAULT_RATE = "+8%"
+PAUSE_GAP_S = 0.16
+BEAT_GAP_S = 0.10
+END_TAIL_S = 0.25
 
-# Scene-by-scene conversational prosody: intimate opening hook -> brisk twist reveal
-# -> warmer shift release -> grounded invitation into the book
+# Scene-by-scene punchy conversational prosody: immediate opening hook energy ->
+# sharp twist -> buoyant release -> crisp invitation into the book
 _BEAT_PROSODY: tuple[tuple[str, str], ...] = (
-    ("-2%", "-2Hz"),
-    ("+3%", "-1Hz"),
-    ("+2%", "+1Hz"),
-    ("+0%", "-2Hz"),
+    ("+10%", "+1Hz"),
+    ("+9%", "+0Hz"),
+    ("+7%", "+2Hz"),
+    ("+9%", "+1Hz"),
 )
 
 
@@ -328,13 +328,13 @@ def synthesize_reel_voiceover(
             segments_for_ffmpeg.append((None, gap))
             timeline_cursor += gap
 
-            # Enforce comfortable minimum visual readability floor per beat
+            # Enforce compact readable floor per beat
             actual_dur = round(timeline_cursor - scene_start, 3)
-            if actual_dur < 2.6:
-                pad = round(2.6 - actual_dur, 3)
+            if actual_dur < 1.9:
+                pad = round(1.9 - actual_dur, 3)
                 segments_for_ffmpeg.append((None, pad))
                 timeline_cursor += pad
-                actual_dur = 2.6
+                actual_dur = 1.9
             scene_durations.append(actual_dur)
 
         # Stitch speech clips + exact silence pads via FFmpeg into one clean stereo WAV

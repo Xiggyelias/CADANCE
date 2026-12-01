@@ -59,9 +59,9 @@ _ARCH_FAMILY: dict[str, str] = {
     "split_story": "split_story",
 }
 
-SLIDE_S = 2.8
-GIF_LOOP_SLIDE_S = 2.0
-MAX_REEL_S = 24.0
+SLIDE_S = 2.4
+GIF_LOOP_SLIDE_S = 1.9
+MAX_REEL_S = 16.5
 
 
 class HyperFramesUnavailable(RuntimeError):
@@ -205,10 +205,10 @@ def _scene_durations(
     for i, s in enumerate(slides):
         words = max(1, len((str(s.get("text", "")) + " " + str(s.get("support", ""))).split()))
         if gif_compact:
-            d = max(1.8, min(2.4, 1.1 + words * 0.08))
+            d = max(1.8, min(2.3, 1.0 + words * 0.08))
         else:
-            base = 2.8 if i == 0 else 2.6
-            d = max(base, min(5.4, 2.0 + words / 3.6))
+            base = 2.3 if i == 0 else 2.2
+            d = max(base, min(3.8, 1.7 + words / 4.2))
         durs.append(round(d, 2))
     cap = 8.8 if gif_compact else MAX_REEL_S
     total = sum(durs)
@@ -366,10 +366,10 @@ _TIMELINE_ENGINE_JS = r"""
     voDock.innerHTML = html.trim();
   }
 
-  function setLayer(el, alpha, scale, tx){
+  function setLayer(el, alpha, scale, tx, ty){
     if (!el) return;
     el.style.opacity = clamp01(alpha).toFixed(4);
-    el.style.transform = "translate3d(" + (tx || 0).toFixed(1) + "px,0,0) scale(" + (scale || 1).toFixed(4) + ")";
+    el.style.transform = "translate3d(" + (tx || 0).toFixed(1) + "px," + (ty || 0).toFixed(1) + "px,0) scale(" + (scale || 1).toFixed(4) + ")";
   }
 
   function renderFullBleedMedia(gt){
@@ -379,16 +379,22 @@ _TIMELINE_ENGINE_JS = r"""
     var bg2  = document.getElementById("bg-cut-2");
     var bg3  = document.getElementById("bg-cut-3");
 
-    var cut0b = easeOutExpo(seg(gt, cues.s1 - 0.06, cues.s1 + 0.16));
-    var cut1  = easeOutExpo(seg(gt, cues.tTurn - 0.06, cues.tTurn + 0.16));
-    var cut2  = easeOutExpo(seg(gt, cues.s2 - 0.06, cues.s2 + 0.16));
-    var cut3  = easeOutExpo(seg(gt, cues.s3 - 0.06, cues.s3 + 0.16));
+    var cut0b = easeOutExpo(seg(gt, cues.s1 - 0.05, cues.s1 + 0.11));
+    var cut1  = easeOutExpo(seg(gt, cues.tTurn - 0.05, cues.tTurn + 0.11));
+    var cut2  = easeOutExpo(seg(gt, cues.s2 - 0.05, cues.s2 + 0.11));
+    var cut3  = easeOutExpo(seg(gt, cues.s3 - 0.05, cues.s3 + 0.11));
 
-    setLayer(bg0a, 1 - cut0b, 1.02 + 0.08 * seg(gt, 0, cues.s1), -cut0b * 28);
-    setLayer(bg0b, cut0b * (1 - cut1), 1.05 - 0.04 * seg(gt, cues.s1, cues.tTurn), (1 - cut0b) * 28 - cut1 * 28);
-    setLayer(bg1,  cut1 * (1 - cut2),  1.02 + 0.07 * seg(gt, cues.tTurn, cues.s2), (1 - cut1) * 28 - cut2 * 28);
-    setLayer(bg2,  cut2 * (1 - cut3),  1.06 - 0.05 * seg(gt, cues.s2, cues.s3), (1 - cut2) * 28 - cut3 * 28);
-    setLayer(bg3,  cut3,               1.03 + 0.04 * seg(gt, cues.s3, totalDur), (1 - cut3) * 28);
+    var p0a = seg(gt, 0, cues.s1);
+    var p0b = seg(gt, cues.s1, cues.tTurn);
+    var p1  = seg(gt, cues.tTurn, cues.s2);
+    var p2  = seg(gt, cues.s2, cues.s3);
+    var p3  = seg(gt, cues.s3, totalDur);
+
+    setLayer(bg0a, 1 - cut0b, 1.02 + 0.12 * p0a, -cut0b * 34 - 14 * p0a, -10 * p0a);
+    setLayer(bg0b, cut0b * (1 - cut1), 1.11 - 0.08 * p0b, (1 - cut0b) * 34 - cut1 * 34 + 10 * p0b, 8 * (1 - p0b));
+    setLayer(bg1,  cut1 * (1 - cut2),  1.01 + 0.11 * p1, (1 - cut1) * 34 - cut2 * 34 - 12 * p1, -12 * p1);
+    setLayer(bg2,  cut2 * (1 - cut3),  1.10 - 0.07 * p2, (1 - cut2) * 34 - cut3 * 34 + 12 * p2, 8 * p2);
+    setLayer(bg3,  cut3,               1.03 + 0.08 * p3, (1 - cut3) * 34, -8 * p3);
 
     // Bottle ink & pen oval draw timed straight to Scene 1A ("glossy dressing on top")
     var lbl = document.getElementById("bottle-label-ink");
@@ -519,7 +525,7 @@ _TIMELINE_ENGINE_JS = r"""
     if (family === "split_story") renderSplitMedia(gt);
     else renderFullBleedMedia(gt);
 
-    var XOVER = 0.22;
+    var XOVER = 0.16;
     for (var i = 0; i < scenes.length; i++){
       var sc = scenes[i];
       var sStart = parseFloat(sc.getAttribute("data-start") || "0");

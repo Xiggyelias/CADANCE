@@ -1337,6 +1337,8 @@ V.settings = () => {
         see <code class="mono">docs/ADAPTERS.md</code>.</div></div>` : ''}
     </div>`;
 
+    html += storagePanel(sys.persistence);
+
     const jobs = sys.scheduler?.jobs || [];
     html += `<div class="section-hd"><h2>Scheduled jobs</h2>
       <span class="note">${sys.scheduler?.running ? 'Running' : 'Stopped'}</span></div>
@@ -1353,6 +1355,63 @@ V.settings = () => {
   html += `<div class="section-hd"><h2>Log</h2></div><div class="card">${renderLog()}</div>`;
   return html;
 };
+
+function storagePanel(ps) {
+  if (!ps) return '';
+  const mount = ps.mount || {};
+  const mongo = ps.mongo || {};
+  const mongoOk = !!(mongo.active && mongo.ok);
+  const mongoCfg = !!mongo.configured;
+  const lost = mount.state === 'ephemeral' && !mongoCfg;
+  const proven = ps.persistent || mongoOk;
+
+  // Three states worth distinguishing, because the action differs for each:
+  // the data WILL be lost; it survived a redeploy and is proven; or it is on a
+  // volume but no redeploy has happened yet to prove the volume is kept.
+  const tone = lost ? 'danger' : (proven ? 'ok' : 'wait');
+  const headline = lost
+    ? 'Your data will be lost on the next deploy'
+    : (mongoOk
+      ? 'Protected by MongoDB Snapshot Mirror'
+      : (proven ? `Data has survived ${ps.boots} restarts`
+                : 'Data is on a volume — not yet proven across a deploy'));
+
+  const body = lost
+    ? `<div>${esc(mount.message)}</div>`
+    : (mongoOk
+      ? `<div>SQLite snapshots mirror automatically to MongoDB (${mongo.size_kb || 0} KB, ${mongo.accounts || ps.accounts} account(s)).${mongo.error ? ' Note: ' + esc(mongo.error) : ''}</div>`
+      : (proven
+      ? `<div>${esc(mount.message || ps.data_dir)} Everything that would hurt to
+         lose — the connected account, the content library, what the model has
+         learned — is being kept.</div>`
+      : `<div>${esc(mount.message || ps.data_dir)} Redeploy once and come back:
+         if the restart count below goes up, persistence is proven. If it
+         resets to 1, the volume is being recreated each deploy and accounts
+         will keep disappearing.</div>`));
+
+  const mongoTag = mongoOk
+    ? `<span class="tag ok">MongoDB synced${mongo.size_kb ? ` (${mongo.size_kb} KB)` : ''}</span>`
+    : (mongoCfg
+      ? `<span class="tag wait" title="${esc(mongo.error || 'Waiting for first sync')}">MongoDB configured</span>`
+      : `<span class="tag idle">MongoDB unset</span>`);
+
+  return `<div class="card" style="margin-top:14px">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h3>Storage &amp; MongoDB Mirror</h3>
+      ${mongoCfg ? `<button class="btn ghost sm" onclick="UI.syncMongo()">Sync MongoDB now</button>` : ''}
+    </div>
+    <div class="banner ${tone === 'ok' ? '' : tone}" style="margin-top:12px">
+      <div><b>${esc(headline)}</b><br>${body}</div></div>
+    <div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:8px">
+      <span class="tag ${mount.state === 'ephemeral' ? 'err' : 'ok'}">${esc(mount.state || 'unknown')}</span>
+      ${mongoTag}
+      <span class="tag ${proven ? 'ok' : 'wait'}">${ps.boots} restart(s)</span>
+      <span class="tag ${ps.backups ? 'ok' : 'wait'}">${ps.backups} backup(s)</span>
+      <span class="tag ${ps.accounts ? 'ok' : 'wait'}">${ps.accounts} account(s)</span>
+    </div>
+    <div class="hint" style="margin-top:10px">${esc(ps.data_dir || '')}</div>
+  </div>`;
+}
 
 function audioPanel() {
   const au = S.audio;
@@ -1419,9 +1478,14 @@ function audioPanel() {
 
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
       <div class="hint" style="margin-bottom:8px"><b>Instagram Viral Sound Zone</b> — search trending
-        music &amp; original sounds and pin any track directly to the next queued Reel:</div>
+        music &amp; original sounds (Afrobeat, Amapiano, Noma, Afropop) and pin any track directly to the next queued Reel:</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        ${['afrobeat', 'amapiano', 'noma', 'afro chill', 'upbeat', ''].map((q) =>
+          `<button type="button" class="btn ghost sm" onclick="UI.quickAudioSearch('${q}')">${q ? esc(q.replace(/\b\w/g, (c) => c.toUpperCase())) : 'Trending Now'}</button>`
+        ).join('')}
+      </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <input type="text" id="ig-sound-q" placeholder="Search trending sound or creator…"
+        <input type="text" id="ig-sound-q" placeholder="Search Afrobeat, Amapiano, Noma, or artist…"
           style="max-width:260px">
         <select id="ig-sound-type" style="max-width:160px">
           <option value="">All sounds</option>
@@ -1533,6 +1597,10 @@ const UI = {
   },
 
   closeModal() {
+    const v = $('#sr-video');
+    const a = $('#sr-music');
+    try { v?.pause(); } catch {}
+    try { a?.pause(); } catch {}
     $('#modal-root').innerHTML = '';
     // Send focus back where it came from, so keyboard users don't land at the
     // top of the document every time they cancel.
@@ -1671,7 +1739,7 @@ const UI = {
     const isFourFive = (p.format === 'carousel' || p.format === 'image');
     if (vids.length) {
       stageHtml = `<div class="phone-frame">
-        <video src="${esc(vids[0])}" controls autoplay playsinline loop preload="auto"></video>
+        <video id="sr-video" src="${esc(vids[0])}" controls autoplay playsinline loop preload="auto"></video>
       </div>`;
     } else if (imgs.length) {
       stageHtml = `<div class="phone-frame ratio-4x5">
@@ -1765,7 +1833,10 @@ const UI = {
           <div class="beat" style="margin-bottom:12px">
             <div class="bh">Audio &amp; Mix</div>
             <div class="bt">&#9834; ${esc(audioLine)}</div>
-            ${audio.preview_url ? `<audio controls preload="none" src="${esc(safeUrl(audio.preview_url))}" style="width:100%;height:32px;margin-top:8px"></audio>` : ''}
+            ${vids.length && !audio.baked_music
+              ? `<div class="bv" style="margin-top:4px;color:var(--sage)">Synced preview music plays alongside voiceover in Screening Room (Instagram attaches the licensed IG track at publish).</div>
+                 <audio id="sr-music" controls preload="auto" src="/api/posts/${p.id}/music-preview" style="width:100%;height:32px;margin-top:8px"></audio>`
+              : (audio.preview_url ? `<audio controls preload="none" src="${esc(safeUrl(audio.preview_url))}" style="width:100%;height:32px;margin-top:8px"></audio>` : '')}
           </div>
           <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);margin-top:14px">Voiceover &amp; Storyboard</div>
           ${beatsHtml}
@@ -1773,6 +1844,40 @@ const UI = {
           <pre style="white-space:pre-wrap;font-family:inherit;font-size:12.5px;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:var(--r-sm);padding:10px 12px;margin-top:6px;max-height:170px;overflow-y:auto;line-height:1.5">${esc(p.caption || '')}</pre>
         </div>
       </div>`, true);
+    if (vids.length && !audio.baked_music) UI.syncScreeningAudio(audio);
+  },
+
+  syncScreeningAudio(audioCfg) {
+    const v = $('#sr-video');
+    const m = $('#sr-music');
+    if (!v || !m) return;
+    const targetVol = Math.max(0.22, Math.min(0.85, ((Number(audioCfg?.audio_volume) || 22) / 100) + 0.14));
+    m.volume = targetVol;
+    m.loop = true;
+    let lastT = 0;
+    const startSync = () => {
+      m.volume = targetVol;
+      m.muted = v.muted;
+      if (Math.abs((m.currentTime || 0) - (v.currentTime || 0)) > 0.35 && m.duration) {
+        try { m.currentTime = v.currentTime % m.duration; } catch {}
+      }
+      m.play().catch(() => {});
+    };
+    v.addEventListener('play', startSync);
+    v.addEventListener('playing', startSync);
+    v.addEventListener('pause', () => { try { m.pause(); } catch {} });
+    v.addEventListener('ended', () => { try { m.pause(); m.currentTime = 0; } catch {} });
+    v.addEventListener('volumechange', () => { m.muted = v.muted; });
+    v.addEventListener('seeked', () => {
+      if (m.duration) try { m.currentTime = v.currentTime % m.duration; } catch {}
+    });
+    v.addEventListener('timeupdate', () => {
+      if (v.currentTime + 0.4 < lastT && m.duration) {
+        try { m.currentTime = v.currentTime % m.duration; } catch {}
+      }
+      lastT = v.currentTime;
+    });
+    if (!v.paused) startSync();
   },
 
   editPost(id) {
@@ -1856,6 +1961,12 @@ const UI = {
     UI.loadView();
   },
 
+  quickAudioSearch(q) {
+    const inp = $('#ig-sound-q');
+    if (inp) inp.value = q;
+    return UI.searchAudio();
+  },
+
   async searchAudio() {
     const q = ($('#ig-sound-q')?.value || '').trim();
     const audio_type = $('#ig-sound-type')?.value || '';
@@ -1901,6 +2012,14 @@ const UI = {
     toast(`Running ${id}…`);
     const r = await act(() => API.post(`/api/jobs/${id}/run`));
     toast(r.ok ? `${id}: ${JSON.stringify(r.result)}` : `${id} failed: ${r.error}`,
+          r.ok ? 'ok' : 'err');
+    await loadCore(); UI.loadView();
+  },
+
+  async syncMongo() {
+    toast('Mirroring SQLite snapshot to MongoDB…');
+    const r = await act(() => API.post('/api/system/mongo-sync'));
+    toast(r.ok ? `MongoDB synced (${r.size_kb || 0} KB)` : `MongoDB sync: ${r.error || 'failed'}`,
           r.ok ? 'ok' : 'err');
     await loadCore(); UI.loadView();
   },

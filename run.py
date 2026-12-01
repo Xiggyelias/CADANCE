@@ -423,10 +423,23 @@ def cmd_status() -> int:
 
     from cadence import persistence as _pers
     _ps = _pers.status()
+
+    # Asked of the kernel, so it answers on the first boot — before anything
+    # has been lost. The marker below can only speak in hindsight.
+    _mount = _ps.get("mount") or {}
+    if _mount.get("state") == "ephemeral":
+        line(False, "data directory", "ON THE CONTAINER — lost on next deploy")
+        blockers.append(_mount["message"])
+    elif _mount.get("state") == "mounted":
+        line(True, "data directory", _mount["message"])
+    else:
+        line(None, "data directory", _mount.get("message") or _ps["data_dir"])
+
     line(_ps["persistent"], "data survives restarts",
          f"{_ps['boots']} boot(s) seen in {_ps['data_dir']}" if _ps["persistent"]
          else "UNPROVEN — only one boot recorded, or the marker was lost")
-    if not _ps["persistent"] and _ps["boots"] <= 1:
+    if (not _ps["persistent"] and _ps["boots"] <= 1
+            and _mount.get("state") != "ephemeral"):
         warnings.append(
             "Persistence is unproven: restart the container once and re-run "
             "this. If 'boots' does not increase, /app/data is NOT on a "

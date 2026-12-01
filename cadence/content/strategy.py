@@ -36,6 +36,7 @@ from ..db import ex, jdump, jload, log_event, now, q, q1
 from ..instagram import ratelimit
 from . import atomizer, captions, hashtags, story
 from . import hooks as psych_hooks
+from . import virality
 from .brand import HOOK_STYLES, Brand
 
 FORMATS = ("reel", "carousel", "image", "story")
@@ -716,6 +717,15 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     fmt = arm["format"]
     hook_style = arm["hook_style"]
 
+    # A serial hook is only honest inside a real run, so the episode is
+    # claimed up front: if no run is open and none can be started, the style
+    # falls back rather than announcing a part 1 that never gets a part 2.
+    series: dict[str, Any] | None = None
+    if hook_style == "serial":
+        series = claim_episode(account_id, topic)
+        if not series:
+            hook_style = "open_loop"
+
     seen_fps, seen_titles, recent_arts, seen_shingles = _seen_fingerprints(account_id)
     used_ids: set[int] = set()
     excl_hooks: set[int] = set()
@@ -787,7 +797,8 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             # from the article, which is informative but not built for the
             # three-second gate.
             _apply_psych_hook(slides, hook_style, actual_topic,
-                              len(body_atoms), avoid=_recent_cover_lines(account_id))
+                              len(body_atoms), avoid=_recent_cover_lines(account_id),
+                              series=series)
         else:
             # A psychological style replaces the cover line with one built to
             # survive three seconds; the article's own headline drops to the
@@ -800,7 +811,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                 built = psych_hooks.build(
                     hook_style, topic=actual_topic,
                     subject=hook_atom["text"], n_points=max(2, len(body_atoms)),
-                    avoid=_recent_cover_lines(account_id),
+                    avoid=_recent_cover_lines(account_id), series=series,
                 )
                 if built and psych_hooks.first_frame_ok(built)[0]:
                     cover_text = built
@@ -889,7 +900,31 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         seed=random.randint(0, 10**6),
     )
 
+    # The one line that turns a view into a follow. Placed after the caption
+    # body and before the tags, where the reader has already decided they want
+    # the next one — asking before that is asking a stranger.
+    tail = series_tail(series)
+    if tail:
+        copy["caption"] = f"{copy['caption'].rstrip()}\n\n{tail}"
+
     is_trial = should_trial(account_id, arm, fmt)
+
+    # Judge the post before it takes a slot. On an account posting several
+    # times a day this is not housekeeping: Instagram learns what to expect
+    # from an account out of what it shows, so a weak post costs reach on the
+    # next one too. Repair first, and only refuse what cannot be repaired.
+    pred = _grade_and_repair(
+        slides, caption=copy["caption"], hook_style=hook_style, topic=topic,
+        fmt=fmt, cta_keyword=keyword, series=series, account_id=account_id,
+    )
+    if pred.score < _floor(account_id):
+        w = pred.weakest
+        log_event(
+            f"held back a {fmt} on {topic} — {virality.verdict(pred)}",
+            level="warn", scope="strategy", account_id=account_id,
+        )
+        atomizer.mark_used(sorted(used_ids))
+        return None
 
     try:
         post_id = ex(
@@ -904,6 +939,11 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                 scheduled_at, now(), 1 if is_trial else 0, fp,
             ),
         )
+        ex("""UPDATE posts SET virality_json=?, virality_score=?,
+                  series_id=?, series_episode=? WHERE id=?""",
+           (jdump(pred.to_json()), pred.score,
+            (series or {}).get("id"), (series or {}).get("episode") or 0,
+            post_id))
     except sqlite3.IntegrityError:
         # The unique index caught a story the in-Python check missed — two
         # planner passes racing, or a recycle landing on the same fingerprint.
@@ -938,9 +978,133 @@ def _recent_cover_lines(account_id: int, limit: int = 60) -> set[str]:
     return out
 
 
+# Named runs, by topic. The name has to sound like something with a beginning
+# and an end, because that is what makes episode 2 worth waiting for.
+SERIES_NAMES: dict[str, tuple[str, ...]] = {
+    "skincare": ("The Barrier Rebuild", "Clear Skin, Slowly"),
+    "weight_loss": ("The Plateau Files", "Six Weeks, Honestly"),
+    "nutrition": ("The 3pm Fix", "Eat Like You Mean It"),
+    "fitness": ("Four Weeks In", "The Consistency Problem"),
+    "energy": ("The Tired Diaries", "Why You Wake Up Tired"),
+    "wellbeing": ("The Wednesday Problem",),
+    "general": ("The Small Things",),
+}
+SERIES_LENGTH = 5
+
+
+def claim_episode(account_id: int, topic: str) -> dict[str, Any] | None:
+    """Take the next episode of an open run, starting one if none is open.
+
+    The episode number lives in the database rather than being counted from
+    the posts table, because a series that restarts at 1 after a redeploy is
+    worse than one that never existed: it tells the audience the run they
+    followed for was not real.
+    """
+    row = q1(
+        """SELECT * FROM series WHERE account_id=? AND topic=? AND active=1
+           ORDER BY id LIMIT 1""", (account_id, topic))
+
+    if not row:
+        pool = SERIES_NAMES.get(topic) or SERIES_NAMES["general"]
+        taken = {str(r["name"]) for r in
+                 q("SELECT name FROM series WHERE account_id=?", (account_id,))}
+        name = next((n for n in pool if n not in taken), "")
+        if not name:
+            return None          # every run for this topic has already aired
+        sid = ex("""INSERT INTO series(account_id,name,topic,episodes,
+                        next_episode,active,created_at) VALUES(?,?,?,?,1,1,?)""",
+                 (account_id, name, topic, SERIES_LENGTH, now()))
+        row = q1("SELECT * FROM series WHERE id=?", (sid,))
+        if not row:
+            return None
+
+    episode = int(row["next_episode"])
+    episodes = int(row["episodes"])
+    if episode > episodes:
+        ex("UPDATE series SET active=0 WHERE id=?", (row["id"],))
+        return None
+
+    ex("UPDATE series SET next_episode=next_episode+1, active=? WHERE id=?",
+       (0 if episode >= episodes else 1, row["id"]))
+    return {"id": int(row["id"]), "name": str(row["name"]),
+            "episode": episode, "episodes": episodes}
+
+
+def series_tail(series: dict[str, Any] | None) -> str:
+    """The line that converts a view into a follow.
+
+    Said plainly and only once. "Follow for part 4" works because it names
+    something specific that does not exist yet; "follow for more" does not.
+    """
+    if not series:
+        return ""
+    ep, total = int(series["episode"]), int(series["episodes"])
+    if ep >= total:
+        return f"That's {series['name']} — all {total} parts are on the profile."
+    return (f"{series['name']}, part {ep} of {total}. "
+            f"Follow so part {ep + 1} finds you.")
+
+
+def _floor(account_id: int) -> int:
+    """The score below which a post is not worth a slot.
+
+    Deliberately not a constant. An account with nothing published has no
+    evidence and a thin library, so a high bar would simply starve it; one
+    that is established can afford to be choosy. The bar rises as the library
+    and the evidence do.
+    """
+    row = q1("SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='published'",
+             (account_id,))
+    published = int(row["n"]) if row else 0
+    if published < 15:
+        return 40          # get moving; the bandit has nothing to say yet
+    if published < 60:
+        return 50
+    return 58
+
+
+def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
+                      hook_style: str, topic: str, fmt: str,
+                      cta_keyword: str, series: Any = None,
+                      account_id: int | None = None) -> "virality.Prediction":
+    """Score the post, fix what is mechanically fixable, score again.
+
+    Only one repair is attempted, and only the one that can be made without
+    inventing content: a hook that promises the best point comes last, over a
+    body where it does not. That is a real defect — the post breaks its own
+    promise — and the fix is a reordering, not a rewrite. Everything else the
+    predictor finds is reported rather than papered over, because changing it
+    would mean writing claims the article does not support.
+    """
+    pred = virality.predict(
+        slides, caption=caption, hook_style=hook_style, topic=topic, fmt=fmt,
+        cta_keyword=cta_keyword, series=series, account_id=account_id,
+    )
+
+    broken_promise = any("best point is last" in w.issue for w in pred.weaknesses)
+    if broken_promise and len(slides) > 2:
+        body = slides[1:]
+        # "Strongest" here means most concrete: a number beats a length.
+        def weight(s):
+            txt = str(s.get("body") or s.get("text") or "")
+            return len(txt.split()) + 6 * bool(re.search(r"\d", txt))
+
+        best = max(range(len(body)), key=lambda i: weight(body[i]))
+        if best != len(body) - 1:
+            body.append(body.pop(best))
+            slides[1:] = body
+            pred = virality.predict(
+                slides, caption=caption, hook_style=hook_style, topic=topic,
+                fmt=fmt, cta_keyword=cta_keyword, series=series,
+                account_id=account_id,
+            )
+    return pred
+
+
 def _apply_psych_hook(slides: list[dict[str, Any]], hook_style: str,
                       topic: str, n_points: int,
-                      avoid: set[str] | None = None) -> None:
+                      avoid: set[str] | None = None,
+                      series: dict[str, Any] | None = None) -> None:
     """Swap a reel's cover line for a psychologically-built one, in place.
 
     The line the story writer produced is not discarded — it moves to the
@@ -956,7 +1120,7 @@ def _apply_psych_hook(slides: list[dict[str, Any]], hook_style: str,
 
     built = psych_hooks.build(
         hook_style, topic=topic, subject=str(cover.get("text") or ""),
-        n_points=max(2, n_points), avoid=avoid,
+        n_points=max(2, n_points), avoid=avoid, series=series,
     )
     if not built or not psych_hooks.first_frame_ok(built)[0]:
         return

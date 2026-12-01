@@ -68,7 +68,10 @@ def run(force: bool = False) -> dict[str, object]:
     removed = prune()
     size_kb = gz.stat().st_size // 1024
     log_event(f"backup written: {gz.name} ({size_kb} KB)", scope="backup")
-    return {"ok": True, "file": str(gz), "size_kb": size_kb, "pruned": removed}
+    from . import mongo_sync
+
+    mongo = mongo_sync.push_snapshot(gz_path=gz, reason="backup", force=force)
+    return {"ok": True, "file": str(gz), "size_kb": size_kb, "pruned": removed, "mongo": mongo}
 
 
 def prune(keep: int = KEEP) -> int:

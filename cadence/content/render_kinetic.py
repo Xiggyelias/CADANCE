@@ -41,10 +41,10 @@ FPS = 30
 
 # Entrance occupies the first beat of a slide; exit the last. The hold between
 # them is where the viewer actually reads, so it gets the remainder.
-ENTER_S = 0.62
-EXIT_S = 0.34
-WORD_STAGGER_S = 0.055      # delay between consecutive words arriving
-WORD_RISE_PX = 26           # how far a word travels on its way in
+ENTER_S = 0.42
+EXIT_S = 0.24
+WORD_STAGGER_S = 0.042      # delay between consecutive words arriving
+WORD_RISE_PX = 24           # how far a word travels on its way in
 
 
 # ── easing ──────────────────────────────────────────────────────────────────
@@ -219,6 +219,9 @@ class Slide:
             scrim=(10, 13, 18), scrim_alpha=0.58,
         )
         if photo_bg is not None:
+            pad = 48
+            self._pan_pad = pad
+            self._pan_bg = photo_bg.resize((size[0] + pad * 2, size[1] + pad * 2), Image.Resampling.BILINEAR)
             self.bg = photo_bg
             self.pal = _dc_replace(
                 pal,
@@ -231,6 +234,8 @@ class Slide:
             self.ink = self.pal.ink
             self.soft = self.pal.ink_soft
         else:
+            self._pan_pad = 0
+            self._pan_bg = None
             self.bg = make_canvas(size, pal, variant)
             self.pal = pal
             self.ink = pal.accent_ink if self.kind == "quote" else pal.ink
@@ -286,7 +291,18 @@ class Slide:
     def frame(self, t: float) -> Image.Image:
         """Render this slide at local time t."""
         w, h = self.size
-        img = self.bg.copy()
+        if self._pan_bg is not None and self._pan_pad > 0:
+            prog = seg(t, 0.0, max(0.5, self.duration))
+            pad = self._pan_pad
+            if self.deck_index % 2 == 0:
+                dx = int(pad * (0.2 + 0.65 * prog))
+                dy = int(pad * (0.25 + 0.55 * prog))
+            else:
+                dx = int(pad * (0.85 - 0.65 * prog))
+                dy = int(pad * (0.80 - 0.55 * prog))
+            img = self._pan_bg.crop((dx, dy, dx + w, dy + h))
+        else:
+            img = self.bg.copy()
         draw = ImageDraw.Draw(img)
         pal = self.pal
 
@@ -336,9 +352,21 @@ class Slide:
                 accent_rule(draw, MARGIN, oy(self.y0) + 8, pal,
                             w=int(96 * p))
 
-        # headline, word by word
-        _draw_words(img, draw, self.words, self.font, self.ink,
-                    t, start=0.10)
+        # Headline, word by word.
+        #
+        # The FIRST scene starts at zero and on a tighter stagger. A 0.10s lead
+        # looks like breathing room in an editor and is a blank first frame on
+        # a phone: the viewer's glance lands before any word exists, and the
+        # measured cost is a hook that reads as empty. Later scenes keep the
+        # lead, because by then the viewer has already stayed and the pause is
+        # doing rhythm rather than costing the opening.
+        opening = self.deck_index == 0
+        # On the opening slide, give frame 0 a 0.16s head start so words are already
+        # crisp and in mid-motion on the exact first frame a viewer scrolls past.
+        word_t = (t + 0.16) if opening else t
+        _draw_words(img, draw, self.words, self.font, self.ink, word_t,
+                    stagger=0.028 if opening else WORD_STAGGER_S,
+                    start=0.0 if opening else 0.08)
         if lift or drift:
             # Re-render the moved block cleanly when the group is in motion.
             pass
@@ -432,6 +460,8 @@ def render_frames(slides: list[dict[str, Any]], brand: Brand, topic: str,
             img.close()
             n += 1
         s.bg.close()
+        if getattr(s, "_pan_bg", None) is not None:
+            s._pan_bg.close()
 
     # Cross-dissolve the final frames seamlessly into frame 0 in Pillow so ffmpeg
     # encodes a straight linear image sequence with zero complex filtergraphs.

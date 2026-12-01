@@ -275,26 +275,26 @@ def _story_beats_from_atoms(
     tip_raw = _pick_concise(tips, arc["shift"], max_words=11)
 
     openers = (
-        f"Look closely at {clean_title.lower()}. [pause] Everything convinces you the usual routine should feel effortless.",
-        f"At first, you trust the surface story. [pause] Everyone repeats the same advice about {clean_title.lower()} — without seeing what breaks.",
-        f"Picture following every rule by the book. [pause] Then one hidden habit around {trap_raw.lower()} shifts everything quietly.",
-        f"Everything looks completely healthy from the outside. [pause] Yet beneath {clean_title.lower()}, a quiet trap steals your energy.",
-        f"You keep telling yourself tomorrow will feel easier. [pause] Right inside {clean_title.lower()} sits the real reason things drag.",
-        f"Most routines look balanced on day one. [pause] What quietly unravels them hides around {clean_title.lower()}.",
+        f"You trust {clean_title.lower()} at first glance. [pause] Then one habit undoes all of it.",
+        f"Everyone repeats the same advice on {clean_title.lower()}. [pause] Almost no one sees what breaks.",
+        f"Following every rule by the book? [pause] Watch how {trap_raw.lower()} flips your result.",
+        f"Everything looks healthy from outside {clean_title.lower()}. [pause] Inside, a quiet trap steals your energy.",
+        f"Still waiting for {clean_title.lower()} to feel easier? [pause] One hidden detail causes the drag.",
+        f"Look closely at {clean_title.lower()}. [pause] What slows you down hides in plain sight.",
     )
     twists = (
-        f"On paper nothing seems wrong. [pause] Yet hours later, {trap_raw.lower()} leaves you wondering what drained the day.",
-        f"Here is the unseen crack. [pause] Because of {trap_raw.lower()}, effort gets spent without moving the needle.",
-        f"Notice what happens underneath. [pause] Once {trap_raw.lower()} slips in unnoticed, the whole rhythm loses steadiness.",
-        f"Look one layer deeper. [pause] Every time {trap_raw.lower()} repeats, your baseline resets quietly back to zero.",
-        f"What feels harmless in the moment has a cost. [pause] Hours later, {trap_raw.lower()} catches up when discipline runs thin.",
+        f"On paper nothing seems wrong. [pause] Hours later, {trap_raw.lower()} drains the day flat.",
+        f"Here is the unseen crack. [pause] {trap_raw.capitalize()} spends discipline without moving the needle.",
+        f"Look one layer deeper. [pause] Every repeat of {trap_raw.lower()} resets progress to zero.",
+        f"Notice the real pattern. [pause] {trap_raw.capitalize()} hits hardest right when focus fades.",
+        f"It feels harmless in the moment. [pause] Hours later, {trap_raw.lower()} collects the bill.",
     )
     shifts = (
-        f"You never needed extremes. [pause] Once you make one quiet shift — {tip_raw.lower()} — everything begins to hold naturally.",
-        f"Keep the whole plan surprisingly light. [pause] Simply anchor {tip_raw.lower()} and let momentum return on its own.",
-        f"The calmer alternative takes almost no friction. [pause] Start with {tip_raw.lower()} and watch the slump disappear.",
-        f"Real balance stops fighting your clock. [pause] Put {tip_raw.lower()} first once, and the rest of the day follows.",
-        f"Relief lives in the smallest adjustment. [pause] Swap in {tip_raw.lower()} cleanly — no strict rules required.",
+        f"Skip the extremes. [pause] Swap in {tip_raw.lower()} and watch focus hold.",
+        f"Keep your plan light. [pause] Anchor {tip_raw.lower()} and let momentum return.",
+        f"Take the zero-friction route. [pause] Lead with {tip_raw.lower()} — no strict rules needed.",
+        f"Stop fighting your clock. [pause] Put {tip_raw.lower()} first once, and feel the lift.",
+        f"Relief starts small. [pause] Use {tip_raw.lower()} cleanly and carry steady energy.",
     )
     vo_m = openers[seed % len(openers)]
     vo_t = twists[(seed * 3 + 1) % len(twists)]
@@ -329,10 +329,10 @@ def craft_reel_story(
                 "Open by creating an ILLUSION the listener recognizes ('Look closely at...', 'Picture...') — pull them in psychologically rather than lecturing.\n"
                 "Place `[pause]` ONLY between Sentence 1 and Sentence 2 at a natural period/dash break (never split a noun phrase mid-sentence).\n"
                 "Keep language warm, observational, evocative — never cheesy guru clickbait.\n"
-                "Return strict JSON list of 3 beat objects:\n"
-                '[{"chapter":"THE ILLUSION","headline":"<=6 words","sub":"<=9 words","voiceover":"<=18 immersive words with [pause]"},'
-                '{"chapter":"THE CRACK","headline":"<=6 words","sub":"<=9 words","voiceover":"<=20 immersive words with [pause] before turn"},'
-                '{"chapter":"THE RELEASE","headline":"<=6 words","sub":"<=9 words","voiceover":"<=18 immersive words with [pause]"}]\n\n'
+                "Return strict JSON list of 3 beat objects (punchy, high-retention pacing, total script under 42 words):\n"
+                '[{"chapter":"THE ILLUSION","headline":"<=5 words","sub":"<=7 words","voiceover":"<=12 crisp words with [pause]"},'
+                '{"chapter":"THE CRACK","headline":"<=5 words","sub":"<=7 words","voiceover":"<=13 crisp words with [pause] before turn"},'
+                '{"chapter":"THE RELEASE","headline":"<=5 words","sub":"<=7 words","voiceover":"<=12 crisp words with [pause]"}]\n\n'
                 f"Article: {article_title}\nExcerpt: {article_excerpt[:240]}\nFacts:\n{facts}\nBook: {prod_name}"
             )
             beats = llm.complete_json(prompt, max_tokens=900)

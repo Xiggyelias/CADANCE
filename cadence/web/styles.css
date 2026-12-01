@@ -462,6 +462,9 @@ select { cursor: pointer; }
   color: var(--gold); font-size: 12.5px; line-height: 1.55; margin-bottom: 16px;
 }
 .banner.danger { background: var(--danger-dim); border-color: rgba(232,121,94,.26); color: var(--danger); }
+/* Not wrong yet, but unproven — the state where the answer is "redeploy once
+   and look again", which should not read as either success or failure. */
+.banner.wait   { background: var(--gold-dim);   border-color: rgba(226,177,118,.26); color: var(--gold); }
 .banner b { font-weight: 650; }
 .banner ul { margin: 6px 0 0 16px; }
 .banner li { margin-bottom: 3px; }

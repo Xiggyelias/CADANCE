@@ -43,6 +43,7 @@ import hashlib
 import json
 import pathlib
 import random
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -65,16 +66,35 @@ TRENDING_DEAD_H = 24 * 10
 # must not pretend otherwise.
 CATALOGUE_RANK = 500
 
-# Search terms used to pull a usable pool out of the catalogue. Ordered by how
-# well they suit calm, text-led wellness content.
+# Search terms used to pull a high-retention, viral-ready pool out of Instagram's
+# catalogue — combining modern Afrobeat / Amapiano / Noma grooves with calm beds.
+GENRE_QUERIES: tuple[str, ...] = (
+    "afrobeat",
+    "afrobeats",
+    "amapiano",
+    "noma",
+    "afro chill",
+    "afropop",
+)
+
 MOOD_QUERIES: dict[str, tuple[str, ...]] = {
-    "skincare":    ("calm instrumental", "soft piano", "ambient chill"),
-    "weight_loss": ("uplifting instrumental", "motivational calm", "light beat"),
-    "nutrition":   ("warm acoustic", "kitchen vibes instrumental", "soft groove"),
-    "fitness":     ("energetic instrumental", "workout beat", "driving rhythm"),
-    "energy":      ("gentle morning", "soft ambient", "calm piano"),
-    "wellbeing":   ("peaceful ambient", "soft instrumental", "calm acoustic"),
-    "general":     ("calm instrumental", "soft background", "ambient"),
+    "skincare":    ("afro chill", "lofi chill", "calm instrumental", "soft piano"),
+    "weight_loss": ("afrobeat", "amapiano", "uplifting instrumental", "light beat"),
+    "nutrition":   ("afrobeats", "warm acoustic", "afro groove", "kitchen vibes instrumental"),
+    "fitness":     ("afrobeat", "amapiano", "noma", "workout beat", "energetic instrumental"),
+    "energy":      ("amapiano", "afrobeat", "afro chill", "gentle morning"),
+    "wellbeing":   ("afro chill", "peaceful ambient", "warm acoustic", "calm instrumental"),
+    "general":     ("afrobeat", "amapiano", "noma", "uplifting instrumental"),
+}
+
+TOPIC_VIBE_HINTS: dict[str, tuple[str, ...]] = {
+    "fitness":     ("afrobeat", "amapiano", "noma", "workout", "beat", "energetic", "drive", "pulse", "afro"),
+    "weight_loss": ("afrobeat", "amapiano", "noma", "uplifting", "beat", "groove", "afro", "motivation"),
+    "energy":      ("amapiano", "afrobeat", "afro", "noma", "morning", "bounce", "groove", "uplifting"),
+    "nutrition":   ("afrobeats", "afrobeat", "afro", "groove", "warm", "acoustic", "kitchen", "chill"),
+    "skincare":    ("afro chill", "chill", "lofi", "soft", "piano", "ambient", "warm"),
+    "wellbeing":   ("afro chill", "chill", "peaceful", "acoustic", "warm", "ambient", "calm"),
+    "general":     ("afrobeat", "amapiano", "noma", "afro", "groove", "uplifting", "chill"),
 }
 
 
@@ -130,6 +150,55 @@ def _live_mode() -> bool:
         return False
 
 
+def _upsert_track(
+    account_id: int,
+    t: Any,
+    rank: int,
+    ts: int,
+    *,
+    trending: bool,
+    tag: str = "",
+) -> bool:
+    """Upsert one Instagram audio track, keeping current rank & merged genre tags."""
+    try:
+        clean_tag = re.sub(r"[^a-z0-9_]+", "_", tag.lower()).strip("_") if tag else ""
+        existing = q1(
+            "SELECT tags FROM audio_tracks WHERE account_id=? AND audio_id=?",
+            (account_id, t.audio_id),
+        )
+        old_raw = existing["tags"] if (existing and "tags" in existing.keys()) else ""
+        old_tags = [x for x in str(old_raw or "").split(",") if x]
+        if clean_tag and clean_tag not in old_tags:
+            old_tags.append(clean_tag)
+        merged_tags = ",".join(old_tags[-8:])
+        ex(
+            """INSERT INTO audio_tracks(account_id,audio_id,audio_type,title,
+                   artist,duration_ms,is_ads_eligible,download_url,trending_rank,
+                   last_trending_at,peak_rank,discovered_at,fetched_at,tags)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(account_id,audio_id) DO UPDATE SET
+                   title=excluded.title,
+                   artist=excluded.artist,
+                   duration_ms=excluded.duration_ms,
+                   download_url=COALESCE(NULLIF(excluded.download_url, ''), audio_tracks.download_url),
+                   trending_rank=excluded.trending_rank,
+                   last_trending_at=MAX(audio_tracks.last_trending_at,
+                                        excluded.last_trending_at),
+                   peak_rank=MIN(audio_tracks.peak_rank, excluded.peak_rank),
+                   fetched_at=excluded.fetched_at,
+                   tags=excluded.tags""",
+            (
+                account_id, t.audio_id, t.audio_type, t.title, t.artist,
+                t.duration_ms, 1 if t.is_ads_eligible else 0,
+                str(getattr(t, "download_url", "") or ""), rank,
+                ts if trending else 0, rank, ts, ts, merged_tags,
+            ),
+        )
+        return True
+    except Exception:
+        return False
+
+
 def purge_mock_tracks(account_id: int | None = None) -> int:
     """Remove simulated dry-run mock_* tracks before live Meta selection."""
     try:
@@ -177,49 +246,25 @@ def refresh_trending(account: dict[str, Any], adapter, *, force: bool = False) -
     seen: set[str] = set()
     ts = now()
 
-    def store(t, rank: int, trending: bool) -> bool:
-        """Upsert one track.
-
-        `trending_rank` is overwritten with the CURRENT rank every pull — never
-        merged with the best it ever held. A track that has fallen off the
-        charts must be allowed to fall in our scoring too; `peak_rank` keeps
-        the historical best separately, for display only.
-        """
+    def store(t, rank: int, trending: bool, tag: str = "") -> bool:
+        """Upsert one track; still merges tags if seen under a later genre query."""
         if not is_mock_adapter and str(t.audio_id).startswith("mock_"):
             return False
-        if t.audio_id in seen:
-            return False
+        already = t.audio_id in seen
         seen.add(t.audio_id)
-        try:
-            ex(
-                """INSERT INTO audio_tracks(account_id,audio_id,audio_type,title,
-                       artist,duration_ms,is_ads_eligible,download_url,trending_rank,
-                       last_trending_at,peak_rank,discovered_at,fetched_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(account_id,audio_id) DO UPDATE SET
-                       title=excluded.title,
-                       artist=excluded.artist,
-                       duration_ms=excluded.duration_ms,
-                       download_url=excluded.download_url,
-                       trending_rank=excluded.trending_rank,
-                       last_trending_at=MAX(audio_tracks.last_trending_at,
-                                            excluded.last_trending_at),
-                       peak_rank=MIN(audio_tracks.peak_rank, excluded.peak_rank),
-                       fetched_at=excluded.fetched_at""",
-                (account_id, t.audio_id, t.audio_type, t.title, t.artist,
-                 t.duration_ms, 1 if t.is_ads_eligible else 0,
-                 str(getattr(t, "download_url", "") or ""), rank,
-                 ts if trending else 0, rank, ts, ts),
-            )
-            return True
-        except Exception:
+        if already:
+            if tag:
+                # Merge the newly discovered genre/topic tag without overwriting trending rank.
+                clean_tag = re.sub(r"[^a-z0-9_]+", "_", tag.lower()).strip("_")
+                row = q1("SELECT tags FROM audio_tracks WHERE account_id=? AND audio_id=?", (account_id, t.audio_id))
+                old = [x for x in str(row["tags"] if row and "tags" in row.keys() else "").split(",") if x]
+                if clean_tag and clean_tag not in old:
+                    ex("UPDATE audio_tracks SET tags=? WHERE account_id=? AND audio_id=?",
+                       (",".join((old + [clean_tag])[-8:]), account_id, t.audio_id))
             return False
+        return _upsert_track(account_id, t, rank, ts, trending=trending, tag=tag)
 
     # ── 1. What is actually trending ────────────────────────────────────────
-    # An unqueried call returns trending by default. Both types matter:
-    # `music` is the licensed catalogue, `original_sound` is audio lifted from
-    # other creators' Reels — which is where a lot of Instagram virality
-    # actually starts, and which the previous version ignored entirely.
     for audio_type in ("music", "original_sound"):
         try:
             tracks = search("", audio_type=audio_type, limit=30)
@@ -228,20 +273,30 @@ def refresh_trending(account: dict[str, Any], adapter, *, force: bool = False) -
                       level="warn", scope="audio")
             continue
         for rank, t in enumerate(tracks):
-            if store(t, rank, trending=True):
+            if store(t, rank, trending=True, tag="trending"):
                 stored += 1
 
-    # ── 2. Catalogue fill, so every topic has something on-brand ────────────
-    # These are relevance-ranked, not trending, and are scored as such.
-    for offset, (topic, terms) in enumerate(MOOD_QUERIES.items()):
+    # ── 2. Genre & topic catalogue fill (Afrobeat, Amapiano, Noma, moods) ───
+    # Deduplicate search queries while tagging each matched topic & vibe.
+    queries: list[tuple[str, str]] = [(gq, gq) for gq in GENRE_QUERIES]
+    for topic, terms in MOOD_QUERIES.items():
         if topic == "general":
             continue
+        for term in terms[:2]:
+            queries.append((term, f"{topic}_{term}"))
+
+    queried_terms: set[str] = set()
+    for offset, (term, tag) in enumerate(queries):
+        norm = term.strip().lower()
+        if not norm or norm in queried_terms:
+            continue
+        queried_terms.add(norm)
         try:
-            tracks = search(terms[0], audio_type="music", limit=10)
+            tracks = search(term, audio_type="music", limit=10)
         except Exception:
             continue
         for i, t in enumerate(tracks):
-            if store(t, CATALOGUE_RANK + offset * 10 + i, trending=False):
+            if store(t, CATALOGUE_RANK + offset * 10 + i, trending=False, tag=tag):
                 stored += 1
 
     # Tracks absent from this pull keep their old last_trending_at, so the
@@ -280,18 +335,29 @@ def _position_score(rank: int) -> float:
 W_VIRAL, W_PERFORMANCE, W_NOVELTY = 0.50, 0.32, 0.18
 
 
-def score_track(row: dict[str, Any], *, duration_s: float = 0.0) -> float:
+def _topic_fit(row: dict[str, Any], topic: str) -> float:
+    """Measure how well a track's genre tags / title fit the Reel's topic."""
+    hints = TOPIC_VIBE_HINTS.get(topic, TOPIC_VIBE_HINTS["general"])
+    blob = " ".join((
+        str(row.get("tags") or ""),
+        str(row.get("title") or ""),
+        str(row.get("artist") or ""),
+    )).lower()
+    if not blob.strip():
+        return 0.0
+    hits = sum(1 for h in hints if h.replace(" ", "_") in blob or h in blob)
+    if hits:
+        return min(1.0, 0.45 + 0.25 * hits)
+    return 0.15 if topic.lower() in blob else 0.0
+
+
+def score_track(
+    row: dict[str, Any], *, duration_s: float = 0.0, topic: str = "general"
+) -> float:
     """Score one cached track for use on the next Reel.
 
-    Three terms:
-
-    * **viral** — freshness decay × chart position. A sound last seen trending
-      an hour ago at rank 2 scores near 1; one that was rank 2 a fortnight ago
-      scores ~0. This is what the old version got wrong.
-    * **performance** — a Thompson draw from this track's own Beta posterior,
-      so exploration stays proportional to uncertainty instead of the first
-      decent track winning permanently.
-    * **novelty** — decays with use, so a feed never becomes one sound.
+    Balances viral velocity, historical performance, novelty, and topic/genre fit
+    (e.g. Afrobeat / Amapiano / Noma grooves vs calm skincare beds).
     """
     viral = trending_freshness(row.get("last_trending_at", 0)) * _position_score(
         int(row.get("trending_rank", CATALOGUE_RANK))
@@ -304,8 +370,9 @@ def score_track(row: dict[str, Any], *, duration_s: float = 0.0) -> float:
     )
 
     novelty = 1.0 / (1.0 + float(row.get("used_count") or 0))
+    fit = _topic_fit(row, topic)
 
-    score = W_VIRAL * viral + W_PERFORMANCE * performance + W_NOVELTY * novelty
+    score = W_VIRAL * viral + W_PERFORMANCE * performance + W_NOVELTY * novelty + 0.16 * fit
 
     # Length fit. Instagram loops a short track under a longer Reel and the
     # seam is audible, so a track that cannot cover the Reel is penalised —
@@ -365,7 +432,7 @@ def pick_instagram_audio(
     if not rows:
         return None
 
-    best = max(rows, key=lambda r: score_track(r, duration_s=min_duration_s))
+    best = max(rows, key=lambda r: score_track(r, duration_s=min_duration_s, topic=topic))
     return AudioChoice(
         source="ig_audio",
         audio_id=best["audio_id"],
@@ -664,6 +731,14 @@ def choose(
             log_event(f"trending refresh skipped: {exc}", level="warn", scope="audio")
         choice = pick_instagram_audio(account_id, topic=topic,
                                       min_duration_s=duration_s)
+        if choice is None:
+            for q_term in (*MOOD_QUERIES.get(topic, ())[:2], "afrobeat", "amapiano", "noma"):
+                try:
+                    search_viral_zone(account_id, adapter, query=q_term, audio_type="music", limit=8)
+                except Exception:
+                    continue
+            choice = pick_instagram_audio(account_id, topic=topic,
+                                          min_duration_s=duration_s)
         if choice:
             return _duck(choice, has_voiceover)
 
@@ -744,27 +819,14 @@ def search_viral_zone(
             for rank, t in enumerate(found):
                 if not is_mock_adapter and str(t.audio_id).startswith("mock_"):
                     continue
-                try:
-                    ex(
-                        """INSERT INTO audio_tracks(account_id,audio_id,audio_type,title,
-                               artist,duration_ms,is_ads_eligible,download_url,trending_rank,
-                               last_trending_at,peak_rank,discovered_at,fetched_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(account_id,audio_id) DO UPDATE SET
-                               title=excluded.title, artist=excluded.artist,
-                               duration_ms=excluded.duration_ms,
-                               download_url=excluded.download_url,
-                               fetched_at=excluded.fetched_at""",
-                        (
-                            account_id, t.audio_id, t.audio_type, t.title, t.artist,
-                            t.duration_ms, 1 if t.is_ads_eligible else 0,
-                            str(getattr(t, "download_url", "") or ""),
-                            rank if not q_clean else CATALOGUE_RANK + rank,
-                            ts if not q_clean else 0, rank, ts, ts,
-                        ),
-                    )
-                except Exception:
-                    continue
+                _upsert_track(
+                    account_id,
+                    t,
+                    rank if not q_clean else CATALOGUE_RANK + rank,
+                    ts,
+                    trending=not q_clean,
+                    tag=q_clean or "trending",
+                )
 
     mock_guard = " AND audio_id NOT LIKE 'mock_%'" if _live_mode() else ""
     sql = f"SELECT * FROM audio_tracks WHERE account_id=?{mock_guard}"

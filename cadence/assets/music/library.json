@@ -2,6 +2,16 @@
   "_comment": "Describe every local music file here. See README.md. Cadence refuses any track without a 'licence' field — if you can't say why you may use it, it doesn't get published. Delete the example below once you add real files.",
   "tracks": [
     {
+      "file": "ambient_warm.m4a",
+      "title": "Warm Editorial Groove",
+      "artist": "Cadence Studio",
+      "licence": "Cadence Bundled Original Loop (CC0)",
+      "source": "bundled",
+      "attribution": "",
+      "topics": ["wellbeing", "skincare", "energy", "nutrition", "fitness", "weight_loss", "general"],
+      "volume": 38
+    },
+    {
       "file": "example-replace-me.mp3",
       "title": "Example Track",
       "artist": "Example Artist",

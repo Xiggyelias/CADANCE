@@ -95,6 +95,10 @@ HOOK_STYLES = (
     "question", "mistake", "myth", "number", "plain", "contrast",
     "open_loop", "cost_reveal", "pattern_break", "identity",
     "specificity", "false_belief", "time_anchor",
+    # Watch-time and return-visit mechanics rather than first-frame ones.
+    # They are arms like the rest: the account decides which of them holds
+    # its own audience, instead of inheriting anyone's guess.
+    "anticipation", "stakes", "serial",
 )
 
 # Vocabulary used to match a product's NAME & DESCRIPTION to a content topic,

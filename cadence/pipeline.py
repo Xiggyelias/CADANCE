@@ -156,6 +156,12 @@ def render_post(post_id: int) -> bool:
                 slides, topic=topic, name=f"reel{post_id}",
             )
 
+            if len(audio.load_local_library()) < 3 and not flags.dry_run():
+                try:
+                    audio.sync_free_viral_tracks()
+                except Exception:
+                    pass
+
             # Decide audio before rendering: when voiceover is active we duck ambient
             # music cleanly underneath (`audio_volume <= 22`, `video_volume = 100`).
             choice = audio.choose(
@@ -188,6 +194,13 @@ def render_post(post_id: int) -> bool:
                 bed_path, bed_title = audio.preview_bed_path(choice, topic=topic)
                 if bed_title and not choice.preview_title:
                     choice.preview_title = bed_title
+            elif choice.preview_url:
+                try:
+                    _p_path, p_title = audio.preview_bed_path(choice, topic=topic)
+                    if p_title and not choice.preview_title:
+                        choice.preview_title = p_title
+                except Exception:
+                    pass
 
             def _attach_reel_audio(mp4_path: str) -> str:
                 if vo_plan.ok and vo_plan.audio_path:
@@ -306,6 +319,7 @@ def render_post(post_id: int) -> bool:
         (jdump(media), gif_path, archetype, status, jdump(choice.to_json()),
          caption, 1 if fmt == "reel" else 0, post_id),
     )
+    _rescore_rendered(post_id, dict(post), slides, caption, media, fmt)
     log_event(
         f"rendered post {post_id} ({fmt}, {len(media)} file(s)"
         + (", gif" if gif_path else "")
@@ -314,6 +328,50 @@ def render_post(post_id: int) -> bool:
         scope="pipeline",
     )
     return True
+
+
+def _rescore_rendered(post_id: int, post: dict[str, Any],
+                      slides: list[dict[str, Any]], caption: str,
+                      media: list[str], fmt: str) -> None:
+    """Re-judge the post now that there is a file to look at.
+
+    The plan-time score could only read the script. Two failures are invisible
+    there and fatal in practice: a cover line that renders pale on a pale
+    backdrop, and a first half-second in which nothing moves. Both are
+    measurable once the MP4 exists, so the score is refreshed rather than left
+    describing a post that no longer only exists as text.
+
+    Never raises and never changes status. A post that is rendered and ready
+    must not be held up because a measurement failed — the number is advice,
+    and the publish path does not depend on it.
+    """
+    if fmt != "reel" or not media:
+        return
+    try:
+        from .content import virality
+
+        pred = virality.predict(
+            slides, caption=caption, hook_style=post.get("hook_style") or "",
+            topic=post.get("topic") or "general", fmt=fmt,
+            cta_keyword=post.get("cta_keyword") or "",
+            series=post.get("series_id"),
+            account_id=int(post["account_id"]),
+            video_path=media[0],
+        )
+        ex("UPDATE posts SET virality_json=?, virality_score=? WHERE id=?",
+           (jdump(pred.to_json()), pred.score, post_id))
+
+        weak = pred.weakest
+        if pred.measured_frames and weak and weak.part == "hook" and weak.cost >= 10:
+            # Worth saying out loud: this is the class of fault that silently
+            # halves reach and never shows up in the script.
+            log_event(
+                f"rendered reel {post_id} scores {pred.score}/100 — {weak.issue}",
+                level="warn", scope="render", post_id=post_id,
+            )
+    except Exception as exc:
+        log_event(f"could not re-score post {post_id}: {exc}",
+                  level="warn", scope="render", post_id=post_id)
 
 
 def _safe_adapter(account: dict[str, Any]):
@@ -629,6 +687,11 @@ def job_recycle() -> dict[str, Any]:
 
 def job_audio() -> dict[str, Any]:
     """Keep the trending-audio cache warm so a render never waits on a search."""
+    try:
+        if len(audio.load_local_library()) < 3 and not flags.dry_run():
+            audio.sync_free_viral_tracks()
+    except Exception:
+        pass
     cached = 0
     for account in active_accounts():
         if not int(account.get("use_trending_audio", 1) or 0):
