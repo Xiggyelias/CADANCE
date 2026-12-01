@@ -50,7 +50,8 @@ META_APP_ID=
 META_APP_SECRET=
 META_WEBHOOK_VERIFY_TOKEN=<any random string you invent>
 
-# Captions. 'offline' needs no key and costs nothing.
+# Source-based captions are the default. Optional AI calls require explicit opt-in.
+CADENCE_AI_ENABLED=false
 CADENCE_LLM_PROVIDER=offline
 ```
 

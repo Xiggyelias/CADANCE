@@ -27,8 +27,9 @@ and posting-window data for analysis. Reels open on a clear viewer question or
 source-backed detail and deliver the promised answer in the same video. The
 carousel test action compares three different reading paths.
 
-**Makes the media.** Supports two rendering modes controlled by
-`CADENCE_RENDER_BACKEND` (`auto` | `hyperframes` | `builtin`):
+**Makes the media.** The lightweight Pillow + ffmpeg renderer is the default.
+HyperFrames is an optional explicit opt-in through `CADENCE_RENDER_BACKEND=hyperframes`
+and a non-off `CADENCE_HYPERFRAMES_MODE`:
 - **Built-in lightweight renderer** (`Pillow` + `ffmpeg` + kinetic word stagger):
   runs on a $5/month, 1 GB VPS (~300 MB peak) with no headless browser required.
 - **HyperFrames cinema renderer** (`story_cinema` HTML/Chromium + neural
@@ -36,10 +37,10 @@ carousel test action compares three different reading paths.
   and animations lock directly to spoken `WordBoundary` pause timestamps, plus
   palette GIFs (`CADENCE_GENERATE_GIF=true`) for blog, DM, and ad placements.
 
-**Writes the caption.** A clear opening, useful source-backed details and at
-most one relevant next step. Calls to save or share are used only when they fit.
-Works with no API key at all; plug in an LLM for more range while the safety
-rules still apply.
+**Writes the caption.** A clear opening, useful source-backed details and one
+next step to the article and guides on the profile link. Rule-based writing is
+the default, with no AI calls or model credits. Optional model writing or
+neural narration requires an explicit `CADENCE_AI_ENABLED=true` setting.
 
 **Adds the music.** Via Instagram's Audio API (shipped June 2026), so trending
 audio is attached by id and mixed by Instagram — legitimate, unlike the
@@ -183,7 +184,8 @@ Everything is in `.env` (see `.env.example`). The ones that matter:
 | `CADENCE_PUBLIC_URL` | Instagram fetches media from here. Must be a real HTTPS domain. |
 | `CADENCE_SECRET_KEY` | Encrypts stored tokens. `openssl rand -hex 32`. |
 | `CADENCE_MAX_RSS_MB` | Memory ceiling. 380 on a 1 GB box. |
-| `CADENCE_LLM_PROVIDER` | `offline` (default, free) / `anthropic` / `openai`. |
+| `CADENCE_AI_ENABLED` | `false` by default; set `true` only to opt into model calls. |
+| `CADENCE_LLM_PROVIDER` | `offline` by default; used only when AI is enabled. |
 
 ---
 

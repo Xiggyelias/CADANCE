@@ -31,7 +31,10 @@ class LLMError(RuntimeError):
 
 def complete(prompt: str, *, system: str = "", max_tokens: int = 900,
              temperature: float = 0.8) -> str:
-    provider = settings().llm_provider.lower()
+    cfg = settings()
+    if not cfg.ai_enabled:
+        return ""
+    provider = cfg.llm_provider.lower()
     try:
         if provider == "anthropic":
             return _anthropic(prompt, system, max_tokens, temperature)
@@ -168,7 +171,10 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
 
 def available() -> bool:
     """Is a real (non-offline) model reachable?"""
-    p = settings().llm_provider.lower()
+    cfg = settings()
+    if not cfg.ai_enabled:
+        return False
+    p = cfg.llm_provider.lower()
     if p == "anthropic":
         return bool(settings().anthropic_api_key)
     if p == "gemini":

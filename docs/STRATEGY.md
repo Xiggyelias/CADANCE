@@ -65,10 +65,18 @@ than 15 posts when the source library lacks enough distinct material or quality
 checks reject weak candidates. Cadence spaces slots through audience active
 hours instead of publishing a burst.
 
+Reels and carousels share duplicate checks across formats. Recent source atoms,
+opening lines and slide text are compared before a post is queued. Publishing
+checks again against recent live and earlier-scheduled posts. When the source
+library cannot support a fresh story, Cadence leaves the slot empty rather than
+repeating one.
+
 ## Safety
 
 Source atoms stay intact in published copy. Cadence does not invent statistics,
-urgency, health outcomes or a dramatic twist. Posts with claims that match a
+urgency, health outcomes or a dramatic twist. Optional AI writing and narration
+are disabled by default; the built-in renderer uses animated type, local photos
+and music. Posts with claims that match a
 review rule stay held until a person checks the source and wording. Replenish
 the source library rather than repeating old ideas when it runs thin.
 

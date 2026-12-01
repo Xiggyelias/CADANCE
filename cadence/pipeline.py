@@ -297,7 +297,9 @@ def _render_post_locked(post_id: int) -> bool:
     archetype = ""
     try:
         if fmt == "carousel":
-            media = render_image.render_carousel(slides, brand, topic)
+            media = render_image.render_carousel(
+                slides, brand, topic, visual_seed=post_id,
+            )
         elif fmt == "image":
             s = slides[0]
             media = [render_image.render_single(
@@ -431,6 +433,7 @@ def _render_post_locked(post_id: int) -> bool:
                         target_duration_s=target,
                         scene_durations=(list(vo_plan.scene_durations) if vo_plan.ok else None),
                         word_events=(list(vo_plan.word_events) if vo_plan.ok else None),
+                        visual_seed=post_id,
                     )
                     if vo_plan.ok:
                         kin_mp4 = _attach_reel_audio(kin_mp4)
@@ -440,7 +443,9 @@ def _render_post_locked(post_id: int) -> bool:
                         f"kinetic render failed, falling back to stills: {exc}",
                         level="warn", scope="render", post_id=post_id,
                     )
-                    frames = render_image.render_reel_frames(slides, brand, topic)
+                    frames = render_image.render_reel_frames(
+                        slides, brand, topic, visual_seed=post_id,
+                    )
                     still_mp4 = render_video.render_reel(
                         frames, texts,
                         audio_path=fallback_aud,
@@ -595,9 +600,17 @@ def publish_post(post_id: int) -> bool:
     account = dict(account)
     account_id = int(account["id"])
 
-    from .content import captions
+    from .content import captions, strategy
     slides = jload(post["slides_json"], [])
     caption = str(post["caption"] or "")
+    duplicate = strategy.recent_duplicate_of(account_id, post_id)
+    if duplicate:
+        duplicate_id = int(duplicate["id"])
+        reason = f"Held as a repeat of post {duplicate_id}; revise the story or skip this copy."
+        ex("UPDATE posts SET status='skipped',review_note=?,error=? WHERE id=?",
+           (reason, reason, post_id))
+        log_event(reason, level="warn", scope="review", account_id=account_id, post_id=post_id)
+        return False
     claim_flags = captions.content_review_flags(_visible_copy_text(slides, caption))
     review_note = str(post["review_note"] or "")
     source_claim_reviewed = (

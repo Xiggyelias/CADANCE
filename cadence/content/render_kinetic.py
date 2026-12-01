@@ -204,7 +204,7 @@ class Slide:
     def __init__(self, spec: dict[str, Any], brand: Brand, pal: Palette,
                  size: tuple[int, int], duration: float, index_in_deck: int,
                  *, topic: str = "general", has_captions: bool = False,
-                 total_slides: int = 4):
+                 total_slides: int = 4, visual_seed: int | str = 0):
         self.spec = spec
         self.brand = brand
         self.size = size
@@ -217,6 +217,7 @@ class Slide:
         photo_bg = scene_backdrop_image(
             topic, size, index=index_in_deck, total_slides=total_slides,
             scrim=(10, 13, 18), scrim_alpha=0.58,
+            visual_seed=visual_seed,
         )
         if photo_bg is not None:
             pad = 48
@@ -417,7 +418,10 @@ class Slide:
         if self._cues:
             _draw_live_caption(img, draw, self.t_start + t, self._cues, pal)
 
-        footer(draw, self.size, self.brand.handle, pal)
+        footer(
+            draw, self.size, self.brand.handle, pal,
+            note=("Full article + guides in profile" if self.kind == "cta" else ""),
+        )
         return img
 
     # Filled in by the composer so each slide knows its place in the deck.
@@ -430,7 +434,8 @@ def render_frames(slides: list[dict[str, Any]], brand: Brand, topic: str,
                   durations: list[float], *, size=STORY,
                   out_dir: pathlib.Path | None = None,
                   word_events: list[dict[str, Any]] | None = None,
-                  loop_tail_s: float = 0.0) -> tuple[pathlib.Path, int, float]:
+                  loop_tail_s: float = 0.0,
+                  visual_seed: int | str = 0) -> tuple[pathlib.Path, int, float]:
     """Write the full frame sequence. Returns (dir, frame_count, total_seconds)."""
     pal = brand.palette_for(topic)
     out = pathlib.Path(out_dir or tempfile.mkdtemp(prefix="cadence-kin-"))
@@ -441,7 +446,9 @@ def render_frames(slides: list[dict[str, Any]], brand: Brand, topic: str,
     built: list[Slide] = []
     elapsed = 0.0
     for i, (spec, dur) in enumerate(zip(slides, durations)):
-        s = Slide(spec, brand, pal, size, dur, i, topic=topic, has_captions=bool(cues), total_slides=len(slides))
+        s = Slide(spec, brand, pal, size, dur, i, topic=topic,
+                  has_captions=bool(cues), total_slides=len(slides),
+                  visual_seed=visual_seed)
         start = elapsed
         s.t_start = start
         s._cues = cues

@@ -850,7 +850,7 @@ def _rendered_titles(topic: str, slides: list[dict[str, Any]]) -> str:
 
 def _story_fingerprint(slides: list[dict[str, Any]], title: str = "",
                        topic: str = "", fmt: str = "") -> str:
-    """Stable SHA-256 fingerprint across format, spoken beats, headline, and visuals."""
+    """Stable format-specific fingerprint; cross-format repeats use text/atom checks."""
     parts = [fmt or "reel", re.sub(r"\W+", " ", title.lower()).strip()]
     for s in slides[:4]:
         txt = (s.get("voiceover") or s.get("text") or "").strip().lower()
@@ -885,18 +885,25 @@ def _is_near_duplicate(
     seen_shingle_sets: list[Any],
     *,
     fmt: str = "reel",
+    cand_atom_ids: set[int] | None = None,
+    seen_atom_sets: list[set[int]] | None = None,
 ) -> tuple[bool, str]:
     fp = _story_fingerprint(slides, cand_title, topic, fmt=fmt)
     t_norm = re.sub(r"\W+", " ", cand_title.lower()).strip()
-    if fp in seen_fps or (t_norm and ((fmt, t_norm) in seen_titles or t_norm in seen_titles)):
+    if fp in seen_fps or (t_norm and t_norm in seen_titles):
         return True, fp
+    atoms = cand_atom_ids or set()
+    if len(atoms) >= 2:
+        for prev_atoms in seen_atom_sets or []:
+            inter = len(atoms & prev_atoms)
+            union = len(atoms | prev_atoms)
+            if inter >= 2 and union and (inter / union) >= 0.75:
+                return True, fp
     sh = _text_shingles(slides, cand_title)
     if len(sh) >= 6:
         for item in seen_shingle_sets:
             if isinstance(item, tuple):
-                prev_fmt, prev = item
-                if prev_fmt != fmt:
-                    continue
+                _prev_fmt, prev = item
             else:
                 prev = item
             if not prev:
@@ -908,12 +915,13 @@ def _is_near_duplicate(
     return False, fp
 
 
-def _seen_fingerprints(account_id: int) -> tuple[set[str], set[tuple[str, str]], set[int], list[tuple[str, set[str]]]]:
-    """Return (story_fps, (format, titles), recent_article_ids, (format, shingle_sets)) used."""
+def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], list[tuple[str, set[str]]], list[set[int]]]:
+    """Return recent fingerprints, titles, articles, shingles, and used atom sets."""
     fps: set[str] = set()
-    titles: set[tuple[str, str]] = set()
+    titles: set[str] = set()
     recent_arts: set[int] = set()
     shingle_sets: list[tuple[str, set[str]]] = []
+    atom_sets: list[set[int]] = []
     art_row = q1(
         """SELECT COUNT(*) n FROM articles a JOIN sources s ON s.id=a.source_id
             WHERE s.account_id=?""",
@@ -923,7 +931,7 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[tuple[str, str]],
     recent_cap = min(45, max(4, art_total // 2)) if art_total else 30
 
     rows = q(
-        """SELECT format, title, topic, article_id, slides_json, story_fp
+        """SELECT format, title, topic, article_id, slides_json, story_fp, atom_ids_json
              FROM posts
             WHERE account_id=? AND status NOT IN ('failed','skipped')
             ORDER BY id DESC LIMIT 420""",
@@ -933,7 +941,13 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[tuple[str, str]],
         rfmt = str(r["format"] or "reel")
         t_norm = re.sub(r"\W+", " ", str(r["title"] or "").lower()).strip()
         if t_norm:
-            titles.add((rfmt, t_norm))
+            titles.add(t_norm)
+        try:
+            used_atoms = {int(value) for value in jload(r["atom_ids_json"], [])}
+        except (TypeError, ValueError):
+            used_atoms = set()
+        if len(used_atoms) >= 2:
+            atom_sets.append(used_atoms)
         sl = jload(r["slides_json"], []) if r["slides_json"] else []
         if r["story_fp"]:
             fps.add(str(r["story_fp"]))
@@ -945,7 +959,57 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[tuple[str, str]],
                 shingle_sets.append((rfmt, sh))
         if r["article_id"] and len(recent_arts) < recent_cap:
             recent_arts.add(int(r["article_id"]))
-    return fps, titles, recent_arts, shingle_sets
+    return fps, titles, recent_arts, shingle_sets, atom_sets
+
+
+def recent_duplicate_of(account_id: int, post_id: int) -> dict[str, Any] | None:
+    """Find a recent live or earlier-scheduled post that repeats this story."""
+    candidate = q1(
+        "SELECT id,title,slides_json,atom_ids_json,scheduled_at FROM posts WHERE id=? AND account_id=?",
+        (post_id, account_id),
+    )
+    if not candidate:
+        return None
+    title = str(candidate["title"] or "")
+    norm_title = re.sub(r"\W+", " ", title.lower()).strip()
+    slides = jload(candidate["slides_json"], [])
+    try:
+        atom_ids = {int(value) for value in jload(candidate["atom_ids_json"], [])}
+    except (TypeError, ValueError):
+        atom_ids = set()
+    shingles = _text_shingles(slides if isinstance(slides, list) else [], title)
+    cutoff = now() - 45 * 86400
+    rows = q(
+        """SELECT id,status,title,slides_json,atom_ids_json,scheduled_at,published_at
+             FROM posts
+            WHERE account_id=? AND id<>? AND created_at>=?
+              AND status NOT IN ('failed','skipped')
+              AND (status='published' OR scheduled_at<=?)
+            ORDER BY CASE WHEN status='published' THEN 0 ELSE 1 END,
+                     scheduled_at ASC,id ASC LIMIT 240""",
+        (account_id, post_id, cutoff, int(candidate["scheduled_at"] or now())),
+    )
+    for row in rows:
+        prev_title = str(row["title"] or "")
+        prev_norm = re.sub(r"\W+", " ", prev_title.lower()).strip()
+        if norm_title and len(norm_title) >= 20 and norm_title == prev_norm:
+            return dict(row)
+        prev_slides = jload(row["slides_json"], [])
+        prev_shingles = _text_shingles(
+            prev_slides if isinstance(prev_slides, list) else [], prev_title
+        )
+        if len(shingles) >= 6 and len(prev_shingles) >= 6:
+            union = len(shingles | prev_shingles)
+            if union and len(shingles & prev_shingles) / union >= 0.75:
+                return dict(row)
+        try:
+            prev_atoms = {int(value) for value in jload(row["atom_ids_json"], [])}
+        except (TypeError, ValueError):
+            prev_atoms = set()
+        union_atoms = len(atom_ids | prev_atoms)
+        if len(atom_ids & prev_atoms) >= 2 and union_atoms and len(atom_ids & prev_atoms) / union_atoms >= 0.75:
+            return dict(row)
+    return None
 
 
 def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
@@ -961,7 +1025,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     fmt = arm["format"]
     hook_style = arm["hook_style"]
 
-    seen_fps, seen_titles, recent_arts, seen_shingles = _seen_fingerprints(account_id)
+    seen_fps, seen_titles, recent_arts, seen_shingles, seen_atoms = _seen_fingerprints(account_id)
     used_ids: set[int] = set()
     excl_hooks: set[int] = set()
     chosen_data: dict[str, Any] | None = None
@@ -1180,9 +1244,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             if fmt == "carousel":
                 slides.append({
                     "type": "cta",
-                    "text": "Explore the complete guide.",
-                    "keyword": keyword,
-                    "product": product,
+                    "text": "Read the full article and find the guides through the link in the profile.",
                     "creative_strategy": hook_style,
                 })
 
@@ -1191,7 +1253,9 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
 
         cand_title = (slides[0]["text"] if fmt == "reel" and slides else hook_atom["text"])[:180]
         is_dupe, fp = _is_near_duplicate(
-            slides, cand_title, actual_topic, seen_fps, seen_titles, seen_shingles, fmt=fmt)
+            slides, cand_title, actual_topic, seen_fps, seen_titles, seen_shingles,
+            fmt=fmt, cand_atom_ids=attempt_ids, seen_atom_sets=seen_atoms,
+        )
 
         if not is_dupe:
             used_ids = attempt_ids

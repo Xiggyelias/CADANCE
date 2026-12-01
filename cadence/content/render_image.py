@@ -182,22 +182,33 @@ _SCENE_ARCS: dict[str, tuple[str, ...]] = {
 def scene_backdrop_image(
     topic: str, size: tuple[int, int], index: int = 0, *,
     total_slides: int = 4, scrim: tuple[int, int, int] = (11, 14, 18), scrim_alpha: float = 0.58,
+    visual_seed: int | str = 0,
 ) -> Image.Image | None:
     """Load an editorial scene photo progressing from tension to resolution across slides."""
     try:
-        from .anim_worlds import SCENE_BROLL, SCENE_PHOTOS
+        from .anim_worlds import SCENE_BROLL, SCENE_PHOTOS, _TOPIC_POOL
 
         pair = SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"]
         arc = _SCENE_ARCS.get(topic)
-        pool = list(SCENE_BROLL.get(topic) or []) or list(arc or (pair[0], "wellbeing_overwhelm.jpg", "energy_sunrise.jpg", pair[-1]))
-        pool = [fn if (settings().assets_path / "scenes" / fn).exists() else pair[-1] for fn in pool]
-        # Keep the opening on problem/tension and final slide on calm resolution.
+        pool = list(_TOPIC_POOL.get(topic) or SCENE_BROLL.get(topic) or []) or list(
+            arc or (pair[0], "wellbeing_overwhelm.jpg", "energy_sunrise.jpg", pair[-1])
+        )
+        pool = list(dict.fromkeys(
+            fn for fn in pool if (settings().assets_path / "scenes" / fn).exists()
+        ))
+        if not pool and (settings().assets_path / "scenes" / pair[-1]).exists():
+            pool = [pair[-1]]
+        if not pool:
+            return None
+        # Use topic-specific stills and reserve the brand's calm-resolution
+        # image for the last beat when it exists in the pool.
+        close = pair[-1] if (settings().assets_path / "scenes" / pair[-1]).exists() else pool[-1]
+        open_pool = [fname for fname in pool if fname != close] or pool
+        offset = random.Random(str(visual_seed)).randrange(len(open_pool))
         if total_slides > 1 and index >= total_slides - 1:
-            fname = pool[-1]
-        elif index == 0:
-            fname = pool[0]
+            fname = close
         else:
-            fname = pool[index % len(pool)]
+            fname = open_pool[(offset + index) % len(open_pool)]
         photo_p = settings().assets_path / "scenes" / fname
         if not photo_p.exists():
             return None
@@ -468,6 +479,7 @@ def _dark_photo_palette(pal: Palette) -> Palette:
 def render_cover(
     text: str, brand: Brand, topic: str, *, size=FEED, kicker: str = "",
     subtitle: str = "", page: tuple[int, int] | None = None,
+    visual_seed: int | str = 0,
 ) -> Image.Image:
     layout = _layout_of(brand)
     if layout == "centered":
@@ -478,6 +490,7 @@ def render_cover(
     photo_bg = scene_backdrop_image(
         topic, size, index=0, total_slides=(page[1] if page else 4),
         scrim=(10, 14, 18), scrim_alpha=0.52,
+        visual_seed=visual_seed,
     )
     if photo_bg is not None:
         img = photo_bg
@@ -543,6 +556,7 @@ def render_cover(
 def render_body(
     text: str, brand: Brand, topic: str, *, index: int = 0, size=FEED,
     support: str = "", page: tuple[int, int] | None = None, label: str = "",
+    visual_seed: int | str = 0,
 ) -> Image.Image:
     layout = _layout_of(brand)
     pal = brand.palette_for(topic)
@@ -553,6 +567,7 @@ def render_body(
         photo_bg = scene_backdrop_image(
             topic, size, index=max(1, index), total_slides=(page[1] if page else 5),
             scrim=(14, 18, 22), scrim_alpha=0.68,
+            visual_seed=visual_seed,
         )
         if photo_bg is not None:
             img = photo_bg
@@ -686,13 +701,15 @@ def render_quote(text: str, brand: Brand, topic: str, *, size=FEED,
 def render_cta(
     brand: Brand, topic: str, *, size=FEED, headline: str = "",
     keyword: str = "", product: dict[str, Any] | None = None,
-    page: tuple[int, int] | None = None,
+    page: tuple[int, int] | None = None, visual_seed: int | str = 0,
 ) -> Image.Image:
     """The last slide. Its only job is to convert attention into a click or a
     comment, so it carries exactly one instruction."""
     pal = brand.palette_for(topic)
     img = make_canvas(size, pal, "soft")
-    img = _with_scene_backdrop(img, topic, pal, strength=0.22)
+    img = _with_scene_backdrop(
+        img, topic, pal, strength=0.22, visual_seed=visual_seed,
+    )
     draw = ImageDraw.Draw(img)
     w, h = size
     inner = w - MARGIN * 2
@@ -709,7 +726,7 @@ def render_cta(
         price_s = f" · ${price:.2f}".rstrip("0").rstrip(".") if price else ""
         instruction = f"{product.get('label') or 'The full guide'}{price_s} — link in bio."
     else:
-        instruction = "Full write-up is linked in my bio."
+        instruction = "Read the full article and find the guides through the link in my profile."
 
     # ── measure ──
     rule_h, gap = 9, 60
@@ -757,7 +774,8 @@ def save(img: Image.Image, path: pathlib.Path, *, quality: int = 90) -> str:
 
 
 def render_carousel(
-    slides: list[dict[str, Any]], brand: Brand, topic: str, *, size=FEED
+    slides: list[dict[str, Any]], brand: Brand, topic: str, *, size=FEED,
+    visual_seed: int | str = 0,
 ) -> list[str]:
     """Render a deck. `slides` is a list of
     {"type": cover|body|quote|cta, "text": ..., "support": ..., "index": ...}.
@@ -771,7 +789,7 @@ def render_carousel(
             img = render_cover(
                 slide.get("text", ""), brand, topic, size=size,
                 kicker=slide.get("kicker", ""), subtitle=slide.get("support", ""),
-                page=page,
+                page=page, visual_seed=visual_seed,
             )
         elif stype == "quote":
             img = render_quote(slide.get("text", ""), brand, topic, size=size, page=page)
@@ -779,13 +797,14 @@ def render_carousel(
             img = render_cta(
                 brand, topic, size=size, headline=slide.get("text", ""),
                 keyword=slide.get("keyword", ""), product=slide.get("product"),
-                page=page,
+                page=page, visual_seed=visual_seed,
             )
         else:
             img = render_body(
                 slide.get("text", ""), brand, topic, size=size,
                 index=int(slide.get("index") or 0), support=slide.get("support", ""),
                 label=slide.get("label", ""), page=page,
+                visual_seed=visual_seed,
             )
         paths.append(save(img, _out_path(f"slide{i:02d}")))
     return paths
@@ -830,7 +849,8 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
 
 
 def render_reel_frames(
-    slides: list[dict[str, Any]], brand: Brand, topic: str
+    slides: list[dict[str, Any]], brand: Brand, topic: str,
+    *, visual_seed: int | str = 0,
 ) -> list[str]:
     """Vertical frames for the video renderer to animate."""
     paths: list[str] = []
@@ -840,17 +860,20 @@ def render_reel_frames(
         if stype == "cover":
             img = render_cover(slide.get("text", ""), brand, topic, size=STORY,
                                kicker=slide.get("kicker", ""),
-                               subtitle=slide.get("support", ""))
+                               subtitle=slide.get("support", ""),
+                               visual_seed=visual_seed)
         elif stype == "cta":
             img = render_cta(brand, topic, size=STORY, headline=slide.get("text", ""),
                              keyword=slide.get("keyword", ""),
-                             product=slide.get("product"))
+                             product=slide.get("product"),
+                             visual_seed=visual_seed)
         elif stype == "quote":
             img = render_quote(slide.get("text", ""), brand, topic, size=STORY)
         else:
             img = render_body(slide.get("text", ""), brand, topic, size=STORY,
                               index=int(slide.get("index") or 0),
                               support=slide.get("support", ""),
-                              label=slide.get("label", ""))
+                              label=slide.get("label", ""),
+                              visual_seed=visual_seed)
         paths.append(save(img, _out_path(f"frame{i:02d}"), quality=92))
     return paths

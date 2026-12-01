@@ -235,7 +235,7 @@ class GraphAdapter(Adapter):
             "caption": spec.caption[:2200],
             "share_to_feed": "true" if spec.share_to_feed else "false",
         }
-        if spec.cover_file:
+        if spec.cover_file or params.get("media_type") == "REELS":
             params["thumb_offset"] = 0
 
         # Attach Instagram-hosted audio (Audio API, June 2026). The track is

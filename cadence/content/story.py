@@ -26,6 +26,16 @@ _SERIES_MARKER = re.compile(
     r"(?i)(?:\b(?:part|episode|chapter)\s*#?\s*\d+\s*(?:of|/)\s*\d+\b|"
     r"(?:^|[:–—-])\s*\d+\s*(?:of|/)\s*\d+\b)"
 )
+_FRAGMENT_START = re.compile(
+    r"(?i)^(?:activities|examples|options|things|foods|items)\s+like\b"
+)
+_FINITE_VERB = re.compile(
+    r"(?i)\b(is|are|was|were|be|been|being|do|does|did|can|could|will|would|"
+    r"should|may|might|must|have|has|had|helps?|keeps?|makes?|builds?|triggers?|"
+    r"stops?|starts?|lowers?|raises?|improves?|reduces?|protects?|supports?|"
+    r"burns?|gives?|takes?|needs?|feels?|works?|shows?|means?|matters?|holds?|"
+    r"restores?|absorbs?|clears?|avoids?|adds?|drinks?|eats?|sleeps?|walks?|moves?)\b"
+)
 
 _KIND_LABELS = {
     "mistake": "THE COMMON TRAP",
@@ -170,6 +180,8 @@ def _order_atoms(atoms: list[dict[str, Any]], hook_style: str) -> list[dict[str,
         if (
             kind != "hook"
             and len(text.split()) >= minimum
+            and not _FRAGMENT_START.search(text)
+            and (len(text.split()) >= 7 or _FINITE_VERB.search(text) or "?" in text)
             and not _PROMO_ONLY.search(text)
             and not _SERIES_MARKER.search(text)
             and fingerprint not in seen
@@ -211,20 +223,9 @@ def _loop_closing_vo(
     keyword: str,
     rng: random.Random,
 ) -> str:
-    """Close Scene 3 naturally so it loops smoothly back to Beat 1 without bloat."""
-    payoff_short = _short_clause(payoff_text, max_words=10, punctuate=True)
-    noun = _TOPIC_NOUN.get(topic, "daily routine")
-    if keyword and product:
-        invites = (
-            f"Keep that {noun} rhythm simple. [pause] Comment {keyword}, and I'll send the full guide.",
-            f"{payoff_short} [pause] Comment {keyword}, and I'll send your full checklist.",
-        )
-        return rng.choice(invites)
-    closers = (
-        f"{payoff_short} [pause] Save this so your next week starts smoother.",
-        f"Make that one {noun} shift steady. [pause] Keep this saved for tomorrow.",
-    )
-    return rng.choice(closers)
+    """Use the source payoff as the ending; never add a new health claim."""
+    del topic, product, keyword, rng
+    return _short_clause(payoff_text, max_words=13, punctuate=True)
 
 
 def craft_reel_story(
@@ -289,28 +290,29 @@ def craft_reel_story(
     if len(story_atoms) < 2:
         return []
 
-    # Arrange cleanly into 3 post-hook story beats matching Scenes 1, 2, 3 of HyperFrames.
-    # When 2 distinct body atoms are available, beat 3 spotlights the practical takeaway.
+    # Use three source beats when available. A short but complete story can use
+    # two: keep the last point as the payoff instead of inventing a fourth beat.
     if len(story_atoms) >= 3:
         b1_atom, b2_atom, b3_atom = story_atoms[0], story_atoms[1], story_atoms[2]
     else:
         b1_atom, b2_atom = story_atoms[0], story_atoms[1]
         b2_sents = re.split(r"(?<=[.!?])\s+", str(b2_atom.get("text") or "").strip())
-        if len(b2_sents) >= 2 and len(b2_sents[1].split()) >= 5:
+        if (len(b2_sents) >= 2 and len(b2_sents[0].split()) >= 5
+                and len(b2_sents[1].split()) >= 5):
+            b2_atom = {**b2_atom, "text": b2_sents[0].strip()}
             b3_text_fallback = b2_sents[1].strip()
+            b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
         else:
-            topic_noun = _TOPIC_NOUN.get(topic, "daily routine")
-            b3_text_fallback = (
-                f"Repeat this {topic_noun} shift consistently so the payoff holds."
-            )
-        b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
+            b3_atom = None
+
+    payoff_atom = b3_atom or b2_atom
 
     source_title = str(article_title or "").strip()
     if _SERIES_MARKER.search(source_title) or _PROMO_ONLY.search(source_title):
         source_title = ""
 
     rng = random.Random(f"{seed_idx}:{source_title}:{hook_style}")
-    payoff_is_action = bool(b3_atom.get("kind") in ("tip", "step"))
+    payoff_is_action = bool(payoff_atom.get("kind") in ("tip", "step"))
     effective_style = hook_style if hook_style in psych_hooks.styles() else "specificity"
     payoff_word = "step" if payoff_is_action else "detail"
 
@@ -334,7 +336,7 @@ def craft_reel_story(
         subject=hook_subject,
         n_points=3,
         payoff_word=payoff_word,
-        payoff_text=str(b3_atom.get("text") or ""),
+        payoff_text=str(payoff_atom.get("text") or ""),
         rng=rng,
         avoid=avoid,
     )
@@ -355,22 +357,21 @@ def craft_reel_story(
 
     b1_text = str(b1_atom.get("text") or "").strip()
     b2_text = str(b2_atom.get("text") or "").strip()
-    b3_text = str(b3_atom.get("text") or "").strip()
+    b3_text = str(payoff_atom.get("text") or "").strip()
 
     b1_head = _short_clause(b1_text, max_words=10, punctuate=False)
     b2_head = _short_clause(b2_text, max_words=10, punctuate=False)
     b3_head = _short_clause(b3_text, max_words=10, punctuate=False)
-    topic_noun = _TOPIC_NOUN.get(topic, "daily routine")
     s1_head = b1_head or "Spot the hidden habit"
     s2_head = b2_head or "Make this simple swap"
     if not b3_head or psych_hooks._norm(b3_head) == psych_hooks._norm(s2_head):
-        s3_head = "Lock the rhythm in"
-        s3_body = f"Repeat this {topic_noun} shift daily so results stick"
+        s3_head = "Key takeaway"
+        s3_body = _short_clause(b3_text, max_words=10, punctuate=False)
     else:
         s3_head = b3_head
         s3_body = _short_clause(b3_text, max_words=10, punctuate=False)
 
-    stat_badge = _extract_stat_badge([primary, b1_atom, b2_atom, b3_atom])
+    stat_badge = _extract_stat_badge([primary, b1_atom, b2_atom, payoff_atom])
     visual_spec = {
         "arc_style": hook_style,
         "time_a": "01 · THE CATCH" if hook_style in ("myth", "identity") else "01 · STEP ONE",
@@ -384,33 +385,14 @@ def craft_reel_story(
         "step_cards": [
             ("01", s1_head, _short_clause(b1_text, max_words=10, punctuate=False)),
             ("02", s2_head, _short_clause(b2_text, max_words=10, punctuate=False)),
-            ("03", s3_head, s3_body),
-        ],
+        ] + ([ ("03", s3_head, s3_body) ] if b3_atom is not None else []),
         "hero_stat": stat_badge or topic_label,
     }
 
-    if hook_style in ("question", "anticipation"):
-        hook_vo = f"{hook} [pause] {rng.choice(('Here is what most routines miss.', 'Let us break it down simply.'))}"
-    elif hook_style == "myth":
-        hook_vo = f"{hook} [pause] Let's look at why this quietly backfires."
-    elif hook_style == "identity":
-        hook_vo = f"{hook} [pause] Most people repeat this without noticing."
-    else:
-        hook_vo = f"{hook} [pause] This small change makes all the difference."
-    hook_vo = _short_clause(hook_vo.replace(" [pause] ", " "), max_words=16, punctuate=True)
-    # Keep natural pause cadence inside Beat 0
-    if "[pause]" not in hook_vo and len(hook.split()) <= 10:
-        tail_bridge = {
-            "question": "Here is what actually works.",
-            "anticipation": "Wait for the third shift.",
-            "myth": "Here is what really happens.",
-            "identity": "See how simple this fix feels.",
-            "number": "Start with move number one.",
-        }.get(hook_style, "Look at how cleanly this shifts.")
-        hook_vo = f"{hook} [pause] {tail_bridge}"
+    hook_vo = _short_clause(hook, max_words=16, punctuate=True)
 
-    vo_1 = _spoken_beat(b1_text, _BEAT1_LEADS.get(hook_style, ""), max_words=13)
-    vo_2 = _spoken_beat(b2_text, _BEAT2_LEADS.get(hook_style, ""), max_words=13)
+    vo_1 = _spoken_beat(b1_text, max_words=13)
+    vo_2 = _spoken_beat(b2_text, max_words=13)
     vo_3 = _loop_closing_vo(b3_text, topic=topic, product=product, keyword=keyword, rng=rng)
 
     slides: list[dict[str, Any]] = [
@@ -438,7 +420,9 @@ def craft_reel_story(
             "product": None,
             "keyword": "",
         },
-        {
+    ]
+    if b3_atom is not None:
+        slides.append({
             "type": "body",
             "index": 2,
             "label": "STEP 02" if hook_style == "number" else _KIND_LABELS.get(str(b2_atom.get("kind") or ""), "THE SHIFT"),
@@ -448,24 +432,19 @@ def craft_reel_story(
             "source_kind": str(b2_atom.get("kind") or "tip"),
             "source_quality": _quality(b2_atom),
             "creative_strategy": hook_style,
-            "product": None,
-            "keyword": "",
-        },
-        {
-            "type": "cta",
-            "index": 3,
-            "label": (
-                "THE ANSWER" if str(b3_atom.get("kind") or "") == "faq_answer"
-                else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")
-            ),
-            "text": b3_text,
-            "support": b3_head,
-            "voiceover": vo_3,
-            "source_kind": str(b3_atom.get("kind") or "tip"),
-            "source_quality": _quality(b3_atom),
-            "creative_strategy": hook_style,
-            "product": product,
-            "keyword": keyword,
-        },
-    ]
+        })
+    slides.append({
+        "type": "cta",
+        "index": 3 if b3_atom is not None else 2,
+        "label": (
+            "THE ANSWER" if str(payoff_atom.get("kind") or "") == "faq_answer"
+            else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")
+        ),
+        "text": b3_text,
+        "support": b3_head,
+        "voiceover": vo_3,
+        "source_kind": str(payoff_atom.get("kind") or "tip"),
+        "source_quality": _quality(payoff_atom),
+        "creative_strategy": hook_style,
+    })
     return slides

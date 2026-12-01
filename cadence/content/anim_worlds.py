@@ -9,7 +9,9 @@ and zero duplicated caption blocks. Alternate editorial modes (`paper_journal` a
 from __future__ import annotations
 
 import base64
+import hashlib
 import html as _html
+import re
 from functools import lru_cache
 from typing import Any
 
@@ -25,6 +27,85 @@ SCENE_PHOTOS: dict[str, tuple[str, str]] = {
     "wellbeing":   ("wellbeing_overwhelm.jpg", "wellbeing_table.jpg"),
     "general":     ("wellbeing_overwhelm.jpg", "wellbeing_table.jpg"),
 }
+
+# Rich multi-shot curated pool per topic so back-to-back Reels never open on the
+# same still or end on identical Scene 3 rooms.
+_TOPIC_POOL: dict[str, list[str]] = {
+    "fitness": [
+        "fitness_trail.jpg",
+        "fitness_mat.jpg",
+        "fitness_home.jpg",
+        "fitness_heavy.jpg",
+        "derived/fitness_shift.jpg",
+        "energy_light.jpg",
+    ],
+    "energy": [
+        "energy_light.jpg",
+        "energy_sunrise.jpg",
+        "wellbeing_tea.jpg",
+        "energy_dark.jpg",
+        "fitness_trail.jpg",
+        "derived/energy_turn.jpg",
+    ],
+    "nutrition": [
+        "nutrition_yogurt.jpg",
+        "nutrition_prep_clean.jpg",
+        "nutrition_hook_bowl.jpg",
+        "nutrition_plate.jpg",
+        "nutrition_label_scan.jpg",
+        "nutrition_slump.jpg",
+    ],
+    "skincare": [
+        "skincare_stone.jpg",
+        "skincare_calm.jpg",
+        "skincare_chaos.jpg",
+        "derived/skincare_shift.jpg",
+        "derived/skincare_detail.jpg",
+    ],
+    "weight_loss": [
+        "nutrition_prep_clean.jpg",
+        "fatloss_shift.jpg",
+        "fitness_trail.jpg",
+        "nutrition_yogurt.jpg",
+        "fatloss_burnout.jpg",
+        "fitness_mat.jpg",
+    ],
+    "wellbeing": [
+        "wellbeing_tea.jpg",
+        "wellbeing_table.jpg",
+        "energy_light.jpg",
+        "wellbeing_overwhelm.jpg",
+        "derived/wellbeing_shift.jpg",
+        "fitness_trail.jpg",
+    ],
+    "general": [
+        "wellbeing_tea.jpg",
+        "energy_light.jpg",
+        "wellbeing_table.jpg",
+        "fitness_trail.jpg",
+        "nutrition_yogurt.jpg",
+        "wellbeing_overwhelm.jpg",
+    ],
+}
+
+_ACCENT_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("#F6C844", "#154039"),  # warm editorial gold / deep evergreen book
+    ("#5CE0A0", "#1C442C"),  # crisp emerald mint / forest slate
+    ("#FF987A", "#2B3245"),  # terracotta coral / midnight navy
+    ("#7CC8FF", "#1B3B44"),  # ice sky blue / deep teal
+    ("#F2AF63", "#3D2B24"),  # honey amber / espresso brown
+)
+
+def pick_visual_palette(topic: str, seed_key: str = "") -> dict[str, Any]:
+    """Return base topic palette subtly varied with a per-Reel accent & book cover tone."""
+    pal = dict(TOPIC_PALETTES.get(topic, TOPIC_PALETTES["nutrition"]))
+    if seed_key:
+        idx = int.from_bytes(hashlib.sha256(seed_key.encode("utf-8")).digest()[:4], "big")
+        acc, book_bg = _ACCENT_VARIANTS[idx % len(_ACCENT_VARIANTS)]
+        pal["accent"] = acc
+        pal["book_bg"] = book_bg
+    return pal
+
 
 # Full 5-cut B-roll sequence per pillar: (open_a, detail_b, turn, shift, close)
 SCENE_BROLL: dict[str, tuple[str, str, str, str, str]] = {
@@ -220,24 +301,44 @@ def _derived_cuts(topic: str) -> tuple[str, str, str, str, str] | None:
     return None
 
 
-def scene_broll_files(topic: str, slides: list[dict[str, Any]] | None = None) -> tuple[str, str, str, str, str]:
+def scene_broll_files(
+    topic: str,
+    slides: list[dict[str, Any]] | None = None,
+    *,
+    seed_key: str = "",
+) -> tuple[str, str, str, str, str]:
     """Return a 5-cut photography tuple (open_a, detail_b, turn, shift, close).
 
-    Matches photography semantically against visible slide keywords first so a
-    'healthy eating' wellbeing post shows clean food photography rather than an
-    unrelated desk scene.
+    Uses word-boundary semantic refinement for broad wellbeing/general topics
+    (never hijacking an explicit fitness/skincare post on substrings like 'asking')
+    and deterministically rotates opening & resolve shots across unique topic assets
+    so back-to-back Reels never display duplicate cover photos.
     """
-    eff_topic = topic
-    if slides:
+    eff_topic = str(topic or "general").strip().lower()
+    if slides and eff_topic in ("wellbeing", "general"):
         blob = " ".join(
             str(s.get(k) or "") for s in slides for k in ("text", "support", "voiceover")
         ).lower()
-        if any(w in blob for w in ("protein", "vegetable", "meal", "eating", "breakfast", "dinner", "sugar", "label", "food", "grain")):
+        if re.search(r"\b(protein|vegetable|meal|eating|breakfast|dinner|added sugar|nutrition|grocery|yogurt|legumes)\b", blob):
             eff_topic = "nutrition"
-        elif any(w in blob for w in ("push-up", "workout", "squat", "strength", "exercise", "gym", "muscle", "cardio")):
+        elif re.search(r"\b(push-ups?|workouts?|squats?|strength|exercise|gym|cardio|dumbbell|kettlebell|brisk walk)\b", blob):
             eff_topic = "fitness"
-        elif any(w in blob for w in ("skin", "acne", "cleanser", "serum", "barrier", "moisturiz", "face")):
+        elif re.search(r"\b(skin|skincare|acne|cleanser|serum|barrier|moisturiz\w*|sunscreen|humectant)\b", blob):
             eff_topic = "skincare"
+
+    base_pool = [
+        f for f in _TOPIC_POOL.get(eff_topic, _TOPIC_POOL["general"])
+        if (settings().assets_path / "scenes" / f).exists()
+    ]
+    if base_pool and len(base_pool) >= 2:
+        effective_seed = seed_key or (str(slides[0].get("text") or "") if slides else "")
+        idx = (
+            int.from_bytes(hashlib.sha256(effective_seed.encode("utf-8")).digest()[:4], "big")
+            if effective_seed
+            else 0
+        )
+        rotated = [base_pool[(idx + offset) % len(base_pool)] for offset in range(5)]
+        return (rotated[0], rotated[1], rotated[2], rotated[3], rotated[4])
 
     if eff_topic in SCENE_BROLL:
         return SCENE_BROLL[eff_topic]
@@ -548,6 +649,7 @@ def build_story_scenes(
     slides: list[dict[str, Any]],
     durs: list[float],
     blog_url: str = "",
+    visual_seed: str = "",
 ) -> tuple[str, str]:
     """Unified Full-Bleed 9:16 Cinema Storytelling across every creative variant.
 
@@ -565,7 +667,9 @@ def build_story_scenes(
         raw_b = "https://" + raw_b
     parsed_b = urlsplit(raw_b)
     clean_url = (parsed_b.netloc or raw_b.split("/")[0] or "balancebodyblueprint.blogspot.com").strip()
-    f0a, f0b, f1, f2, f3 = scene_broll_files(topic, slides)
+    seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
+    pal = pick_visual_palette(topic, seed_key=seed_key)
+    f0a, f0b, f1, f2, f3 = scene_broll_files(topic, slides, seed_key=seed_key)
     uris = [load_scene_data_uri(f) for f in (f0a, f0b, f1, f2, f3)]
 
     trimmed = list(durs[:4])

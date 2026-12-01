@@ -75,7 +75,9 @@ def strip_pause_marks(text: str) -> str:
 
 def enabled() -> bool:
     cfg = settings()
-    return bool(getattr(cfg, "voiceover_enabled", True)) and str(
+    return bool(getattr(cfg, "ai_enabled", False)) and bool(
+        getattr(cfg, "voiceover_enabled", False)
+    ) and str(
         getattr(cfg, "voiceover_provider", "auto")
     ).lower() != "off"
 

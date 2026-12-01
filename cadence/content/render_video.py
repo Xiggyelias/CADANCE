@@ -251,6 +251,7 @@ def render_kinetic_reel(
     target_duration_s: float = 0.0,
     scene_durations: list[float] | None = None,
     word_events: list[dict] | None = None,
+    visual_seed: int | str = 0,
 ) -> str:
     """Render a Reel with animated typography.
 
@@ -284,6 +285,7 @@ def render_kinetic_reel(
     tail_s = (0.55 if word_events else LOOP_TAIL_S) if loop else 0.0
     frame_dir, n_frames, total = render_kinetic.render_frames(
         slides, brand, topic, durs, word_events=word_events, loop_tail_s=tail_s,
+        visual_seed=visual_seed,
     )
 
     out = _out_path()

@@ -42,7 +42,8 @@ services:
       META_APP_SECRET: "${META_APP_SECRET:-}"
       META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
 
-      # Captions: 'offline' needs no key and costs nothing; set 'gemini' for free AI tier.
+      # Source-based rules are the default. Explicitly opt into AI if desired.
+      CADENCE_AI_ENABLED: "${CADENCE_AI_ENABLED:-false}"
       CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.1-flash-lite}"
@@ -55,15 +56,14 @@ services:
       CADENCE_MAX_RSS_MB: "${CADENCE_MAX_RSS_MB:-380}"
       CADENCE_FFMPEG_THREADS: "${CADENCE_FFMPEG_THREADS:-1}"
 
-      # Optional: hand reel rendering to the hyperframes sidecar below (`auto`
-      # uses it when running and cleanly falls back to builtin on a 1 GB host).
-      CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-auto}"
-      CADENCE_HYPERFRAMES_MODE: "${CADENCE_HYPERFRAMES_MODE:-auto}"
+      # Lightweight source-first renderer by default; HyperFrames is opt-in.
+      CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-builtin}"
+      CADENCE_HYPERFRAMES_MODE: "${CADENCE_HYPERFRAMES_MODE:-off}"
       CADENCE_HYPERFRAMES_URL: "${CADENCE_HYPERFRAMES_URL:-http://hyperframes:8787}"
       CADENCE_GENERATE_GIF: "${CADENCE_GENERATE_GIF:-true}"
 
-      # Neural storyteller narration (free `edge-tts` / optional OpenAI TTS)
-      CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-true}"
+      # Neural narration requires explicit AI opt-in and is off by default.
+      CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-false}"
       CADENCE_VOICEOVER_PROVIDER: "${CADENCE_VOICEOVER_PROVIDER:-auto}"
       CADENCE_VOICEOVER_VOICE: "${CADENCE_VOICEOVER_VOICE:-}"
 

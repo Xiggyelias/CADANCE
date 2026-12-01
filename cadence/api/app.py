@@ -277,6 +277,17 @@ def bio_page(handle: str) -> Any:
             </a>"""
         for i in items
     )
+    if brand.blog_url:
+        blog_url = str(brand.blog_url).strip()
+        if not blog_url.startswith(("http://", "https://")):
+            blog_url = "https://" + blog_url
+        blog_url = flinks.with_utm(blog_url, campaign="profile", content="blog")
+        blog_card = (
+            f'<a class="card" href="{_esc(blog_url)}">'
+            '<span class="label">Read the blog</span>'
+            '<span class="price">Articles</span></a>'
+        )
+        cards = "\n".join(part for part in (blog_card, cards) if part)
     if not cards:
         cards = '<p class="empty">No links yet.</p>'
 

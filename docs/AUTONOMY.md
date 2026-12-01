@@ -46,6 +46,8 @@ account's daily target to 15; it can be lowered later in Settings.
   queue, even when autopilot is enabled. This includes rapid weight-loss
   promises, liver or energy benefits, and numeric nutrient comparisons. Review
   its source and wording first.
+- Repeated titles, slide copy or source atoms across Reels and carousels are
+  held before publishing, including duplicates already in the upcoming queue.
 - A weak or unclear Reel hook, an unfulfilled promise, or serial cliffhanger is
   held for repair instead of sent automatically.
 - Sensitive subjects and personal medical questions need human judgment.

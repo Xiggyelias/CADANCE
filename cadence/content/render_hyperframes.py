@@ -31,6 +31,7 @@ from ..db import log_event
 from .anim_worlds import (
     TOPIC_PALETTES,
     build_story_scenes,
+    pick_visual_palette,
     scene_broll_files,
 )
 from .brand import Brand
@@ -74,10 +75,12 @@ def enabled() -> bool:
     if mode == "off":
         return False
     rb = cfg.render_backend.lower()
+    # The source-first built-in renderer is the default. HyperFrames contains
+    # editorial worlds that are intentionally opt-in until explicitly selected.
+    if rb != "hyperframes":
+        return False
     if rb == "hyperframes":
         return True
-    if rb == "auto":
-        return bool(cfg.hyperframes_url.strip()) or local_available()
     return False
 
 
@@ -316,12 +319,17 @@ def _group_karaoke_phrases(word_events: list[dict[str, Any]], group_size: int = 
             "words": [{"t": str(x["text"]), "s": float(x["start"]), "e": float(x["end"])} for x in cur],
         })
     # Drop the single first phrase on Beat 0 if Scene 0 has a visible hero headline echo,
-    # keeping Beat 0's spoken bridge and all Beat 1-3 phrases intact.
-    if len(phrases) > 1 and phrases[0].get("scene") == 0:
-        phrases = phrases[1:]
-    for p in phrases:
+    # and suppress Beat 3 phrases so captions stay off the Book + CTA scene.
+    filtered: list[dict[str, Any]] = []
+    for i, p in enumerate(phrases):
+        sc_idx = int(p.get("scene") or 0)
+        if i == 0 and len(phrases) > 1 and sc_idx == 0:
+            continue
+        if sc_idx >= 3:
+            continue
         p.pop("scene", None)
-    return phrases
+        filtered.append(p)
+    return filtered
 
 
 # ── Unified Word-Synced Storytelling Engine ──────────────────────────────────
@@ -365,7 +373,7 @@ _TIMELINE_ENGINE_JS = r"""
   }
 
   function renderCaptions(gt){
-    if (!voDock || !phrases.length) {
+    if (!voDock || !phrases.length || gt >= cues.s3 - 0.08) {
       if (voDock) voDock.style.opacity = "0";
       return;
     }
@@ -611,9 +619,11 @@ def build_composition(
     gif_compact: bool = False,
     blog_url: str = "",
     voiceover_plan: Any | None = None,
+    visual_seed: str = "",
 ) -> str:
     """Build synchronized full-bleed HyperFrames composition with zero duplicate prose."""
-    pal = TOPIC_PALETTES.get(topic, TOPIC_PALETTES["nutrition"])
+    seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
+    pal = pick_visual_palette(topic, seed_key=seed_key)
     arch = archetype if archetype in CREATIVE_ARCHETYPES else choose_archetype(
         slides, hook_style=hook_style, topic=topic, prefer_gif_loop=gif_compact,
     )
@@ -642,6 +652,7 @@ def build_composition(
     media_html, sections_html = build_story_scenes(
         family, topic=topic, pal=pal, slides=trimmed, durs=durs,
         blog_url=blog_url or getattr(brand, "blog_url", ""),
+        visual_seed=visual_seed,
     )
 
     comp_id = f"cadence-{arch}"
@@ -732,6 +743,9 @@ def build_composition(
     position: absolute; left: 72px; right: 72px; top: 430px;
     display: flex; flex-direction: column; gap: 4px;
   }}
+  /* Keep Scene 0 cover headline cleanly inside both 9:16 Reels safe zone & 1:1/3:4 IG grid crops */
+  #scene-0 .fb-hdr {{ top: 492px; }}
+  #scene-0 .fb-title-lock {{ top: 552px; }}
   .cin-hero-sub {{ position: absolute; left: 72px; top: 690px; }}
   .cin-step-rail {{
     position: absolute; left: 72px; right: 72px; top: 760px;
@@ -1115,6 +1129,7 @@ def render(
         fps=effective_fps, gif_compact=(fmt == "gif"),
         blog_url=getattr(brand, "blog_url", ""),
         voiceover_plan=voiceover_plan,
+        visual_seed=name,
     )
 
     mode = settings().hyperframes_mode.lower()

@@ -108,6 +108,31 @@ _HIGH_RISK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "rapid weight-loss promise needs source review",
     ),
+    (
+        re.compile(
+            r"\b(?:supports?|protects?|cleans(?:e|es)?|repairs?|detox(?:es|ify|ifies)?)\s+"
+            r"(?:the\s+)?(?:liver|kidneys?|gut|hormones?|immune system)\b",
+            re.I,
+        ),
+        "organ or body-function claim needs source review",
+    ),
+    (
+        re.compile(
+            r"\b(?:boosts?|increases?|improves?|restores?)\s+(?:your\s+)?"
+            r"(?:energy|metabolism|immunity|focus|fertility|detoxification)\b",
+            re.I,
+        ),
+        "health benefit claim needs source review",
+    ),
+    (
+        re.compile(
+            r"\b(?:\d+(?:\.\d+)?\s*x|twice|double|triple|\d+\s*(?:percent|%))\b"
+            r"[^.!?]{0,90}\b(?:more|higher|as much|fiber|fibre|protein|vitamin|mineral)\b"
+            r"[^.!?]{0,60}\b(?:than|compared with|compared to|any other|all other)\b",
+            re.I,
+        ),
+        "numeric nutrition comparison needs source review",
+    ),
 ]
 
 CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [*_AUTO_SOFTEN_PATTERNS, *_HIGH_RISK_PATTERNS]
@@ -219,18 +244,9 @@ def compose_offline(
             point += "."
         body_lines.append(f"{i}. {point}" if len(points) > 2 else point)
 
-    if cta_keyword:
-        cta = (
-            f"Comment “{cta_keyword}” and I'll send you the full write-up."
-        )
-    elif product and product.get("label"):
-        price = product.get("price")
-        price_s = f" (${price:.2f})".rstrip("0").rstrip(".") if price else ""
-        cta = f"Save this for later — {product['label']}{price_s} is linked in my bio."
-    elif link_url:
-        cta = "Save or share this breakdown — full write-up is linked in my bio."
-    else:
-        cta = "Save this breakdown or send it to a friend — more in bio."
+    handle = str(getattr(brand, "handle", "") or "").strip().lstrip("@")
+    follow = f" Follow @{handle} for more simple, source-based stories." if handle else " Follow for more simple, source-based stories."
+    cta = "Read the full article and find the guides through the link in my profile." + follow
 
     parts = [hook, ""]
     if body_lines:
