@@ -55,15 +55,15 @@ const S = {
 };
 
 const VIEWS = [
-  { id: 'overview',  label: 'Home', sub: 'Publishing status, what is next, and your latest results.' },
-  { id: 'brain',     label: 'Learning', sub: 'Content experiments and the safety checks that need a source review.' },
-  { id: 'queue',     label: 'Posts', sub: 'Everything being prepared, scheduled, reviewed, or already published.' },
-  { id: 'library',   label: 'Ideas & sources', sub: 'Articles and reusable ideas Cadence can turn into posts.' },
-  { id: 'funnel',    label: 'Messages', sub: 'Replies and links sent when people ask for more.' },
-  { id: 'analytics', label: 'Analytics', sub: 'What was published, what people did, and when the data was last updated.' },
-  { id: 'report',    label: 'Reports', sub: 'A shareable summary of account progress.' },
-  { id: 'ads',       label: 'Ads', sub: 'Paid campaigns and spending controls.' },
-  { id: 'settings',  label: 'Settings', sub: 'Account, publishing pace, connection, and visual style.' },
+  { id: 'overview',  label: 'Home', sub: 'Publishing pace, queue status, and next uploads.' },
+  { id: 'brain',     label: 'Schedule & Timing', sub: 'Posting windows, rate limits, and format performance.' },
+  { id: 'queue',     label: 'Posts', sub: 'Scheduled, awaiting review, and published posts.' },
+  { id: 'library',   label: 'Sources & Ideas', sub: 'Connected blogs and extracted source points.' },
+  { id: 'funnel',    label: 'Messages', sub: 'Keyword auto-replies and tracked links.' },
+  { id: 'analytics', label: 'Analytics', sub: 'Published performance and latest account metrics.' },
+  { id: 'report',    label: 'Reports', sub: 'Exportable account performance summary.' },
+  { id: 'ads',       label: 'Ads', sub: 'Paid campaigns and spend limits.' },
+  { id: 'settings',  label: 'Settings', sub: 'Account connection, cadence, and visual theme.' },
 ];
 
 const NAV_GROUPS = [
@@ -283,6 +283,9 @@ function setupStrip(o) {
   const warnings = tokenWarnings.map((x) =>
     `@${x.handle} access token expires in ${x.token_days_left} day${x.token_days_left === 1 ? '' : 's'}. Reconnect it in Settings.`);
   const list = [...new Set([...blockers, ...warnings])];
+  if (!o.paused && !blockers.length && o.scheduler?.running && !o.dry_run && automatic && !list.length) {
+    return '';
+  }
   return `<div class="run-status${tone ? ` ${tone}` : ''}">
     <div class="run-status-copy">
       <strong>${esc(label)}</strong>
@@ -450,16 +453,15 @@ function attentionChartCard(st, compact = true) {
 
   return `<div class="card">
     <h3>
-      <span>Audience Attention Curve &amp; Optimal Windows</span>
+      <span>Audience Attention &amp; Posting Windows</span>
       <span style="display:flex;gap:7px;align-items:center">
-        <span class="tag violet">${esc(conf)} · ${trials} trials</span>
-        ${compact ? `<button class="btn ghost sm" onclick="UI.go('brain')">Inspect</button>` : ''}
-        <button class="btn ghost sm" onclick="UI.optimizeTimes()" title="Align upcoming queue onto peak attention hours">Optimize times</button>
+        <span class="tag idle">${esc(conf)} · ${trials} results</span>
+        ${compact ? `<button class="btn ghost sm" onclick="UI.go('brain')">Details</button>` : ''}
+        <button class="btn ghost sm" onclick="UI.optimizeTimes()" title="Re-align queued slots to top hours">Rebalance times</button>
       </span>
     </h3>
     <div class="hint">
-      Blends human Instagram scroll peaks with Thompson bandit feedback (${esc(st.timezone)}).
-      Hatched bars (23:00–05:00) stay in overnight anti-spam blackout; gold pips mark scheduled slots.
+      ${esc(st.timezone)} · quiet hours 23:00–05:59 · badges show scheduled posts per hour.
     </div>
     <div class="attn-bars" role="img" aria-label="24-hour audience attention curve">
       ${hours.map((h) => {
@@ -489,14 +491,14 @@ function shieldCard(st, detailed = false) {
   const sh = st?.shield;
   if (!sh) return `<div class="card skel" style="height:260px"></div>`;
   const badgeCls = sh.status === 'cooldown' ? 'err' : sh.status === 'caution' ? 'wait' : 'ok';
-  const badgeLbl = sh.status === 'cooldown' ? 'Paused · Cooldown'
-    : sh.status === 'caution' ? 'Caution · Watch Pace' : 'Protected · Human Pace';
+  const badgeLbl = sh.status === 'cooldown' ? 'Cooldown active'
+    : sh.status === 'caution' ? 'Caution' : 'Healthy';
 
   const meters = [
-    ['Publish Burst (3h)', sh.publish_3h],
-    ['Publishes (24h)', sh.publish_24h],
-    ['DM Sends (1h)', sh.dm_1h],
-    ['DM Sends (24h)', sh.dm_24h],
+    ['3h Burst', sh.publish_3h],
+    ['24h Publishes', sh.publish_24h],
+    ['1h DMs', sh.dm_1h],
+    ['24h DMs', sh.dm_24h],
   ];
   const cdMins = sh.cooldown_until > Math.floor(Date.now() / 1000)
     ? Math.max(1, Math.round((sh.cooldown_until - Date.now() / 1000) / 60))
@@ -505,11 +507,11 @@ function shieldCard(st, detailed = false) {
 
   return `<div class="card">
     <h3>
-      <span>Anti-Spam Shield</span>
+      <span>Rate Limits &amp; Spacing</span>
       <span class="tag ${badgeCls}">${esc(badgeLbl)}</span>
     </h3>
     <div class="hint">
-      Rolling burst caps, non-round minute jitter, and auto-cooldown keep Instagram spam filters green.
+      Min interval ${sh.min_gap_minutes || 40}m · quiet hours 23:00–05:59
     </div>
     ${cdMins ? `<div class="banner danger" style="margin:12px 0 6px;padding:10px 12px">
       <div style="flex:1">
@@ -533,9 +535,8 @@ function shieldCard(st, detailed = false) {
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
       <span class="tag idle">Min gap: ${sh.min_gap_minutes || 40}m</span>
-      <span class="tag idle">6-variant DM spintax</span>
-      <span class="tag idle">23:00–05:59 blackout</span>
-      ${detailed ? `<span class="tag idle">Recent errs: ${sh.failures_2h || 0}</span>` : ''}
+      <span class="tag idle">Quiet: 23:00–05:59</span>
+      ${detailed ? `<span class="tag idle">2h errors: ${sh.failures_2h || 0}</span>` : ''}
     </div>
     ${(detailed && guards.length) ? `<div style="margin-top:12px;display:flex;flex-direction:column;gap:6px">
       ${guards.map((g) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:var(--r-sm);background:var(--bg);border:1px solid var(--line)">
@@ -554,9 +555,10 @@ function filmstripCard(p) {
   const img = p.gif_url || (p.media || []).find((m) => !isVideoUrl(m));
   let stage;
   if (vid) {
-    const posterAttr = p.gif_url ? ` poster="${esc(p.gif_url)}"` : '';
-    stage = `<video src="${esc(vid)}"${posterAttr} muted loop playsinline autoplay preload="metadata"></video>
-      <span class="stage-play">&#9654; Screen</span>`;
+    const coverVid = `${vid}${String(vid).includes('#') ? '' : '#t=0.05'}`;
+    stage = `<video src="${esc(coverVid)}"${p.gif_url ? ` poster="${esc(p.gif_url)}"` : ''} muted loop playsinline preload="metadata"
+      onmouseenter="this.play().catch(()=>{})" onmouseleave="this.pause();try{this.currentTime=0.05}catch{}"></video>
+      <span class="stage-play">&#9654; Preview</span>`;
   } else if (img) {
     stage = `<img src="${esc(img)}" alt="" loading="lazy">
       <span class="stage-play">${p.slides?.length > 1 ? `${p.slides.length} slides` : 'Preview'}</span>`;
@@ -565,7 +567,7 @@ function filmstripCard(p) {
     stage = `<div class="stage-ph">
       <span class="tag idle" style="align-self:flex-start">${esc(p.topic || p.format)}</span>
       <div class="hook">${esc(hook.slice(0, 74))}</div>
-      <span class="hint" style="font-size:10.5px">Click to inspect script &rarr;</span>
+      <span class="hint" style="font-size:10.5px">Pending render</span>
     </div>`;
   }
   return `<article class="studio-card" onclick="UI.inspectPost(${p.id})" tabindex="0"
@@ -574,7 +576,7 @@ function filmstripCard(p) {
       ${stage}
       <div class="stage-top">
         <span class="tag ${cls}">${esc(label)}</span>
-        ${p.slot_pct ? `<span class="tag ok" title="${esc(p.slot_window)}">${p.slot_pct}% window</span>` : ''}
+        ${p.slot_pct ? `<span class="tag idle" title="${esc(p.slot_window)}">${p.slot_pct}%</span>` : ''}
       </div>
     </div>
     <div class="meta">
@@ -626,63 +628,51 @@ V.overview = () => {
   const a = account() || o.accounts[0];
   const st = S.studio;
   const counts = st?.pipeline?.counts || {};
-  const perDay = Math.max(1, Number(a.posts_per_day) || 15);
+  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
   const today = Math.max(0, Number(a.published_today) || 0);
   const reelPlays = Math.max(0, Number(a.reel_plays) || 0);
-  const playGoalPct = Math.min(100, reelPlays / 1000000 * 100);
+  const queuedTotal = (counts.planned || 0) + (counts.rendering || 0) + (counts.ready || 0) + (counts.approved || 0);
   const blocked = !!((o.config_gaps || []).length || !o.scheduler?.running);
-  const liveAuto = !o.dry_run && !o.paused && !blocked
-    && (!!o.autopilot || !!a.autopilot);
-  const queueHint = liveAuto
-    ? 'After rendering, each Reel publishes automatically in a spaced, audience-timed slot.'
-    : blocked && !o.dry_run && !o.paused && (!!o.autopilot || !!a.autopilot)
-      ? (o.scheduler?.running
-        ? 'Automatic publishing is enabled but blocked. Resolve the setup item above to resume.'
-        : 'Automatic publishing is enabled, but the background scheduler is stopped. Restart the Cadence service to resume.')
-    : o.dry_run
-      ? 'Cadence will render the batch. Instagram publishing starts only after live autopilot is enabled.'
-      : 'Cadence will render the batch. Posts wait for approval until autopilot is enabled.';
+  const queueHint = o.dry_run
+    ? 'Preview mode active — posts render locally without uploading.'
+    : blocked
+      ? 'Publishing blocked — resolve setup alert above.'
+      : `@${a.handle} · ${perDay} Reels/day · ${fmt(queuedTotal)} scheduled · spaced uploads`;
   let html = setupStrip(o);
   if (a.last_error) {
-    html += `<div class="banner danger"><div><b>Instagram needs attention</b><br>${esc(a.last_error)}</div></div>`;
+    html += `<div class="banner danger"><div><b>Instagram error</b><br>${esc(a.last_error)}</div></div>`;
   }
   html += `<div class="card batch-card home-batch">
     <div class="batch-copy">
-      <div class="eyebrow">NEXT ACTION</div>
-      <h2>Prepare 15 Reels from your sources</h2>
-      <p>Cadence drafts the posts, renders them, then schedules eligible Reels automatically.</p>
-      <div class="hint">${esc(queueHint)}</div>
+      <h2>Publishing Queue · ${fmt(counts.approved || 0)} ready</h2>
+      <div class="hint" style="margin-top:4px">${esc(queueHint)}</div>
     </div>
     <div class="home-actions">
-      <button class="btn primary" onclick="UI.planReels(15)">Prepare 15 Reels</button>
-      <button class="btn ghost" onclick="UI.go('queue')">Open posts</button>
+      <button class="btn primary sm" onclick="UI.planReels(${perDay})">Plan ${perDay} Reels</button>
+      <button class="btn ghost sm" onclick="UI.go('queue')">Manage queue</button>
     </div>
   </div>
   <div class="grid c4 home-stats">
     ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`,
-      `${esc(a.timezone || 'Local time')} · delivery is spaced`, 'sage')}
-    ${statCard('Reach · last 28 days', a.profile_updated_at ? fmt(a.reach_28d) : '—',
-      a.profile_updated_at ? `Account data updated ${when(a.profile_updated_at)}` : 'Waiting for account insights')}
-    ${statCard('Reel plays · total', a.measured_reels ? fmt(reelPlays) : '—',
-      a.metrics_updated_at ? `${a.measured_reels || 0} Reels measured · updated ${when(a.metrics_updated_at)}` : 'Waiting for post insights', 'sage')}
-    ${statCard('Next scheduled post', a.next_publish_at ? when(a.next_publish_at) : 'None scheduled',
+      esc(a.timezone || 'Local time'), 'sage')}
+    ${statCard('28d Reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
+      a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync')}
+    ${statCard('Reel Plays', a.measured_reels ? fmt(reelPlays) : '—',
+      a.metrics_updated_at ? `${a.measured_reels || 0} tracked` : 'Pending insights', 'sage')}
+    ${statCard('Next Upload', a.next_publish_at ? when(a.next_publish_at) : '—',
       esc(a.timezone || 'Local time'))}
-  </div>
-  <div class="home-goal" title="Sum of the latest Instagram play count for each published Reel">
-    <div><span>Reel plays toward 1 million</span><b>${a.measured_reels ? `${fmt(reelPlays)} · ${playGoalPct.toFixed(1)}%` : 'Waiting for insights'}</b></div>
-    <div class="bar-track"><div class="bar-fill" style="width:${playGoalPct}%"></div></div>
   </div>`;
 
   const workflow = [
     ['Planned', counts.planned || 0],
     ['Rendering', counts.rendering || 0],
-    ['Ready', counts.ready || 0],
+    ['Approved', (counts.ready || 0) + (counts.approved || 0)],
     ['Needs review', counts.awaiting_approval || 0],
-    ['Approved', counts.approved || 0],
+    ['Published', counts.published || 0],
     ['Failed', counts.failed || 0],
   ];
-  html += `<div class="section-hd home-section-hd"><h2>Content pipeline</h2>
-    <button class="btn ghost sm" onclick="UI.go('queue')">Manage posts</button>
+  html += `<div class="section-hd home-section-hd"><h2>Pipeline</h2>
+    <button class="btn ghost sm" onclick="UI.go('queue')">All posts</button>
   </div>
   <div class="card pipeline-summary" aria-label="Post counts by status">
     ${workflow.map(([label, count]) => `<div class="pipeline-count ${label === 'Failed' && count ? 'has-error' : ''}">
@@ -690,7 +680,7 @@ V.overview = () => {
   </div>
   <div class="section-hd home-section-hd">
     <h2>Coming up</h2>
-    <span class="note">Next unpublished posts</span>
+    <span class="note">Next scheduled uploads</span>
   </div>`;
   const rawShowcase = st?.pipeline?.showcase || [];
   const showcase = [];
@@ -769,27 +759,28 @@ V.brain = () => {
 V.queue = () => {
   const a = account();
   if (!a) return noAccount();
+  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
   if (!S.posts.length) {
     return `<div class="empty-state">
       <h3>Nothing queued</h3>
-      <p>Prepare a 15-Reel batch from distinct source material. Cadence renders it, checks each Reel, and publishes eligible posts in spaced slots when autopilot is live.</p>
-      <button class="btn primary" onclick="UI.planReels(15)">Prepare 15 Reels</button>
-      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Test 3 carousel approaches</button>
+      <p>Queue a batch of ${perDay} Reels or test carousels from your sources.</p>
+      <button class="btn primary" onclick="UI.planReels(${perDay})">Plan ${perDay} Reels</button>
+      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Plan 3 carousels</button>
     </div>`;
   }
 
-  const groups = { 'Needs you': [], Scheduled: [], Published: [], Other: [] };
+  const groups = { 'Needs attention': [], Scheduled: [], Published: [], Skipped: [] };
   for (const p of S.posts) {
-    if (p.status === 'awaiting_approval' || p.status === 'failed') groups['Needs you'].push(p);
+    if (p.status === 'awaiting_approval' || p.status === 'failed') groups['Needs attention'].push(p);
     else if (p.status === 'published') groups.Published.push(p);
     else if (['planned', 'ready', 'approved', 'rendering', 'publishing'].includes(p.status))
       groups.Scheduled.push(p);
-    else groups.Other.push(p);
+    else groups.Skipped.push(p);
   }
 
   let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px">
-    <button class="btn primary sm" onclick="UI.planReels(15)">Prepare 15 Reels</button>
-    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Test 3 carousel approaches</button>
+    <button class="btn primary sm" onclick="UI.planReels(${perDay})">Plan ${perDay} Reels</button>
+    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Plan 3 carousels</button>
   </div>`;
   for (const [name, list] of Object.entries(groups)) {
     if (!list.length) continue;
@@ -826,11 +817,11 @@ function postCard(p) {
   const vidSrc = (p.media || []).find(isVideoUrl);
   const imgSrc = (p.media || []).find((m) => !isVideoUrl(m)) || p.gif_url || '';
   const thumbInner = vidSrc
-    ? `<video class="thumb ratio-9x16" src="${esc(vidSrc)}"${p.gif_url ? ` poster="${esc(p.gif_url)}"` : ''} muted loop playsinline autoplay preload="metadata"></video>`
+    ? `<video class="thumb ratio-9x16" src="${esc(vidSrc)}#t=0.05"${p.gif_url ? ` poster="${esc(p.gif_url)}"` : ''} muted loop playsinline preload="metadata" onmouseenter="this.play().catch(()=>{})" onmouseleave="this.pause();try{this.currentTime=0.05}catch{}"></video>`
     : (imgSrc
       ? `<img class="thumb" src="${esc(imgSrc)}" alt="" loading="lazy">`
-      : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'not<br>rendered'}</div>`);
-  const thumb = `<div onclick="UI.inspectPost(${p.id})" style="cursor:pointer" title="Open in Studio Screening Room">${thumbInner}</div>`;
+      : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'pending'}</div>`);
+  const thumb = `<div onclick="UI.inspectPost(${p.id})" style="cursor:pointer" title="Preview in Screening Room">${thumbInner}</div>`;
 
   const metrics = p.status === 'published' ? `<div class="mx">
       <div><b>${fmt(m.reach || 0)}</b> reach</div>
@@ -871,13 +862,8 @@ function postCard(p) {
       <div class="row">
         <span class="tag ${cls}">${esc(label)}</span>
         <span class="fmt">${esc(p.format)}</span>
-        ${p.archetype ? `<span class="tag idle">${esc(String(p.archetype).replace(/_/g, ' '))}</span>` : ''}
-        ${p.format === 'carousel' && p.hook_style ? `<span class="tag violet">Test: ${esc(strategyName(p.hook_style))}</span>` : ''}
-        ${p.gif_url ? `<a class="tag ok" href="${esc(p.gif_url)}" target="_blank" rel="noopener">GIF</a>` : ''}
         <span class="tag idle">${esc(String(p.topic).replace(/_/g, ' '))}</span>
         ${p.cta_keyword ? `<span class="tag violet">DM: ${esc(p.cta_keyword)}</span>` : ''}
-        ${p.is_trial ? '<span class="tag wait" title="Shown to non-followers only">TRIAL</span>' : ''}
-        ${p.recycled_from ? `<span class="tag idle" title="Re-cut of post #${p.recycled_from}">recycled</span>` : ''}
         ${audioTag(p.audio)}
         <span class="hint" style="margin-left:auto">${when(p.published_at || p.scheduled_at)}</span>
       </div>
@@ -1842,11 +1828,11 @@ const UI = {
 
     const beatsHtml = slides.length
       ? `<div class="beat-list">${slides.map((s, i) => `<div class="beat">
-          <div class="bh">${i === 0 ? 'Hook Beat' : i === slides.length - 1 ? 'CTA Beat' : `Beat ${i + 1}`} ${s.headline || s.heading ? '· ' + esc(s.headline || s.heading) : ''}</div>
+          <div class="bh">0${i + 1} · ${i === 0 ? 'Hook' : i === slides.length - 1 ? 'CTA' : `Scene ${i + 1}`}</div>
           ${(s.voiceover || s.spoken) ? `<div class="bt">"${esc(s.voiceover || s.spoken)}"</div>` : ''}
           ${(s.body || s.text || s.visual) ? `<div class="bv">${esc(s.body || s.text || s.visual)}</div>` : ''}
         </div>`).join('')}</div>`
-      : '<div class="hint">Single-frame caption post (no multi-beat slide deck).</div>';
+      : '<div class="hint">Single-frame caption post.</div>';
 
     let actionBtns = `<button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.editPost(${p.id})">Edit</button>`;
     if (p.status === 'planned' || p.status === 'failed') {
@@ -1882,20 +1868,18 @@ const UI = {
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;justify-content:center">${actionBtns}</div>
         </div>
         <div>
-          <div class="beat" style="border-color:rgba(111,216,168,.28);background:rgba(111,216,168,.05);margin-bottom:12px">
-            <div class="bh">Timing Brain &amp; Anti-Spam Slot</div>
+          <div class="beat" style="margin-bottom:12px">
+            <div class="bh">Schedule Slot</div>
             <div class="bt">
-              Scheduled <b>${p.local_time ? esc(`${p.local_day} at ${p.local_time}`) : esc(when(p.scheduled_at))}</b>
-              ${slotPct ? ` · <span style="color:var(--sage)">${slotPct}% attention (${esc(slotWin || 'Peak Window')})</span>` : ''}
+              <b>${p.local_time ? esc(`${p.local_day} · ${p.local_time}`) : esc(when(p.scheduled_at))}</b>
+              ${slotPct ? ` · <span style="color:var(--sage)">${slotPct}% window</span>` : ''}
             </div>
-            <div class="bv">Enforces &ge; 40m gap, max 4 publishes per 3h burst, overnight 23:00–05:59 blackout &amp; jittered minutes.</div>
           </div>
           <div class="beat" style="margin-bottom:12px">
-            <div class="bh">Audio &amp; Mix ${p.archetype ? `<span class="tag idle" style="float:right;font-size:10px">${esc(p.archetype)}</span>` : ''}</div>
+            <div class="bh">Audio</div>
             <div class="bt">&#9834; ${esc(audioLine)}</div>
             ${vids.length && !audio.baked_music
-              ? `<div class="bv" style="margin-top:4px;color:var(--sage)">Instagram attaches the licensed IG track at publish (${(audio.audio_volume || 6) <= 10 ? 'whisper 6% bed — zero speech overlap' : `${audio.audio_volume}% bed`}). Choose preview loudness:</div>
-                 <div style="display:flex;gap:6px;margin-top:6px">
+              ? `<div style="display:flex;gap:6px;margin-top:8px">
                    <button type="button" class="btn ghost sm" onclick="UI.setPreviewVol(0)">Mute IG (0%)</button>
                    <button type="button" class="btn ghost sm" onclick="UI.setPreviewVol(0.08)">Whisper Bed (8%)</button>
                    <button type="button" class="btn ghost sm" onclick="UI.setPreviewVol(0.22)">Groove (22%)</button>

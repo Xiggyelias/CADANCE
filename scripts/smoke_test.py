@@ -1283,6 +1283,23 @@ if _st_row:
     ex("DELETE FROM posts WHERE id=?", (int(_st_row["id"]),))
 ex("DELETE FROM posts WHERE story_fp LIKE '__sg_%'")
 ex("UPDATE accounts SET posts_per_day=? WHERE id=1", (_old_ppd,))
+
+from cadence.content import anim_worlds as _aw_test, render_hyperframes as _rh_test  # noqa: E402
+_fit_asking = [{"text": "Stop asking if your workout needs a gym", "support": "", "voiceover": ""}]
+_fit_broll_a = _aw_test.scene_broll_files("fitness", _fit_asking, seed_key="reel32")
+_fit_broll_b = _aw_test.scene_broll_files("fitness", _fit_asking, seed_key="reel33")
+check("scene_broll_files ignores 'skin' inside 'asking' & rotates photos by seed",
+      not any(x.startswith("skincare") for x in _fit_broll_a) and _fit_broll_a[0] != _fit_broll_b[0],
+      f"a={_fit_broll_a} b={_fit_broll_b}")
+_phrases_s3 = _rh_test._group_karaoke_phrases([
+    {"text": "Watch", "start": 0.1, "end": 0.4, "scene": 0},
+    {"text": "this", "start": 1.2, "end": 1.5, "scene": 0},
+    {"text": "Step", "start": 3.5, "end": 3.9, "scene": 1},
+    {"text": "Guide", "start": 14.0, "end": 14.5, "scene": 3},
+])
+check("Scene 3 captions suppressed on 3D book reveal",
+      all(all(w["t"] != "Guide" for w in p.get("words", [])) for p in _phrases_s3),
+      str(_phrases_s3))
 check("whisper music bed stays <= 8% under voiceover",
       audio_mod._duck(audio_mod.AudioChoice(audio_volume=100), has_voiceover=True).audio_volume <= 8)
 

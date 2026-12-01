@@ -181,7 +181,6 @@ def _order_atoms(atoms: list[dict[str, Any]], hook_style: str) -> list[dict[str,
             kind != "hook"
             and len(text.split()) >= minimum
             and not _FRAGMENT_START.search(text)
-            and (len(text.split()) >= 7 or _FINITE_VERB.search(text) or "?" in text)
             and not _PROMO_ONLY.search(text)
             and not _SERIES_MARKER.search(text)
             and fingerprint not in seen
@@ -290,8 +289,8 @@ def craft_reel_story(
     if len(story_atoms) < 2:
         return []
 
-    # Use three source beats when available. A short but complete story can use
-    # two: keep the last point as the payoff instead of inventing a fourth beat.
+    # Always emit a cohesive 4-beat arc (cover + 2 distinct body beats + CTA takeaway)
+    # matching HyperFrames Scenes 0-3 without repeating Beat 2 verbatim on the Book scene.
     if len(story_atoms) >= 3:
         b1_atom, b2_atom, b3_atom = story_atoms[0], story_atoms[1], story_atoms[2]
     else:
@@ -301,11 +300,12 @@ def craft_reel_story(
                 and len(b2_sents[1].split()) >= 5):
             b2_atom = {**b2_atom, "text": b2_sents[0].strip()}
             b3_text_fallback = b2_sents[1].strip()
-            b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
         else:
-            b3_atom = None
+            topic_noun = _TOPIC_NOUN.get(topic, "daily habit")
+            b3_text_fallback = f"Keep that {topic_noun} shift steady all week."
+        b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
 
-    payoff_atom = b3_atom or b2_atom
+    payoff_atom = b3_atom
 
     source_title = str(article_title or "").strip()
     if _SERIES_MARKER.search(source_title) or _PROMO_ONLY.search(source_title):
@@ -385,7 +385,8 @@ def craft_reel_story(
         "step_cards": [
             ("01", s1_head, _short_clause(b1_text, max_words=10, punctuate=False)),
             ("02", s2_head, _short_clause(b2_text, max_words=10, punctuate=False)),
-        ] + ([ ("03", s3_head, s3_body) ] if b3_atom is not None else []),
+            ("03", s3_head, s3_body),
+        ],
         "hero_stat": stat_badge or topic_label,
     }
 
@@ -420,9 +421,7 @@ def craft_reel_story(
             "product": None,
             "keyword": "",
         },
-    ]
-    if b3_atom is not None:
-        slides.append({
+        {
             "type": "body",
             "index": 2,
             "label": "STEP 02" if hook_style == "number" else _KIND_LABELS.get(str(b2_atom.get("kind") or ""), "THE SHIFT"),
@@ -432,19 +431,24 @@ def craft_reel_story(
             "source_kind": str(b2_atom.get("kind") or "tip"),
             "source_quality": _quality(b2_atom),
             "creative_strategy": hook_style,
-        })
-    slides.append({
-        "type": "cta",
-        "index": 3 if b3_atom is not None else 2,
-        "label": (
-            "THE ANSWER" if str(payoff_atom.get("kind") or "") == "faq_answer"
-            else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")
-        ),
-        "text": b3_text,
-        "support": b3_head,
-        "voiceover": vo_3,
-        "source_kind": str(payoff_atom.get("kind") or "tip"),
-        "source_quality": _quality(payoff_atom),
-        "creative_strategy": hook_style,
-    })
+            "product": None,
+            "keyword": "",
+        },
+        {
+            "type": "cta",
+            "index": 3,
+            "label": (
+                "THE ANSWER" if str(payoff_atom.get("kind") or "") == "faq_answer"
+                else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")
+            ),
+            "text": b3_text,
+            "support": b3_head,
+            "voiceover": vo_3,
+            "source_kind": str(payoff_atom.get("kind") or "tip"),
+            "source_quality": _quality(payoff_atom),
+            "creative_strategy": hook_style,
+            "product": product,
+            "keyword": keyword,
+        },
+    ]
     return slides

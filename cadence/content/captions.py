@@ -246,7 +246,10 @@ def compose_offline(
 
     handle = str(getattr(brand, "handle", "") or "").strip().lstrip("@")
     follow = f" Follow @{handle} for more simple, source-based stories." if handle else " Follow for more simple, source-based stories."
-    cta = "Read the full article and find the guides through the link in my profile." + follow
+    if cta_keyword:
+        cta = f'Comment "{cta_keyword}" and I\'ll send you the full guide.' + follow
+    else:
+        cta = "Read the full article and find the guides through the link in my profile." + follow
 
     parts = [hook, ""]
     if body_lines:
