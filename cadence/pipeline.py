@@ -700,7 +700,7 @@ def publish_post(post_id: int) -> bool:
             "SELECT followers FROM account_metrics WHERE account_id=? ORDER BY captured_at DESC LIMIT 1",
             (account_id,),
         )
-        known_followers = int((latest_m or {}).get("followers") or 0)
+        known_followers = int(latest_m["followers"] or 0) if latest_m else 0
         spec = MediaSpec(
             format=post["format"],
             files=media,

@@ -1226,6 +1226,43 @@ check("GraphAdapter falls back from 10/2207081 trial block to regular reel",
       _ftg_res.media_id == "ig_999" and len(_ftg.calls) == 2 and _ftg.calls[0]["trial"] and not _ftg.calls[1]["trial"],
       str(_ftg.calls))
 
+# Ensure publish_post handles sqlite3.Row from account_metrics cleanly
+_mf_dir = pathlib.Path(_tmp) / "pub_row_test"
+_mf_dir.mkdir(exist_ok=True)
+_mf_mp4 = _mf_dir / "ok.mp4"
+_mf_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1200)
+_pub_slides = json.dumps([
+    {"type": "cover", "text": "Why afternoon cravings hit right at three"},
+    {"type": "body", "index": 1, "text": "Light midday meals drop blood sugar early."},
+    {"type": "body", "index": 2, "text": "Add twenty grams of protein at lunch today."},
+    {"type": "cta", "index": 3, "text": "Keep steady energy into dinner cleanly."},
+])
+_pub_cap = (
+    "Why afternoon cravings hit right at three\n\n"
+    "Light midday meals drop blood sugar early. "
+    "Add twenty grams of protein at lunch today. "
+    "Keep steady energy into dinner cleanly. Educational content, not medical advice."
+)
+_orig_acct_st = str((q1("SELECT status FROM accounts WHERE id=1") or {"status": "active"})["status"])
+ex("UPDATE accounts SET status='active' WHERE id=1")
+ex("INSERT INTO account_metrics(account_id,captured_at,followers,following,media_count,reach_28d) VALUES(1,?,38,7,84,0)", (now(),))
+ex(
+    "INSERT INTO posts(account_id,format,topic,hook_style,title,caption,slides_json,media_json,status,scheduled_at,created_at,is_trial) "
+    "VALUES(1,'reel','nutrition','plain','Why afternoon cravings hit right at three',?,?,?,'approved',?,?,1)",
+    (_pub_cap, _pub_slides, f"[\"{_mf_mp4.as_posix()}\"]", now() - 60, now() - 60),
+)
+_pr_row = q1("SELECT id FROM posts WHERE title='Why afternoon cravings hit right at three' ORDER BY id DESC LIMIT 1")
+if _pr_row:
+    _pid = int(_pr_row["id"])
+    _ok_pub = pipe_mod.publish_post(_pid)
+    _after_pub = q1("SELECT status, error FROM posts WHERE id=?", (_pid,))
+    check("publish_post reads sqlite3.Row account_metrics followers cleanly",
+          _ok_pub is True and _after_pub is not None and _after_pub["status"] == "published",
+          f"ok={_ok_pub} after={dict(_after_pub) if _after_pub else None}")
+    ex("DELETE FROM posts WHERE id=?", (_pid,))
+ex("DELETE FROM account_metrics WHERE account_id=1 AND followers=38 AND media_count=84")
+ex("UPDATE accounts SET status=? WHERE id=1", (_orig_acct_st,))
+
 # Companion Story teaser still schedules even with >2 Reels in queue
 _old_ppd = float((q1("SELECT posts_per_day FROM accounts WHERE id=1") or {"posts_per_day": 1.5})["posts_per_day"] or 1.5)
 ex("UPDATE accounts SET posts_per_day=15 WHERE id=1")
