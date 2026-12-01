@@ -186,7 +186,7 @@ def scene_backdrop_image(
 ) -> Image.Image | None:
     """Load an editorial scene photo progressing from tension to resolution across slides."""
     try:
-        from .anim_worlds import SCENE_BROLL, SCENE_PHOTOS, _TOPIC_POOL
+        from .anim_worlds import SCENE_BROLL, SCENE_PHOTOS, _TOPIC_POOL, _visual_rotation_index
 
         pair = SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"]
         arc = _SCENE_ARCS.get(topic)
@@ -204,7 +204,7 @@ def scene_backdrop_image(
         # image for the last beat when it exists in the pool.
         close = pair[-1] if (settings().assets_path / "scenes" / pair[-1]).exists() else pool[-1]
         open_pool = [fname for fname in pool if fname != close] or pool
-        offset = random.Random(str(visual_seed)).randrange(len(open_pool))
+        offset = _visual_rotation_index(visual_seed, len(open_pool))
         if total_slides > 1 and index >= total_slides - 1:
             fname = close
         else:
@@ -243,14 +243,14 @@ def _with_scene_backdrop(
     while grounding Carousels and Stories in the same visual world as Reels.
     """
     try:
-        from .anim_worlds import SCENE_PHOTOS, _TOPIC_POOL
+        from .anim_worlds import SCENE_PHOTOS, _TOPIC_POOL, _visual_rotation_index
 
         pool = [
             fn for fn in (_TOPIC_POOL.get(topic) or [])
             if (settings().assets_path / "scenes" / fn).exists()
         ]
         if pool:
-            idx = random.Random(str(visual_seed or topic)).randrange(len(pool))
+            idx = _visual_rotation_index(visual_seed or topic, len(pool))
             fname = pool[idx]
         else:
             fname = (SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"])[0]
@@ -402,6 +402,7 @@ def frame_border(draw: ImageDraw.ImageDraw, size: tuple[int, int],
 def _cover_centered(
     text: str, brand: Brand, topic: str, *, size=FEED, kicker: str = "",
     subtitle: str = "", page: tuple[int, int] | None = None,
+    visual_seed: int | str = 0,
 ) -> Image.Image:
     """Poster treatment: centred type between two hairline rules.
 
@@ -411,7 +412,7 @@ def _cover_centered(
     """
     pal = brand.palette_for(topic)
     img = make_canvas(size, pal, "soft")
-    img = _with_scene_backdrop(img, topic, pal, strength=0.22)
+    img = _with_scene_backdrop(img, topic, pal, strength=0.22, visual_seed=visual_seed)
     draw = ImageDraw.Draw(img)
     w, h = size
     inner = w - MARGIN * 2
@@ -493,7 +494,7 @@ def render_cover(
     layout = _layout_of(brand)
     if layout == "centered":
         return _cover_centered(text, brand, topic, size=size, kicker=kicker,
-                               subtitle=subtitle, page=page)
+                               subtitle=subtitle, page=page, visual_seed=visual_seed)
 
     pal = brand.palette_for(topic)
     photo_bg = scene_backdrop_image(
@@ -586,7 +587,7 @@ def render_body(
             draw_pal = pal
     else:
         img = make_canvas(size, pal, "soft")
-        img = _with_scene_backdrop(img, topic, pal, strength=0.18)
+        img = _with_scene_backdrop(img, topic, pal, strength=0.18, visual_seed=visual_seed)
         draw_pal = pal
     draw = ImageDraw.Draw(img)
     w, h = size

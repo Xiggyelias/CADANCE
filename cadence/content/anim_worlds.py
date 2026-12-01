@@ -301,6 +301,22 @@ def _derived_cuts(topic: str) -> tuple[str, str, str, str, str] | None:
     return None
 
 
+def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
+    """Choose a stable scene slot, cycling sequential post IDs without repeats."""
+    if pool_size <= 1:
+        return 0
+    try:
+        post_id = int(seed)
+    except (TypeError, ValueError):
+        post_id = 0
+    if post_id > 0:
+        return (post_id - 1) % pool_size
+    key = str(seed or "")
+    if not key:
+        return 0
+    return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big") % pool_size
+
+
 def scene_broll_files(
     topic: str,
     slides: list[dict[str, Any]] | None = None,
@@ -332,11 +348,9 @@ def scene_broll_files(
     ]
     if base_pool and len(base_pool) >= 2:
         effective_seed = seed_key or (str(slides[0].get("text") or "") if slides else "")
-        idx = (
-            int.from_bytes(hashlib.sha256(effective_seed.encode("utf-8")).digest()[:4], "big")
-            if effective_seed
-            else 0
-        )
+        # Render jobs pass post IDs, so adjacent posts rotate through unique
+        # openings instead of colliding after a random hash.
+        idx = _visual_rotation_index(effective_seed, len(base_pool))
         rotated = [base_pool[(idx + offset) % len(base_pool)] for offset in range(5)]
         return (rotated[0], rotated[1], rotated[2], rotated[3], rotated[4])
 

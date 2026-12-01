@@ -466,7 +466,7 @@ def api_overview(_: bool = Auth) -> Any:
     for a in accounts:
         aid = int(a["id"])
         latest = q1(
-            """SELECT followers, reach_28d FROM account_metrics
+            """SELECT followers, reach_28d, captured_at FROM account_metrics
                 WHERE account_id=? ORDER BY captured_at DESC LIMIT 1""", (aid,)
         )
         prev = q1(
@@ -503,9 +503,18 @@ def api_overview(_: bool = Auth) -> Any:
         reel_plays = q1(
             """SELECT COALESCE(SUM((SELECT m.plays FROM metrics m
                                      WHERE m.post_id=p.id
-                                     ORDER BY m.captured_at DESC LIMIT 1)),0) n
+                                     ORDER BY m.captured_at DESC, m.id DESC LIMIT 1)),0) n
                  FROM posts p
                 WHERE p.account_id=? AND p.format='reel' AND p.status='published'""",
+            (aid,),
+        )
+        metrics_state = q1(
+            """SELECT MAX(m.captured_at) updated_at, COUNT(DISTINCT p.id) measured_posts,
+                      COUNT(DISTINCT CASE WHEN p.format='reel' THEN p.id END) measured_reels
+                 FROM posts p JOIN metrics m ON m.id=(
+                      SELECT id FROM metrics WHERE post_id=p.id
+                       ORDER BY captured_at DESC, id DESC LIMIT 1)
+                WHERE p.account_id=? AND p.status='published'""",
             (aid,),
         )
         rendered_ready = q1(
@@ -531,13 +540,17 @@ def api_overview(_: bool = Auth) -> Any:
                                  "status", "autopilot", "timezone", "posts_per_day")},
             "followers": followers,
             "posts_per_day": min(MAX_POSTS_PER_DAY, max(0.25, float(a.get("posts_per_day") or MAX_POSTS_PER_DAY))),
-            "followers_delta_7d": followers - int(prev["followers"]) if prev else 0,
+            "followers_delta_7d": followers - int(prev["followers"]) if prev else None,
             "reach_28d": int(latest["reach_28d"]) if latest else 0,
+            "profile_updated_at": int(latest["captured_at"] or 0) if latest else 0,
             "queued": int(queued["n"]) if queued else 0,
             "awaiting_approval": int(pending["n"]) if pending else 0,
             "published_7d": int(published_7d["n"]) if published_7d else 0,
             "published_today": int(published_today["n"]) if published_today else 0,
             "reel_plays": int(reel_plays["n"]) if reel_plays else 0,
+            "metrics_updated_at": int(metrics_state["updated_at"] or 0) if metrics_state else 0,
+            "measured_posts": int(metrics_state["measured_posts"] or 0) if metrics_state else 0,
+            "measured_reels": int(metrics_state["measured_reels"] or 0) if metrics_state else 0,
             "rendered_ready": int(rendered_ready["n"]) if rendered_ready else 0,
             "next_publish_at": int(next_pub["t"] or 0) if next_pub else 0,
             "shield": {
@@ -1325,26 +1338,61 @@ def api_post_music_preview(post_id: int, _: bool = Auth) -> Any:
 
 @app.get("/api/accounts/{account_id}/analytics")
 def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
+    days = max(1, min(90, int(days)))
     since = now() - days * 86400
     growth = rows_to_dicts(q(
         """SELECT captured_at, followers, reach_28d FROM account_metrics
             WHERE account_id=? AND captured_at > ? ORDER BY captured_at""",
         (account_id, since),
     ))
+    # Insights are cumulative snapshots. Use only each post's newest snapshot,
+    # otherwise frequently measured posts are counted several times.
     by_format = rows_to_dicts(q(
-        """SELECT p.format,
-                  COUNT(DISTINCT p.id) posts,
-                  AVG(m.reach) avg_reach,
-                  AVG(m.saves) avg_saves,
-                  AVG(m.shares) avg_shares
-             FROM posts p JOIN metrics m ON m.post_id = p.id
-            WHERE p.account_id=? AND p.published_at > ?
-            GROUP BY p.format""",
+        """WITH latest AS (
+                 SELECT m.* FROM metrics m
+                  WHERE m.id=(SELECT id FROM metrics WHERE post_id=m.post_id
+                               ORDER BY captured_at DESC, id DESC LIMIT 1)
+             )
+             SELECT p.format,
+                    COUNT(DISTINCT p.id) posts,
+                    COUNT(m.id) measured_posts,
+                    AVG(m.reach) avg_reach,
+                    AVG(m.saves) avg_saves,
+                    AVG(m.shares) avg_shares,
+                    SUM(m.reach) reach,
+                    SUM(m.plays) plays,
+                    MAX(m.captured_at) metrics_updated_at
+               FROM posts p LEFT JOIN latest m ON m.post_id=p.id
+              WHERE p.account_id=? AND p.status='published' AND p.published_at > ?
+              GROUP BY p.format""",
         (account_id, since),
     ))
+    performance = q1(
+        """WITH latest AS (
+                 SELECT m.* FROM metrics m
+                  WHERE m.id=(SELECT id FROM metrics WHERE post_id=m.post_id
+                               ORDER BY captured_at DESC, id DESC LIMIT 1)
+             )
+             SELECT COUNT(DISTINCT p.id) published_posts,
+                    COUNT(m.id) measured_posts,
+                    COALESCE(SUM(m.reach),0) reach,
+                    COALESCE(SUM(m.plays),0) plays,
+                    COALESCE(SUM(m.likes),0) likes,
+                    COALESCE(SUM(m.comments),0) comments,
+                    COALESCE(SUM(m.saves),0) saves,
+                    COALESCE(SUM(m.shares),0) shares,
+                    COALESCE(SUM(m.follows),0) follows,
+                    COALESCE(SUM(m.profile_taps),0) profile_taps,
+                    MAX(m.captured_at) metrics_updated_at
+               FROM posts p LEFT JOIN latest m ON m.post_id=p.id
+              WHERE p.account_id=? AND p.status='published' AND p.published_at > ?""",
+        (account_id, since),
+    )
     return {
+        "days": days,
         "growth": growth,
         "by_format": by_format,
+        "performance": row_to_dict(performance) or {},
         "arms": strategy.leaderboard(account_id),
         "creative_tests": strategy.treatment_results(account_id),
         "format_mix": strategy.current_format_mix(account_id),
@@ -1428,10 +1476,9 @@ def api_studio(account_id: int, _: bool = Auth) -> Any:
 
     rendered_rows = q(
         """SELECT * FROM posts
-            WHERE account_id=? AND status IN ('ready','awaiting_approval','approved','published')
+            WHERE account_id=? AND status IN ('ready','awaiting_approval','approved')
               AND media_json IS NOT NULL AND media_json != '' AND media_json != '[]'
-            ORDER BY CASE WHEN status='published' THEN 1 ELSE 0 END ASC,
-                     scheduled_at ASC LIMIT 12""",
+            ORDER BY scheduled_at ASC, id ASC LIMIT 12""",
         (account_id,),
     )
     upcoming_rows = q(

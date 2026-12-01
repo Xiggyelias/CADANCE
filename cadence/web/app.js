@@ -55,21 +55,22 @@ const S = {
 };
 
 const VIEWS = [
-  { id: 'overview',  label: 'Home', sub: 'Today’s posts, the next publish, and anything that needs your attention.' },
-  { id: 'brain',     label: 'Learning & safety', sub: 'What the content tests are learning and which posts need a source check.' },
-  { id: 'queue',     label: 'Posts', sub: 'Reels and carousels being prepared, scheduled, or reviewed.' },
-  { id: 'library',   label: 'Ideas', sub: 'Source articles and content ideas Cadence can safely use.' },
-  { id: 'funnel',    label: 'Messages', sub: 'Comment replies and links sent when people ask.' },
-  { id: 'analytics', label: 'Performance', sub: 'Reach, watch time, saves, shares, and sales.' },
-  { id: 'report',    label: 'Results', sub: 'A shareable summary of account progress.' },
+  { id: 'overview',  label: 'Home', sub: 'Publishing status, what is next, and your latest results.' },
+  { id: 'brain',     label: 'Learning', sub: 'Content experiments and the safety checks that need a source review.' },
+  { id: 'queue',     label: 'Posts', sub: 'Everything being prepared, scheduled, reviewed, or already published.' },
+  { id: 'library',   label: 'Ideas & sources', sub: 'Articles and reusable ideas Cadence can turn into posts.' },
+  { id: 'funnel',    label: 'Messages', sub: 'Replies and links sent when people ask for more.' },
+  { id: 'analytics', label: 'Analytics', sub: 'What was published, what people did, and when the data was last updated.' },
+  { id: 'report',    label: 'Reports', sub: 'A shareable summary of account progress.' },
   { id: 'ads',       label: 'Ads', sub: 'Paid campaigns and spending controls.' },
   { id: 'settings',  label: 'Settings', sub: 'Account, publishing pace, connection, and visual style.' },
 ];
 
 const NAV_GROUPS = [
   { id: 'home', label: 'Home', home: 'overview', views: ['overview'] },
-  { id: 'content', label: 'Posts', home: 'queue', views: ['queue', 'library'] },
-  { id: 'growth', label: 'Results', home: 'analytics', views: ['analytics', 'report', 'brain', 'funnel', 'ads'] },
+  { id: 'content', label: 'Content', home: 'queue', views: ['queue', 'library'] },
+  { id: 'growth', label: 'Insights', home: 'analytics', views: ['analytics', 'report', 'brain', 'ads'] },
+  { id: 'messages', label: 'Messages', home: 'funnel', views: ['funnel'] },
   { id: 'settings', label: 'Settings', home: 'settings', views: ['settings'] },
 ];
 
@@ -261,6 +262,10 @@ function setupStrip(o) {
     action = o.dry_run
       ? `<button class="btn sm" disabled title="Complete the setup items first">Start automatic publishing</button>`
       : '<button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>';
+  } else if (!o.scheduler?.running) {
+    label = 'Background scheduler is stopped';
+    detail = 'Automatic rendering and publishing are not running. Restart the Cadence service to resume scheduled work.';
+    tone = 'urgent';
   } else if (o.dry_run) {
     label = 'Preview mode';
     detail = 'Posts can be planned and rendered, but nothing is sent to Instagram.';
@@ -326,7 +331,7 @@ function renderRail() {
         aria-hidden="true">${esc(a.handle[0].toUpperCase())}</div>
       <div class="meta">
         <div class="h">@${esc(a.handle)}</div>
-        <div class="s">${fmt(a.followers)} followers</div>
+        <div class="s">${a.profile_updated_at ? `${fmt(a.followers)} followers` : 'Insights pending'}</div>
       </div>
       <i class="pulse ${cls}" aria-hidden="true"></i>
     </button>`;
@@ -374,6 +379,8 @@ function renderHeader() {
   if (S.view === 'library' && a) {
     actions = `<button class="btn ghost sm" onclick="UI.runJob('ingest')">Poll blog</button>
       <button class="btn sm" onclick="UI.atomise()">Re-atomise</button>`;
+  } else if (S.view === 'overview' || S.view === 'analytics') {
+    actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
   } else if (S.view === 'brain' && a) {
     actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh results</button>`;
   }
@@ -593,7 +600,7 @@ const SCOPE_META = {
 };
 
 function studioFeed(events) {
-  if (!events?.length) return '<div class="hint">Studio telemetry will stream here once autonomous tasks run.</div>';
+  if (!events?.length) return '<div class="hint">No recent system activity.</div>';
   return `<div class="feed-list">${events.slice(0, 18).map((e) => {
     const [bCls, bLbl] = SCOPE_META[e.scope] || ['idle', String(e.scope || 'SYS').toUpperCase()];
     const cls = (e.level === 'error' || e.level === 'warn') ? 'err' : bCls;
@@ -618,18 +625,20 @@ V.overview = () => {
 
   const a = account() || o.accounts[0];
   const st = S.studio;
-  const lib = a.library || {};
+  const counts = st?.pipeline?.counts || {};
   const perDay = Math.max(1, Number(a.posts_per_day) || 15);
   const today = Math.max(0, Number(a.published_today) || 0);
   const reelPlays = Math.max(0, Number(a.reel_plays) || 0);
-  const viewGoalPct = Math.min(100, reelPlays / 1000000 * 100);
+  const playGoalPct = Math.min(100, reelPlays / 1000000 * 100);
   const blocked = !!((o.config_gaps || []).length || !o.scheduler?.running);
   const liveAuto = !o.dry_run && !o.paused && !blocked
     && (!!o.autopilot || !!a.autopilot);
   const queueHint = liveAuto
     ? 'After rendering, each Reel publishes automatically in a spaced, audience-timed slot.'
     : blocked && !o.dry_run && !o.paused && (!!o.autopilot || !!a.autopilot)
-      ? 'Automatic publishing is enabled but blocked. Fix the setup item above; due posts will resume automatically.'
+      ? (o.scheduler?.running
+        ? 'Automatic publishing is enabled but blocked. Resolve the setup item above to resume.'
+        : 'Automatic publishing is enabled, but the background scheduler is stopped. Restart the Cadence service to resume.')
     : o.dry_run
       ? 'Cadence will render the batch. Instagram publishing starts only after live autopilot is enabled.'
       : 'Cadence will render the batch. Posts wait for approval until autopilot is enabled.';
@@ -637,39 +646,73 @@ V.overview = () => {
   if (a.last_error) {
     html += `<div class="banner danger"><div><b>Instagram needs attention</b><br>${esc(a.last_error)}</div></div>`;
   }
-  html += `<div class="card batch-card">
+  html += `<div class="card batch-card home-batch">
     <div class="batch-copy">
-      <div class="eyebrow">YOUR NEXT CONTENT BATCH</div>
-      <h2>15 distinct Reels, built from your sources</h2>
-      <p>Each Reel makes one clear promise and delivers the answer in the same video. No numbered episode cliffhangers.</p>
-      <div class="hint">Preparing this batch sets the selected account to a 15-per-day target. Posts are still spaced through active hours.</div>
+      <div class="eyebrow">NEXT ACTION</div>
+      <h2>Prepare 15 Reels from your sources</h2>
+      <p>Cadence drafts the posts, renders them, then schedules eligible Reels automatically.</p>
       <div class="hint">${esc(queueHint)}</div>
-      <div class="goal-progress">
-        <div title="Sum of Instagram-reported plays across published Reels; replays are included."><span>Cumulative Reel plays toward 1 million</span><b>${fmt(reelPlays)} · ${viewGoalPct.toFixed(1)}%</b></div>
-        <div class="bar-track"><div class="bar-fill" style="width:${viewGoalPct}%"></div></div>
-      </div>
     </div>
-    <button class="btn primary" onclick="UI.planReels(15)">Prepare 15 Reels</button>
+    <div class="home-actions">
+      <button class="btn primary" onclick="UI.planReels(15)">Prepare 15 Reels</button>
+      <button class="btn ghost" onclick="UI.go('queue')">Open posts</button>
+    </div>
   </div>
-  <div class="grid c4">
+  <div class="grid c4 home-stats">
     ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`,
       `${esc(a.timezone || 'Local time')} · delivery is spaced`, 'sage')}
-    ${statCard('Posts in motion', fmt(a.queued),
-      `${a.awaiting_approval || 0} waiting for review`)}
-    ${statCard('Next post', a.next_publish_at ? when(a.next_publish_at) : 'Nothing scheduled',
+    ${statCard('Reach · last 28 days', a.profile_updated_at ? fmt(a.reach_28d) : '—',
+      a.profile_updated_at ? `Account data updated ${when(a.profile_updated_at)}` : 'Waiting for account insights')}
+    ${statCard('Reel plays · total', a.measured_reels ? fmt(reelPlays) : '—',
+      a.metrics_updated_at ? `${a.measured_reels || 0} Reels measured · updated ${when(a.metrics_updated_at)}` : 'Waiting for post insights', 'sage')}
+    ${statCard('Next scheduled post', a.next_publish_at ? when(a.next_publish_at) : 'None scheduled',
       esc(a.timezone || 'Local time'))}
-    ${statCard('Reach (28 days)', fmt(a.reach_28d),
-      `${a.published_7d || 0} posts published this week`)}
+  </div>
+  <div class="home-goal" title="Sum of the latest Instagram play count for each published Reel">
+    <div><span>Reel plays toward 1 million</span><b>${a.measured_reels ? `${fmt(reelPlays)} · ${playGoalPct.toFixed(1)}%` : 'Waiting for insights'}</b></div>
+    <div class="bar-track"><div class="bar-fill" style="width:${playGoalPct}%"></div></div>
   </div>`;
 
-  const showcase = st?.pipeline?.showcase || [];
-  html += `<div class="section-hd">
+  const workflow = [
+    ['Planned', counts.planned || 0],
+    ['Rendering', counts.rendering || 0],
+    ['Ready', counts.ready || 0],
+    ['Needs review', counts.awaiting_approval || 0],
+    ['Approved', counts.approved || 0],
+    ['Failed', counts.failed || 0],
+  ];
+  html += `<div class="section-hd home-section-hd"><h2>Content pipeline</h2>
+    <button class="btn ghost sm" onclick="UI.go('queue')">Manage posts</button>
+  </div>
+  <div class="card pipeline-summary" aria-label="Post counts by status">
+    ${workflow.map(([label, count]) => `<div class="pipeline-count ${label === 'Failed' && count ? 'has-error' : ''}">
+      <span>${label}</span><b>${fmt(count)}</b></div>`).join('')}
+  </div>
+  <div class="section-hd home-section-hd">
     <h2>Coming up</h2>
-    <button class="btn ghost sm" onclick="UI.go('queue')">Open posts</button>
+    <span class="note">Next unpublished posts</span>
   </div>`;
+  const rawShowcase = st?.pipeline?.showcase || [];
+  const showcase = [];
+  const seenVisuals = new Set();
+  for (const p of rawShowcase) {
+    if (p.status === 'published') continue;
+    const visual = (p.media || []).find((m) => !isVideoUrl(m))
+      || (p.media || []).find(isVideoUrl) || p.gif_url || '';
+    const key = String(visual).split('?')[0];
+    if (key && seenVisuals.has(key)) continue;
+    if (key) seenVisuals.add(key);
+    showcase.push(p);
+    if (showcase.length === 4) break;
+  }
   html += showcase.length
-    ? `<div class="filmstrip">${showcase.slice(0, 3).map(filmstripCard).join('')}</div>`
+    ? `<div class="filmstrip">${showcase.map(filmstripCard).join('')}</div>`
     : `<div class="card"><div class="hint">No posts are scheduled yet. Prepare a batch above; Cadence will render it and use the scheduled slots.</div></div>`;
+
+  const events = st?.pipeline?.events || [];
+  html += `<div class="section-hd home-section-hd"><h2>Recent activity</h2>
+    <span class="note">Latest system updates</span></div>
+    <div class="card home-activity">${studioFeed(events.slice(0, 5))}</div>`;
 
   return html;
 };
@@ -1008,13 +1051,28 @@ V.analytics = () => {
     label: new Date(g.captured_at * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
   }));
   const rev = an.revenue || {};
+  const perf = an.performance || {};
+  const measured = Number(perf.measured_posts) || 0;
+  const updated = Number(perf.metrics_updated_at) || 0;
 
   let html = `<div class="grid c4">
-    ${statCard('Revenue', money(rev.revenue || 0), `${rev.days}d window`, 'gold')}
-    ${statCard('Sales', fmt(rev.sales || 0), `${fmt(rev.clicks || 0)} clicks`)}
-    ${statCard('Click→sale', pct(rev.cvr || 0))}
-    ${statCard('Followers', fmt(a.followers),
-      `${a.followers_delta_7d >= 0 ? '+' : ''}${fmt(a.followers_delta_7d)} in 7d`, 'sage')}
+    ${statCard('Reach', measured ? fmt(perf.reach) : '—', `${measured} of ${fmt(perf.published_posts || 0)} published posts measured`)}
+    ${statCard('Reel plays', measured ? fmt(perf.plays) : '—', measured ? `Latest data ${when(updated)}` : 'Waiting for Instagram insights', 'sage')}
+    ${statCard('Saves · shares', measured ? `${fmt(perf.saves)} · ${fmt(perf.shares)}` : '—', measured ? `${fmt(perf.likes)} likes · ${fmt(perf.comments)} comments` : 'No post data received yet')}
+    ${statCard('Followers', a.profile_updated_at ? fmt(a.followers) : '—',
+      a.profile_updated_at ? (a.followers_delta_7d === null ? `No 7-day baseline · updated ${when(a.profile_updated_at)}` : `${a.followers_delta_7d >= 0 ? '+' : ''}${fmt(a.followers_delta_7d)} in 7d · updated ${when(a.profile_updated_at)}`) : 'Waiting for account insights', 'sage')}
+  </div>`;
+
+  html += `<div class="analytics-meta">${updated
+    ? `Post insights are current through ${new Date(updated * 1000).toLocaleString()}. Totals use the latest available snapshot for each post.`
+    : 'No post insights have been synced yet. Published posts appear here after Instagram returns their first measurements.'}
+    <span>${fmt(perf.published_posts || 0)} posts published · ${an.days || 30}-day window</span></div>`;
+
+  html += `<div class="grid c4 analytics-commerce">
+    ${statCard('Tracked revenue', money(rev.revenue || 0), `${rev.days || an.days || 30}-day link window`, 'gold')}
+    ${statCard('Link sales', fmt(rev.sales || 0), `${fmt(rev.clicks || 0)} tracked clicks`)}
+    ${statCard('Click to sale', pct(rev.cvr || 0), 'Tracked link conversions')}
+    ${statCard('Attributed follows', measured ? fmt(perf.follows || 0) : '—', measured ? `${fmt(perf.profile_taps || 0)} profile visits` : 'No post data received yet')}
   </div>`;
 
   html += `<div class="section-hd"><h2>Follower growth</h2></div>
@@ -1026,10 +1084,11 @@ V.analytics = () => {
   html += `<div class="split" style="margin-top:14px">
     <div class="card">
       <h3>Average reach by format</h3>
-      <div class="hint">Reels normally win cold reach; carousels win saves. The planner
-        holds the mix inside a band so one lucky post cannot take over the feed.</div>
+      <div class="hint">Each published post is counted once, using its latest Instagram insights snapshot.</div>
       <div style="margin-top:16px">
-        ${bf.map((f) => barRow(f.format, Math.round(f.avg_reach || 0), maxReach)).join('')
+        ${bf.map((f) => Number(f.measured_posts)
+          ? `${barRow(`${f.format} · ${f.measured_posts} measured`, Math.round(f.avg_reach || 0), maxReach)}<div class="hint" style="margin:-3px 0 10px 12px">${f.avg_saves == null ? '—' : fmt(Math.round(f.avg_saves))} avg saves · ${f.avg_shares == null ? '—' : fmt(Math.round(f.avg_shares))} avg shares</div>`
+          : `<div class="bar-row"><div class="lbl">${esc(f.format)}</div><div class="hint">No post insights synced yet</div></div>`).join('')
           || '<div class="hint">No published posts with metrics yet.</div>'}
       </div>
     </div>
@@ -1579,6 +1638,7 @@ const UI = {
   pick(id) {
     S.accountId = id;
     S.studio = null;
+    S.analytics = null;
     localStorage.setItem('cadence.account', id);
     UI.loadView();
     render();
@@ -2283,7 +2343,7 @@ async function loadCore() {
     // unsaved edits, so only the sidebar chrome refreshes here.
     if (S.view === 'settings') { renderRail(); return; }
 
-    if (S.view === 'overview' || S.view === 'brain' || S.view === 'queue') await UI.loadView();
+    if (S.view === 'overview' || S.view === 'brain' || S.view === 'queue' || S.view === 'analytics') await UI.loadView();
     else render();
   }, 30000);
 })();
