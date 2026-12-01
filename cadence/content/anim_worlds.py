@@ -303,7 +303,7 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
         ("title0", 0, "text"),
         ("title1a", 1, "text"),
         ("title1b", 1, "support"),
-        ("title2", 2, "text"),
+        ("title2", max(0, len(slides) - 1), "text"),
     )
     for key, idx, field in _titles:
         src = slides[idx] if len(slides) > idx else {}
@@ -321,17 +321,29 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
 
     s0 = slides[0] if slides else {}
     s1 = slides[1] if len(slides) > 1 else s0
-    s2 = slides[2] if len(slides) > 2 else s1
+    s2 = slides[-1] if len(slides) > 2 else s1
     cta = slides[-1] if slides and slides[-1].get("type") == "cta" else {}
     prod = cta.get("product") or {}
 
     fb["chapter0"] = str(s0.get("chapter") or s0.get("kicker") or fb["kicker0"])
-    fb["bottle_note"] = str(vs.get("bottle_note") or s1.get("support") or fb["bottle_note"])
-    fb["margin_quote"] = str(vs.get("margin_quote") or s2.get("support") or fb["margin_quote"])
-    fb["time_a"] = str(vs.get("time_a") or fb["time_a"])
-    fb["time_b"] = str(vs.get("time_b") or fb["time_b"])
+    fb["kicker0"] = str(s0.get("kicker") or fb["kicker0"])
+    fb["kicker1a"] = str(s1.get("label") or fb["kicker1a"])
+    fb["kicker1b"] = str(s2.get("label") or fb["kicker1b"])
+    fb["kicker2"] = str(s2.get("label") or fb["kicker2"])
+    fb["bottle_note"] = str(vs.get("bottle_note") or s1.get("support") or s1.get("text") or fb["bottle_note"])
+    fb["margin_quote"] = str(vs.get("margin_quote") or s2.get("support") or s2.get("text") or fb["margin_quote"])
+    fb["time_a"] = str(vs.get("time_a") or s1.get("label") or "THE DETAIL")
+    fb["time_b"] = str(vs.get("time_b") or s2.get("label") or "THE PAYOFF")
+    fb["chips2"] = (
+        str(s1.get("label") or "SOURCE DETAIL"),
+        str(s2.get("label") or "PRACTICAL TAKEAWAY"),
+    )
+    # A nutrition-label close-up or result curve must come from actual source
+    # data. Never reuse the demo values from a topic's visual fallback.
+    fb["bottle_rows"] = vs.get("bottle_rows")
+    fb["curve_lbl"] = "SOURCE DETAIL"
     fb["book_title"] = str(prod.get("label") or fb["book_title"])
-    fb["cta_text"] = str(cta.get("text") or "That lesson opens Chapter Two.")
+    fb["cta_text"] = str(cta.get("text") or s2.get("text") or "The useful takeaway.")
     fb["keyword"] = str(cta.get("keyword") or "").strip().upper()
     fb["text0_full"] = str(s0.get("text") or "")
     fb["sub0_full"] = str(s0.get("support") or "")

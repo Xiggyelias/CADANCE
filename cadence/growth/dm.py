@@ -124,47 +124,20 @@ def _build_pitch_reply(
     """Draft a benefit-led conversion pitch delivered via Instagram Private Replies."""
     low = (label or "").lower()
     tset = set(topics)
-    if "clean eating" in low or "playbook" in low or "nutrition" in tset:
-        bullets = (
-            "Inside you get:\n"
-            "• 50 hidden pantry sugar aliases exposed so labels never fool you again\n"
-            "• Zero-diet savory meal swaps that stop the 3 PM slump in one week\n"
-            "• Done-for-you 15-minute prep templates built for busy schedules"
-        )
-    elif "skin" in low or "reset" in low or "skincare" in tset:
-        bullets = (
-            "Inside you get:\n"
-            "• The 28-day calm barrier framework (no 7-step harsh scrubbing)\n"
-            "• Exact ingredient conflicts to drop tonight so irritation settles\n"
-            "• A simple AM/PM routine checklist you can keep effortlessly"
-        )
-    elif "sleep" in low or "energy" in low or "energy" in tset:
-        bullets = (
-            "Inside you get:\n"
-            "• The sunrise-to-evening rhythm protocol that eliminates midday fog\n"
-            "• Exact caffeine timing rules so focus holds past 4 PM\n"
-            "• 5-minute evening wind-downs built for deep overnight recovery"
-        )
-    elif "metabolism" in low or "fat loss" in low or "workout" in low or tset & {"weight_loss", "fitness"}:
-        bullets = (
-            "Inside you get:\n"
-            "• Zero-burnout fat loss & strength sessions engineered to repeat\n"
-            "• Hunger-balancing meal anchors that keep evening cravings quiet\n"
-            "• A 30-day step-by-step progression you never quit on Thursday"
-        )
-    else:
-        bullets = (
-            "Inside you get:\n"
-            "• Practical, evidence-grounded daily swaps without extremes\n"
-            "• Step-by-step checklists built for real, busy weekdays"
-        )
+    # The assistant does not invent product contents or promise a health result.
+    bullets = (
+        "This is a general educational guide. Please read the product details "
+        "and contents on the linked page to see whether it fits what you need.\n\n"
+        "It is not personal medical advice. For symptoms, treatment or a "
+        "personal health decision, speak with a qualified professional."
+    )
 
     return (
         f"Here is your copy of {label}{price_s} as promised 👇\n"
         f"{url}\n\n"
         f"{bullets}\n\n"
-        "One-time purchase, instant digital access — no subscriptions. "
-        "Reply right here anytime if you want help picking where to start."
+        "Check the linked page for the current price, access details and terms. "
+        "For personal health questions, speak with a qualified professional."
     )
 
 
@@ -242,7 +215,13 @@ def process_comment(
     account: dict[str, Any], comment: dict[str, Any], adapter
 ) -> str:
     """Try to fulfil one comment. Returns a status string."""
+    from .. import flags
+
     account_id = int(account["id"])
+    if flags.dry_run():
+        return "dry_run"
+    if account.get("status") != "active":
+        return "account_inactive"
     text = comment.get("text") or ""
     comment_id = str(comment.get("ig_comment") or comment.get("comment_id") or "")
     if not comment_id:

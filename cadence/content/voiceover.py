@@ -293,7 +293,8 @@ def synthesize_reel_voiceover(
 
     try:
         for s_idx, slide in enumerate(trimmed):
-            raw_vo = str(slide.get("voiceover") or slide.get("text") or "").strip()
+            raw_value = slide.get("voiceover") if "voiceover" in slide else slide.get("text")
+            raw_vo = str(raw_value or "").strip()
             if not raw_vo:
                 # Fallback minimal silence so visual scene timing stays aligned
                 scene_dur = 2.4

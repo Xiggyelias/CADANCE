@@ -239,12 +239,15 @@ def classify_sentence(s: str) -> tuple[str, float] | None:
         return "hook", min(0.95, score + 0.15)
 
     first = words[0].lower().strip(",")
+    # Keep FAQ lines in the question pool even when they contain "actually"
+    # or another word that appears in a myth marker. Otherwise a question is
+    # mislabeled as a myth and its promised correction never exists.
+    if s.rstrip().endswith("?") or QUESTION_RE.match(s):
+        return "hook", score + 0.04
     if any(m in low for m in MYTH_MARKERS):
         return "myth", score + 0.08
     if any(m in low for m in MISTAKE_MARKERS):
         return "mistake", score + 0.06
-    if s.rstrip().endswith("?") or QUESTION_RE.match(s):
-        return "hook", score + 0.04
     if first in IMPERATIVE_STARTS or first.rstrip("s") in IMPERATIVE_STARTS:
         return "tip", score + 0.12
     if STAT_RE.search(s):
@@ -529,6 +532,6 @@ def library_stats(account_id: int) -> dict[str, Any]:
         "atoms_unused": unused,
         "articles": int(arts["n"]) if arts else 0,
         "by_kind": by_kind,
-        # At ~1.5 posts/day using ~3 atoms each.
+        # At the default 15 posts/day using ~3 atoms each.
         "runway_days": round(unused / 4.5, 1) if unused else 0,
     }

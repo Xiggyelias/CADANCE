@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from .config import encrypt, settings
+from .config import MAX_POSTS_PER_DAY, encrypt, settings
 from .db import ex, jdump, log_event, now, q1
 
 _BOOT_LOCK = threading.Lock()
@@ -42,7 +42,7 @@ def ensure_from_env(*, run_sync: bool = False) -> dict[str, Any]:
     display = cfg.bootstrap_display_name.strip() or "Balance Body Blueprint"
     blog_url = cfg.bootstrap_blog_url.strip()
     tz = cfg.bootstrap_timezone.strip() or "UTC"
-    ppd = max(1.0, float(cfg.bootstrap_posts_per_day or 4.0))
+    ppd = max(0.25, min(MAX_POSTS_PER_DAY, float(cfg.bootstrap_posts_per_day or MAX_POSTS_PER_DAY)))
 
     # If only a token was given without ig_user_id/page_id, discover them via Graph API
     if not (ig_id and page_id):

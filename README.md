@@ -1,7 +1,8 @@
 # Cadence
 
-An autonomous Instagram growth engine that turns a blog into a feed, runs itself,
-and optimises for sales rather than likes — on a $5/month VPS.
+Cadence turns a blog into a measured Instagram publishing loop. Once connected,
+it can run routine publishing and learn from results, with explicit setup gates
+and review holds for risky health or outcome claims.
 
 Built for [balancebodyblueprint.blogspot.com](https://balancebodyblueprint.blogspot.com/),
 but it works with any RSS/Atom feed.
@@ -20,11 +21,11 @@ blog feed  →  atomiser  →  strategy  →  renderer  →  Instagram  →  ins
 into reusable pieces — hooks, tips, myths, mistakes, FAQs, stats. Your blog's
 127 posts became **1,831 content pieces**, roughly a year of posting.
 
-**Decides what to post.** A Thompson-sampling bandit over
-`topic × format × hook style × hour`, so it finds what works on *your* audience
-instead of applying generic advice. The format mix is clamped to roughly
-55–70% Reels / 20–30% carousels, which is what the 2026 reach data supports:
-Reels win cold reach, carousels win saves.
+**Decides what to post.** A Thompson-sampling learner compares seven creative
+treatments separately for Reels and carousels, pools results and retains topic
+and posting-window data for analysis. Reels open on a clear viewer question or
+source-backed detail and deliver the promised answer in the same video. The
+carousel test action compares three different reading paths.
 
 **Makes the media.** Supports two rendering modes controlled by
 `CADENCE_RENDER_BACKEND` (`auto` | `hyperframes` | `builtin`):
@@ -35,24 +36,26 @@ Reels win cold reach, carousels win saves.
   and animations lock directly to spoken `WordBoundary` pause timestamps, plus
   palette GIFs (`CADENCE_GENERATE_GIF=true`) for blog, DM, and ad placements.
 
-**Writes the caption.** Hook → payoff → an explicit reason to *send* the post →
-one call to action. Works with no API key at all; plug in Claude or GPT for more
-range and the structure stays enforced either way.
+**Writes the caption.** A clear opening, useful source-backed details and at
+most one relevant next step. Calls to save or share are used only when they fit.
+Works with no API key at all; plug in an LLM for more range while the safety
+rules still apply.
 
 **Adds the music.** Via Instagram's Audio API (shipped June 2026), so trending
 audio is attached by id and mixed by Instagram — legitimate, unlike the
 embed-a-commercial-track trick most automation tools use. Falls back to your own
 royalty-free library. See [MUSIC.md](docs/MUSIC.md).
 
-**Engineers for reach.** Seamless loops (replays are watch time), hard-cut first
-frames (skip rate is decided in 3 seconds), send-triggering captions that name a
-specific person, **Trial Reels** to test content on non-followers before
-spending your audience on it, and daily recycling of proven old posts into new
-formats. See [VIRAL.md](docs/VIRAL.md).
+**Learns from results.** Cadence uses the account's observed insights to tune
+formats and timing. A 15-Reel batch starts rendering immediately and live
+autopilot publishes eligible posts in spaced slots throughout active hours.
+The default daily target for new accounts is 15; preparing a 15-Reel batch sets
+that target for the selected account, and Settings can lower it later. No
+system can promise viral reach. See
+[VIRAL.md](docs/VIRAL.md).
 
-**Publishes and replies.** Official Graph API. Then the part that earns money:
-someone comments `RESET`, and Cadence DMs them the guide and replies publicly
-under their comment so everyone scrolling sees the offer work.
+**Publishes and replies.** Uses Instagram's official Graph API and sends a
+configured guide reply when someone requests it with a comment keyword.
 
 **Closes the loop.** Every outbound link is trackable, so a sale attaches to the
 post that caused it — and the learner starts favouring content that *sells*,
@@ -62,21 +65,11 @@ not content that merely performs.
 
 ## The comment-to-DM funnel
 
-This is the system's best feature and the reason it's built on the official API.
-
-Instagram's **Private Replies** lets you send one DM to anyone who comments on
-your post, within 7 days. It is fully sanctioned — no private API, no ban risk.
-And it is the highest-converting mechanic on the platform, because:
-
-- the person **asked for it**, so the DM is welcome rather than spam
-- comments are heavily weighted by the ranker, so the CTA that drives sales also
-  drives reach
-
-Almost nothing else on Instagram does both at once. Cadence creates a trigger
-per product automatically from the offers it finds on your blog.
-
-Guards: one DM per comment ever, a per-rule daily cap, whole-word matching
-(`resetting my routine` will not fire `RESET`), and nothing sends in dry run.
+Comment-keyword replies are one optional way to deliver a guide someone asks
+for. Configure the offer and reply text, keep it factual, and avoid using the
+keyword in every post. Cadence applies duplicate prevention, per-rule caps and
+whole-word matching (`resetting my routine` will not fire `RESET`). Nothing is
+sent in dry run, and personal health questions are held for a person.
 
 ---
 
@@ -146,7 +139,8 @@ renders and queues, nothing reaches Instagram.
 
 1. **`python run.py doctor`** — checks ffmpeg, fonts, memory, config.
 2. **Seed the blog** (above). Watch the library fill.
-3. **Dashboard → Queue → Plan 3 days.** Read the captions. Look at the slides.
+3. **Dashboard → Home → Prepare 15 Reels.** Check the first renders and make
+   sure the sources and visual style fit the account.
 4. **Connect Instagram** — Settings → Connection. See
    [docs/SETUP_GRAPH_API.md](docs/SETUP_GRAPH_API.md). You need a Business or
    Creator account linked to a Facebook Page.
@@ -154,8 +148,16 @@ renders and queues, nothing reaches Instagram.
    from your server, so localhost cannot work.
 6. **Funnel tab** — copy your bio link into Instagram. Point your Selar
    webhook at the conversion URL.
-7. **Flip `CADENCE_DRY_RUN=false`.** Leave autopilot off for a week and approve
-   posts by hand. Turn it on once the queue is consistently right.
+7. Preview the first batch and confirm the source material and visual style.
+   Resolve the dashboard's live blockers, switch off dry run, then enable
+   automatic publishing. Flagged health or outcome claims stay in review.
+   New accounts target 15 posts a day, with a hard limit of 15 per account.
+   Cadence spaces the posts and does not send the batch as a burst. Existing
+   account targets are retained until you prepare the 15-Reel batch or adjust
+   the target in Settings.
+
+See [AUTONOMY.md](docs/AUTONOMY.md) for the live gates, safety holds and owner
+actions when external services or credentials need attention.
 
 ---
 
@@ -177,7 +179,7 @@ Everything is in `.env` (see `.env.example`). The ones that matter:
 | Variable | Why it matters |
 |---|---|
 | `CADENCE_DRY_RUN` | `true` until you've reviewed the queue. |
-| `CADENCE_AUTOPILOT` | `false` keeps the approval queue. Per-account override in the UI. |
+| `CADENCE_AUTOPILOT` | `false` keeps the approval queue. The Home control applies to all active accounts. |
 | `CADENCE_PUBLIC_URL` | Instagram fetches media from here. Must be a real HTTPS domain. |
 | `CADENCE_SECRET_KEY` | Encrypts stored tokens. `openssl rand -hex 32`. |
 | `CADENCE_MAX_RSS_MB` | Memory ceiling. 380 on a 1 GB box. |
@@ -213,8 +215,8 @@ Deliberate limits, not missing features:
   similar are ingested and visible, but never atomised and never scheduled.
   Those need a person deciding tone and framing — not a template engine and a
   bandit optimising for shares.
-- **Softens unsupportable claims.** "cure", "guaranteed", "melts fat",
-  "overnight results" are rewritten before a caption is saved.
+- **Holds health and outcome claims for source review.** It does not quietly
+  rewrite a claim into a different unsupported promise.
 - **No cold DMs on the official adapter.** Instagram offers no API for it, by
   design, and that is the right design.
 - **No follower-count vanity.** The reward function weights sends, saves and

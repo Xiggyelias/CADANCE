@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import os
 import pathlib
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+MAX_POSTS_PER_DAY = 15
 
 
 class Settings(BaseSettings):
@@ -40,7 +43,7 @@ class Settings(BaseSettings):
     bootstrap_fb_page_id: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PAGE_ID", "FB_PAGE_ID"))
     bootstrap_token: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_TOKEN", "META_ACCESS_TOKEN"))
     bootstrap_timezone: str = Field("UTC", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_TZ", "CADENCE_TIMEZONE"))
-    bootstrap_posts_per_day: float = Field(4.0, validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PPD", "CADENCE_POSTS_PER_DAY"))
+    bootstrap_posts_per_day: float = Field(float(MAX_POSTS_PER_DAY), validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PPD", "CADENCE_POSTS_PER_DAY"))
     host: str = Field("127.0.0.1", alias="CADENCE_HOST")
     port: int = Field(8080, alias="CADENCE_PORT")
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")
@@ -146,10 +149,19 @@ class Settings(BaseSettings):
         gaps: list[str] = []
         if not self.secret_key:
             gaps.append("CADENCE_SECRET_KEY is unset — tokens are encrypted with a host-derived fallback key.")
+        elif len(self.secret_key) < 32:
+            gaps.append("CADENCE_SECRET_KEY is too short — use at least 32 random characters before going live.")
         if not self.meta_app_id or not self.meta_app_secret:
             gaps.append("META_APP_ID / META_APP_SECRET unset — the Graph adapter cannot publish.")
-        if self.public_url.startswith("http://localhost"):
-            gaps.append("CADENCE_PUBLIC_URL is still localhost — trackable links will not resolve for viewers.")
+        public = urlparse(self.public_url)
+        host = (public.hostname or "").lower()
+        private_host = host in ("localhost", "127.0.0.1") or host.endswith((".localhost", ".local", ".internal"))
+        try:
+            private_host = private_host or not ipaddress.ip_address(host).is_global
+        except ValueError:
+            pass
+        if public.scheme != "https" or not host or private_host:
+            gaps.append("CADENCE_PUBLIC_URL must be a public HTTPS URL so Instagram can fetch media safely.")
         if not self.admin_password and self.host not in ("127.0.0.1", "localhost"):
             gaps.append("Dashboard is bound to a public interface with no CADENCE_ADMIN_PASSWORD.")
         return gaps

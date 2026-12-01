@@ -1,314 +1,97 @@
-"""Narrative story synthesizer for captivating, illusion-led Instagram Reels.
-
-Writes visceral, cinematic first/second-person micro-stories designed to pull a
-scrolling viewer immediately into a felt contradiction, reveal the unseen detail,
-dissolve guilt into a crisp human shift, and direct curiosity straight into
-Chapter Two of Balance Body Blueprint's companion guides:
-  - Beat 0 (The Illusion):   Pulls the listener inside a believable false comfort
-  - Beat 1 (The Crack):      Exposes the tiny unseen trigger + felt consequence
-  - Beat 2 (The Release):    Moves from self-blame into clear, effortless relief
-  - Beat 3 (Into Chapter 2): Opens a high-curiosity loop pointing to the book
-"""
+"""Compact, source-led Reel scripts with a fulfilled hook and visible payoff."""
 from __future__ import annotations
 
-import hashlib
-import json
+import random
 import re
 from typing import Any
 
-from .. import llm
-from .render_hyperframes import clean_phrase as _clean_phrase
+from . import hooks as psych_hooks
 
-_DANGLING_LEAD = re.compile(
-    r"^(however|but|also|and|so|then|instead|meanwhile|therefore|furthermore|"
-    r"additionally|otherwise|they|them|their|these|those|this|that|it|its|"
-    r"such|which|where|when|while)\b[,:\s]+",
-    re.I,
+
+_STYLE_LABELS = {
+    "anticipation": "ONE SMALL STEP",
+    "number": "THREE QUICK POINTS",
+    "myth": "MYTH CHECK",
+    "question": "A CLEAR ANSWER",
+    "specificity": "ONE SPECIFIC POINT",
+    "identity": "A FAMILIAR MOMENT",
+    "plain": "THE USEFUL POINT",
+}
+
+_PROMO_ONLY = re.compile(
+    r"(?i)\b(link in bio|fuller? blueprint|full guide|chapter\s+(?:one|two|three|\d+)|"
+    r"follow for (?:part|episode|the next)|comment [\"'“]?\w+|buy now|shop now)\b"
+)
+_SERIES_MARKER = re.compile(
+    r"(?i)(?:\b(?:part|episode|chapter)\s*#?\s*\d+\s*(?:of|/)\s*\d+\b|"
+    r"(?:^|[:–—-])\s*\d+\s*(?:of|/)\s*\d+\b)"
 )
 
-# Captivating illusion -> turn -> emotional shift arcs across all 6 pillars
-_STORY_ARCS: dict[str, list[dict[str, Any]]] = {
-    "nutrition": [
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Looks so clean.", "Everything believes", "you won the day."),
-            "promise": "The cleanest bowl on the menu hides why three o'clock crashes.",
-            "moment": "Look closely at this bowl — everything tells you lunch won the afternoon.",
-            "vo_moment": "Look closely at this bowl. [pause] Crisp greens, ripe avocado, clean grain — everything in you believes you just bought back your afternoon.",
-            "bottle_note": "Hidden sweetness finishes the bowl.",
-            "twist_label": "03:05 PM",
-            "twist": "Then one glossy pour hides on line four — until three o'clock steals your focus.",
-            "vo_twist": "Then one glossy pour hides in plain sight on line four. [pause] By three o'clock, the room slows down — and your focus quietly vanishes.",
-            "shift_label": "THE QUIET SWAP",
-            "shift": "You never lacked willpower — trade sweet glaze for savory flavor once.",
-            "vo_shift": "You never lacked willpower. [pause] Drop that sweet disguise for savory flavor once — and feel the whole afternoon come back alive.",
-            "payoff": "Fifty sneaky sugar aliases hide in pantry bottles — all mapped in Chapter Two.",
-            "margin_quote": "It was never discipline. Just what sat underneath the greens.",
-            "time_a": "12:30 PM",
-            "time_b": "3:05 PM",
-        },
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Fast start.", "Vanishes", "before noon."),
-            "promise": "That innocent morning bar borrows energy from eleven o'clock.",
-            "moment": "One hurried sweet bite feels light at eight — and empty by eleven.",
-            "vo_moment": "It looks harmless rushing out the door. [pause] One light bar that feels like clean fuel for the entire morning.",
-            "bottle_note": "Fast sweetness fades quietly.",
-            "twist_label": "10:45 AM",
-            "twist": "An hour later the lift drains out — leaving restless cravings before lunch.",
-            "vo_twist": "Until fast syrup runs out an hour later. [pause] Suddenly eleven o'clock feels foggy before work has even started.",
-            "shift_label": "STEADY START",
-            "shift": "Anchor protein beside whole fats once — and carry quiet focus past noon.",
-            "vo_shift": "You do not need stricter mornings. [pause] Lead with real savory protein once — and feel calm energy hold right through noon.",
-            "payoff": "Five-minute steady morning swaps wait inside Chapter Two.",
-            "margin_quote": "Calm mornings start with what holds past noon.",
-            "time_a": "8:15 AM",
-            "time_b": "10:45 AM",
-        },
-    ],
-    "skincare": [
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Seven bottles.", "You think more care", "buys calm."),
-            "promise": "Layering stronger actives keeps delicate skin stuck at day zero.",
-            "moment": "Seven bottles along the sink — believing one more serum brings relief.",
-            "vo_moment": "Every night looks like deep care. [pause] Seven bottles lined along the sink, trusting the very next drop will calm everything down.",
-            "bottle_note": "More actives keep skin restless.",
-            "twist_label": "DAY ZERO LOOP",
-            "twist": "Skin needs twenty-eight calm days — constant peels pull recovery back to zero.",
-            "vo_twist": "What nobody tells you sits underneath the surface. [pause] Skin takes twenty-eight quiet days to rebuild — so nightly acids secretly erase last week's healing.",
-            "shift_label": "TWO QUIET STEPS",
-            "shift": "Lock five jars away for one month — let barrier lipids settle.",
-            "vo_shift": "Your skin is not stubborn. [pause] Pack five bottles out of sight once — and watch irritation settle under mild wash and moisture.",
-            "payoff": "Our exact four-week sensitive barrier map sits inside Chapter Two.",
-            "margin_quote": "Less noise on the shelf gave skin room to settle.",
-            "time_a": "WEEK 01",
-            "time_b": "DAY 28",
-        },
-    ],
-    "weight_loss": [
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Five runs.", "Sweat looks like", "progress."),
-            "promise": "Exhausting workouts erase themselves through quiet eight-PM hunger.",
-            "moment": "Five exhausting runs each week — mistaking pure tiredness for fat loss.",
-            "vo_moment": "Notice the trap hiding inside high effort. [pause] Five exhausting runs a week that make you feel unstoppable — right up until Friday night.",
-            "bottle_note": "Fatigue erases calm willpower.",
-            "twist_label": "08:30 PM",
-            "twist": "Severe fatigue catches up at dusk — turning dinner restraint into late cravings.",
-            "vo_twist": "Because deep exhaustion keeps an unpaid bill. [pause] By eight o'clock at night, fatigue overwhelms every promise you made at sunrise.",
-            "shift_label": "CALM RHYTHM",
-            "shift": "Trade brutal sessions for eight thousand easy steps — and hold for months.",
-            "vo_shift": "Drop the punishment mindset. [pause] Trade drained runs for steady walks and filling plates — and watch change hold without dread.",
-            "payoff": "Our complete high-satiety plate & step blueprint opens Chapter Two.",
-            "margin_quote": "Sustainable change feels ordinary while you live it.",
-            "time_a": "MON–THU",
-            "time_b": "8:30 PM",
-        },
-    ],
-    "fitness": [
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Day one fire.", "Feels like", "commitment."),
-            "promise": "Chasing sore muscles on Monday teaches your brain to quit by Thursday.",
-            "moment": "Going all-out on Monday feels heroic — yet wires resistance by day four.",
-            "vo_moment": "Going all-out on Monday feels addictive. [pause] Leaving everything on the floor tricks you into believing discipline finally arrived.",
-            "bottle_note": "Pain teaches avoidance fast.",
-            "twist_label": "THURSDAY NIGHT",
-            "twist": "Stiff soreness quietly convinces tomorrow's mind to skip until next month.",
-            "vo_twist": "Then stairs hurt on Wednesday morning. [pause] Without noticing it, your mind ties movement to dread — and Thursday's shoes stay untouched.",
-            "shift_label": "TWENTY MINUTES",
-            "shift": "Stop cleanly two good reps early — and lock a six-month streak.",
-            "vo_shift": "Strength comes from what invites you back. [pause] Train twenty calm minutes ending while energy still feels good — and build six unbroken months.",
-            "payoff": "Every zero-burnout living-room circuit sits inside Chapter Two.",
-            "margin_quote": "Show up lightly enough to want to return tomorrow.",
-            "time_a": "MONDAY",
-            "time_b": "MONTH 06",
-        },
-    ],
-    "energy": [
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Early coffee.", "Feels like", "waking up."),
-            "promise": "Drinking coffee in dim rooms sends an afternoon exhaustion bill by noon.",
-            "moment": "Reaching straight for espresso feels sharp — yet dims your real wake signal.",
-            "vo_moment": "Six-thirty in a quiet kitchen. [pause] That first warm cup makes you believe morning momentum is finally handled.",
-            "bottle_note": "Caffeine masks empty sleep debt.",
-            "twist_label": "12:15 PM",
-            "twist": "By noon, borrowed energy runs out — dragging focus into slow motion.",
-            "vo_twist": "Yet coffee never creates alertness — it only delays the bill. [pause] By midday, natural wake chemistry stalls and heavy fog settles in.",
-            "shift_label": "MORNING LIGHT",
-            "shift": "Give eyes ten minutes outdoors first — and hold focus clear past four.",
-            "vo_shift": "Flip the morning sequence once. [pause] Step into real daylight for ten minutes before espresso — and keep clarity sharp into evening.",
-            "payoff": "Our exact sunrise-to-night energy timeline opens Chapter Two.",
-            "margin_quote": "Work with your natural tide instead of forcing it.",
-            "time_a": "6:30 AM",
-            "time_b": "4:00 PM",
-        },
-    ],
-    "wellbeing": [
-        {
-            "moment_label": "THE ILLUSION",
-            "slam": ("Twelve rules.", "Looks like", "control."),
-            "promise": "Color-coded perfection snaps the moment a real weekday gets loud.",
-            "moment": "A neat Sunday habit chart creates a comforting illusion of total control.",
-            "vo_moment": "Sunday evening carries a quiet magic. [pause] Twelve spotless checkboxes convince you this will finally be your most disciplined month.",
-            "bottle_note": "Perfection folds on busy days.",
-            "twist_label": "WEDNESDAY NOON",
-            "twist": "Missing a single square makes the whole page feel spoiled until next Monday.",
-            "vo_twist": "Then one chaotic Wednesday hits before lunch. [pause] Slip a single rule — and all-or-nothing thinking throws away the entire week.",
-            "shift_label": "THREE ANCHORS",
-            "shift": "Keep three unbreakable daily anchors — and carry calm past day ninety.",
-            "vo_shift": "Trade fragile rules for resilience. [pause] Anchor three effortless habits built for busy Tuesdays — and let ninety calm days compound.",
-            "payoff": "The three-anchor busy-week scorecard waits inside Chapter Two.",
-            "margin_quote": "Small enough for hard days, steady for whole seasons.",
-            "time_a": "SUNDAY",
-            "time_b": "DAY 90",
-        },
-    ],
+_KIND_LABELS = {
+    "mistake": "THE COMMON MISSTEP",
+    "myth": "MYTH CHECK",
+    "faq": "THE ANSWER",
+    "faq_answer": "THE ANSWER",
+    "stat": "THE SPECIFIC DETAIL",
+    "step": "THE PRACTICAL STEP",
+    "tip": "TRY THIS",
+    "quote": "THE TAKEAWAY",
 }
 
 
-def _short_clause(raw: str, max_words: int = 11) -> str:
-    t = re.sub(r"\s+", " ", (raw or "").replace("…", " ")).strip()
-    t = _DANGLING_LEAD.sub("", t).strip()
-    # First cut cleanly at a sentence boundary if one exists inside budget
-    for end_sep in (". ", "? ", "! "):
-        if end_sep in t:
-            head = t.split(end_sep, 1)[0].strip()
-            if 4 <= len(head.split()) <= max_words + 2:
-                t = head
-                break
-    if len(t.split()) > max_words:
-        for sep in (", ", "; ", " — ", " - "):
-            if sep in t:
-                head = t.split(sep, 1)[0].strip()
-                if 4 <= len(head.split()) <= max_words:
-                    t = head
-                    break
-    out = _clean_phrase(t, max_words=max_words).rstrip(".")
-    out = re.sub(r"\bi\b", "I", out).replace("?.", "?")
-    return out
+def _quality(atom: dict[str, Any]) -> float:
+    try:
+        return float(atom.get("quality") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
-def _pick_concise(items: list[dict[str, Any]], fallback: str, max_words: int = 11) -> str:
-    """Pick the most self-contained vivid clause without chopping mid-phrase."""
-    for item in items:
-        raw = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
-        if not raw:
-            continue
-        cleaned = _DANGLING_LEAD.sub("", raw).strip()
-        if 4 <= len(cleaned.split()) <= max_words:
-            return re.sub(r"\bi\b", "I", cleaned).rstrip(".")
-    if items:
-        cand = _short_clause(str(items[0].get("text") or ""), max_words=max_words)
-        # Never ship a broken prepositional/determiner stub when complete fallback is cleaner
-        if len(cand.split()) >= 4 and not re.search(r"(?i)\b(if|your|my|the|a|an|to|for|with|and|or)\.?$", cand):
-            return cand
-    return _short_clause(fallback, max_words=max_words)
+def _order_atoms(atoms: list[dict[str, Any]], hook_style: str) -> list[dict[str, Any]]:
+    """Use one clear creative treatment while retaining complete source atoms."""
+    body = []
+    seen: set[str] = set()
+    for atom in atoms:
+        text = str(atom.get("text") or "").strip()
+        kind = str(atom.get("kind") or "")
+        if kind == "faq" and hook_style not in ("question", "anticipation"):
+            text = str(atom.get("support") or "").strip()
+            if not text:
+                continue
+            atom = {**atom, "kind": "faq_answer", "text": text, "support": ""}
+            kind = "faq_answer"
+        minimum = 4 if kind in ("faq", "faq_answer", "step", "tip") else 6
+        fingerprint = psych_hooks._norm(text)
+        if (kind != "hook" and len(text.split()) >= minimum
+                and not _PROMO_ONLY.search(text)
+                and not _SERIES_MARKER.search(text)
+                and fingerprint not in seen):
+            body.append(atom)
+            seen.add(fingerprint)
+    if not body:
+        return []
 
+    def first_of(*kinds: str) -> dict[str, Any] | None:
+        return max((a for a in body if a.get("kind") in kinds), key=_quality, default=None)
 
-def _build_dynamic_visual_spec(
-    *,
-    topic: str,
-    article_title: str,
-    atoms: list[dict[str, Any]],
-    arc: dict[str, Any],
-    seed_idx: int,
-) -> dict[str, Any] | None:
-    """Derive unique, illusion-led story visuals directly from each article's atoms."""
-    hooks = [a for a in atoms if a.get("kind") == "hook" and a.get("text")]
-    tips = [a for a in atoms if a.get("kind") in ("tip", "step", "quote") and a.get("text")]
-    traps = [a for a in atoms if a.get("kind") in ("mistake", "myth", "faq", "stat") and a.get("text")]
-    if len(tips) + len(traps) < 1 and not hooks:
-        return None
+    lead_kind = {
+        "myth": ("myth",),
+        "question": ("faq",),
+        "specificity": ("stat", "step"),
+        "number": ("stat",),
+        "identity": ("mistake",),
+    }.get(hook_style, ())
+    lead = first_of(*lead_kind) if lead_kind else None
+    ordered = ([lead] if lead else []) + [a for a in body if a is not lead]
 
-    clean_title = re.sub(
-        r"^(how to|the everyday guide to|understanding|building|simple|why)\s+",
-        "", article_title, flags=re.I,
-    ).split(":")[0].strip()
-    words = [w for w in re.sub(r"[^a-zA-Z0-9\s\-&']", "", clean_title).split() if len(w) > 1]
-    if len(words) < 2 and hooks:
-        words = [w for w in re.sub(r"[^a-zA-Z0-9\s\-&']", "", hooks[0]["text"]).split() if len(w) > 1]
-    if len(words) < 2:
-        return None
-
-    l1 = " ".join(words[:2]).capitalize() + "."
-    l2 = " ".join(words[2:4]).capitalize() if len(words) > 2 else str(arc["slam"][1])
-    l3 = (" ".join(words[4:6]).lower() + ".") if len(words) > 4 else str(arc["slam"][2])
-
-    hook_raw = hooks[0]["text"] if hooks else clean_title
-    hook_clause = _short_clause(hook_raw, 10)
-    promise_variants = (
-        hook_clause + ("." if hook_clause and not hook_clause.endswith((".", "!", "?")) else ""),
-        _clean_phrase(f"What nobody notices about {clean_title.lower()}.", max_words=10),
-        _clean_phrase(f"The quiet trap inside {clean_title.lower()}.", max_words=10),
-    )
-    promise = promise_variants[seed_idx % len(promise_variants)]
-
-    trap_line = _short_clause(traps[0]["text"], 8) if traps else _short_clause(clean_title, 8)
-    tip_line = _short_clause(tips[0]["text"], 9) if tips else _short_clause(arc["shift"], 8)
-
-    return {
-        "slam": (l1, l2, l3),
-        "promise": promise,
-        "bottle_note": _clean_phrase(trap_line, max_words=8),
-        "margin_quote": _clean_phrase(tip_line, max_words=10),
-        "time_a": arc.get("time_a", "BEFORE"),
-        "time_b": arc.get("time_b", "LATER"),
-        "book_ch": f"CHAPTER 02 · {topic.replace('_', ' ').upper()}",
-    }
-
-
-def _pick_arc_variant(topic: str, article_title: str, seed_idx: int = 0) -> dict[str, Any]:
-    arcs = _STORY_ARCS.get(topic, _STORY_ARCS["wellbeing"])
-    low = (article_title or "").lower()
-    if topic == "nutrition":
-        if "added sugar" in low or "sugar" in low or "meal prep" in low:
-            return arcs[0]
-        if ("breakfast" in low or "blood sugar" in low) and len(arcs) > 1:
-            return arcs[-1]
-    return arcs[seed_idx % len(arcs)]
-
-
-def _story_beats_from_atoms(
-    *,
-    topic: str,
-    clean_title: str,
-    traps: list[dict[str, Any]],
-    tips: list[dict[str, Any]],
-    arc: dict[str, Any],
-    seed: int,
-) -> tuple[str, str, str]:
-    """Compose gripping illusion-led story beats grounded in real article atoms."""
-    trap_raw = _pick_concise(traps, arc["twist"], max_words=10)
-    tip_raw = _pick_concise(tips, arc["shift"], max_words=10)
-    trap_cap = (trap_raw[:1].upper() + trap_raw[1:]).rstrip(".")
-    tip_cap = (tip_raw[:1].upper() + tip_raw[1:]).rstrip(".")
-
-    openers = (
-        f"You trust {clean_title.lower()} at first glance. [pause] One small habit flips everything.",
-        f"Everyone repeats this advice on {clean_title.lower()}. [pause] Almost no one spots the catch.",
-        f"Everything looks healthy on the surface. [pause] Inside {clean_title.lower()}, progress quietly stalls.",
-        f"Still waiting for {clean_title.lower()} to stick? [pause] Here is what holds you back.",
-        f"Look closely at {clean_title.lower()}. [pause] The real block sits in plain sight.",
-    )
-    twists = (
-        f"On paper nothing seems wrong. [pause] {trap_cap}.",
-        f"Here is the unseen crack. [pause] {trap_cap}.",
-        f"Notice what actually happens. [pause] {trap_cap}.",
-        f"It feels harmless at first. [pause] {trap_cap}.",
-    )
-    shifts = (
-        f"Skip the extremes. [pause] {tip_cap}.",
-        f"Take the lighter swap. [pause] {tip_cap}.",
-        f"Make one quiet change. [pause] {tip_cap}.",
-        f"Relief starts small. [pause] {tip_cap}.",
-    )
-    vo_m = openers[seed % len(openers)]
-    vo_t = twists[(seed * 3 + 1) % len(twists)]
-    vo_s = shifts[(seed * 5 + 2) % len(shifts)]
-    return vo_m, vo_t, vo_s
+    if hook_style in ("question", "anticipation"):
+        lead = first_of("faq")
+        ordered = ([lead] if lead else []) + [a for a in body if a is not lead]
+    elif hook_style in ("anticipation", "number"):
+        payoff = first_of("tip", "step") or max(body, key=_quality)
+        ordered = [a for a in ordered if a is not payoff] + [payoff]
+    elif hook_style == "plain":
+        ordered.sort(key=_quality, reverse=True)
+    return ordered[:3]
 
 
 def craft_reel_story(
@@ -321,179 +104,129 @@ def craft_reel_story(
     keyword: str = "",
     seed_idx: int = 0,
     prefer_article_variation: bool = True,
+    hook_style: str = "plain",
+    avoid: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build a gripping 4-beat illusion-led narrative directing viewers to Chapter Two."""
-    arc = _pick_arc_variant(topic, article_title, seed_idx=seed_idx)
+    """Make a 4-beat Reel: clear hook, two source beats, useful final payoff.
 
-    if llm.available():
-        try:
-            facts = "\n".join(
-                f"- [{a.get('kind')}] {a.get('text')} | {a.get('support', '')}"
-                for a in atoms[:5]
-                if a.get("kind") != "hook"
-            )
-            prod_name = (product or {}).get("label", "our companion book")
-            prompt = (
-                "Turn this blog article into a punchy, high-retention 4-beat Reel story (13-16s spoken total).\n"
-                "Open by creating an ILLUSION the listener recognizes ('Look closely at...', 'Picture...') — pull them in psychologically.\n"
-                "Place `[pause]` ONLY between Sentence 1 and Sentence 2 at a natural break.\n"
-                "Keep language warm, observational, evocative — ultra crisp (max 11 words per beat voiceover).\n"
-                "Return strict JSON list of 3 beat objects:\n"
-                '[{"chapter":"THE ILLUSION","headline":"<=5 words","sub":"<=7 words","voiceover":"<=11 crisp words with [pause]"},'
-                '{"chapter":"THE CRACK","headline":"<=5 words","sub":"<=7 words","voiceover":"<=12 crisp words with [pause] before turn"},'
-                '{"chapter":"THE RELEASE","headline":"<=5 words","sub":"<=7 words","voiceover":"<=11 crisp words with [pause]"}]\n\n'
-                f"Article: {article_title}\nExcerpt: {article_excerpt[:240]}\nFacts:\n{facts}\nBook: {prod_name}"
-            )
-            beats = llm.complete_json(prompt, max_tokens=900)
-            if isinstance(beats, list) and len(beats) >= 3:
-                kw_spoken = keyword.upper().strip()
-                vo_cta = (
-                    f"Every swap is mapped in Chapter Two. [pause] Comment {kw_spoken} — I'll send it."
-                    if kw_spoken else
-                    "See all swaps on Balance Body Blueprint via the link in bio."
-                )
-                return [
-                    {
-                        "type": "cover",
-                        "chapter": str(beats[0].get("chapter") or arc["moment_label"]),
-                        "kicker": str(beats[0].get("chapter") or arc["moment_label"]),
-                        "text": _clean_phrase(str(beats[0].get("headline", "")), max_words=8),
-                        "support": _clean_phrase(str(beats[0].get("sub", "")), max_words=10),
-                        "voiceover": str(beats[0].get("voiceover") or arc["vo_moment"]),
-                    },
-                    {
-                        "type": "body",
-                        "index": 2,
-                        "label": str(beats[1].get("chapter") or arc["twist_label"]),
-                        "text": _clean_phrase(str(beats[1].get("headline", "")), max_words=8),
-                        "support": _clean_phrase(str(beats[1].get("sub", "")), max_words=10),
-                        "voiceover": str(beats[1].get("voiceover") or arc["vo_twist"]),
-                    },
-                    {
-                        "type": "body",
-                        "index": 3,
-                        "label": str(beats[2].get("chapter") or arc["shift_label"]),
-                        "text": _clean_phrase(str(beats[2].get("headline", "")), max_words=8),
-                        "support": _clean_phrase(str(beats[2].get("sub", "")), max_words=10),
-                        "voiceover": str(beats[2].get("voiceover") or arc["vo_shift"]),
-                    },
-                    {
-                        "type": "cta",
-                        "chapter": "CHAPTER TWO",
-                        "text": "The fuller blueprint lives inside Chapter Two.",
-                        "voiceover": vo_cta,
-                        "keyword": keyword,
-                        "product": product,
-                    },
-                ]
-        except Exception:
-            pass
+    Voiceover uses the source atoms themselves. It does not invent a dramatic
+    health outcome or add a spoken product pitch. The final visual and caption
+    can still show the matching guide offer.
+    """
+    del article_excerpt, prefer_article_variation
+    if hook_style not in psych_hooks.styles():
+        hook_style = "specificity"
+    ordered = _order_atoms(atoms, hook_style)
+    if len(ordered) < 2:
+        return []
 
-    h_hash = int(hashlib.md5(f"{article_title}:{seed_idx}".encode()).hexdigest()[:6], 16)
-    dyn_spec = (
-        _build_dynamic_visual_spec(
-            topic=topic, article_title=article_title, atoms=atoms, arc=arc, seed_idx=h_hash,
-        )
-        if (prefer_article_variation and atoms and len(atoms) >= 3)
-        else None
+    # Lead with the point a viewer can use, never with a series name or blog
+    # category. The title remains metadata; it is not the Reel's opening.
+    primary = ordered[0]
+    story_atoms = ordered
+    if hook_style in ("question", "anticipation"):
+        faq = next((a for a in ordered if a.get("kind") == "faq"), None)
+        answer = str((faq or {}).get("support") or "").strip()
+        if not faq or not psych_hooks.is_source_question(str(faq.get("text") or "")) or len(answer.split()) < 5:
+            return []
+        primary = faq
+        answer_norm = psych_hooks._norm(answer)
+        supporting = [
+            a for a in ordered
+            if a is not faq and a.get("kind") != "faq"
+            and psych_hooks._norm(str(a.get("text") or "")) not in answer_norm
+            and answer_norm not in psych_hooks._norm(str(a.get("text") or ""))
+        ][:2]
+        answer_atom = {**faq, "kind": "faq_answer", "text": answer, "support": ""}
+        # A question earns attention only when its answer is actually delivered.
+        # Question treatment answers immediately; anticipation holds it to the
+        # final beat, still within this Reel.
+        story_atoms = ([*supporting, answer_atom] if hook_style == "anticipation"
+                       else [answer_atom, *supporting])
+        if not supporting:
+            return []
+    elif hook_style == "identity":
+        primary = next((a for a in ordered if a.get("kind") == "mistake"), None)
+        if not primary:
+            return []
+    if hook_style == "myth":
+        primary = next((a for a in ordered if a.get("kind") == "myth"), primary)
+    elif hook_style == "specificity":
+        primary = next((a for a in ordered if a.get("kind") in ("stat", "step", "tip")), primary)
+    if hook_style not in ("question", "anticipation"):
+        # The source point on the cover is the hook, not a second body slide.
+        story_atoms = [a for a in ordered if a is not primary]
+    if len(story_atoms) < 2:
+        return []
+    source_title = str(article_title or "").strip()
+    if _SERIES_MARKER.search(source_title) or _PROMO_ONLY.search(source_title):
+        source_title = ""
+    payoff_is_action = bool(story_atoms and story_atoms[-1].get("kind") in ("tip", "step"))
+    effective_style = hook_style if hook_style in psych_hooks.styles() else "specificity"
+    if hook_style in ("anticipation", "number") and not ordered:
+        effective_style = "plain"
+    payoff_word = "step" if payoff_is_action else "detail"
+
+    hook = psych_hooks.build(
+        effective_style,
+        topic=topic,
+        subject=str(primary.get("text") or ""),
+        n_points=max(1, len(story_atoms)),
+        payoff_word=payoff_word,
+        payoff_text=str(story_atoms[-1].get("text") or ""),
+        rng=random.Random(f"{seed_idx}:{source_title}"),
+        avoid=avoid,
     )
+    if not hook or not psych_hooks.first_frame_ok(hook)[0]:
+        if hook_style != "plain":
+            return []
+        hook = psych_hooks._source_line(str(primary.get("text") or ""))
+    if not hook or not psych_hooks.first_frame_ok(hook)[0]:
+        return []
 
-    if dyn_spec:
-        clean_title = re.sub(
-            r"^(how to|the everyday guide to|understanding)\s+", "", article_title, flags=re.I
-        ).split(":")[0].strip()
-        tips = [a for a in atoms if a.get("kind") in ("tip", "step", "quote") and a.get("text")]
-        traps = [a for a in atoms if a.get("kind") in ("mistake", "myth", "faq", "stat") and a.get("text")]
-        trap_val = _short_clause(traps[0]["text"], 11) if traps else _short_clause(arc["twist"], 12)
-        shift_val = _short_clause(tips[0]["text"], 11) if tips else _short_clause(arc["shift"], 12)
-        vo_moment, vo_twist, vo_shift = _story_beats_from_atoms(
-            topic=topic, clean_title=clean_title, traps=traps, tips=tips, arc=arc, seed=h_hash,
-        )
-        cover_headline = dyn_spec["promise"]
-        cover_support = dyn_spec["margin_quote"]
-        twist_headline = trap_val.capitalize()
-        shift_headline = shift_val.capitalize()
-    else:
-        vo_moment = arc["vo_moment"]
-        vo_twist = arc["vo_twist"]
-        vo_shift = arc["vo_shift"]
-        cover_headline = arc["moment"]
-        cover_support = arc["promise"]
-        twist_headline = arc["twist"]
-        shift_headline = arc["shift"]
-
-    kw_spoken = keyword.upper().strip()
-    prod_label = _clean_phrase(str((product or {}).get("label") or "the guide"), max_words=5).rstrip(".")
-    cta_payoff = arc["payoff"]
-    if kw_spoken:
-        cta_variants = (
-            f"Want all swaps in one place? [pause] Comment {kw_spoken} — I'll send Chapter Two of {prod_label}.",
-            f"Every hidden swap is inside {prod_label}. [pause] Drop {kw_spoken} below and I'll send it.",
-            f"Ready for the full routine? [pause] Comment {kw_spoken} and check your DMs.",
-            f"Stop guessing step by step. [pause] Reply {kw_spoken} for Chapter Two of {prod_label}.",
-        )
-        payoff_variants = (
-            arc["payoff"],
-            f"Every habit swap is mapped inside {prod_label}.",
-            f"See the complete Chapter Two checklist in {prod_label}.",
-            f"Full daily blueprint lives inside {prod_label}.",
-        )
-        if topic == "nutrition" and not dyn_spec:
-            vo_cta = (
-                f"Fifty sugar aliases hide in pantry jars. "
-                f"[pause] Comment {kw_spoken} — I'll send the Chapter Two checklist."
-            )
-        else:
-            vo_cta = cta_variants[h_hash % len(cta_variants)]
-            cta_payoff = payoff_variants[h_hash % len(payoff_variants)]
-    else:
-        vo_cta = "Grab the complete guide on Balance Body Blueprint via the link in bio."
-
-    cover_slide: dict[str, Any] = {
+    label = str(topic or "wellbeing").replace("_", " ").upper()
+    if hook_style == "number":
+        label = f"{len(story_atoms) + 1} QUICK POINTS · {label}"
+    elif hook_style == "identity":
+        label = f"A FAMILIAR PATTERN · {label}"
+    slides: list[dict[str, Any]] = [{
         "type": "cover",
-        "chapter": arc["moment_label"],
-        "kicker": arc["moment_label"],
-        "text": cover_headline,
-        "support": cover_support,
-        "voiceover": vo_moment,
-    }
-    visual_payload = dyn_spec or {
-        "slam": arc["slam"],
-        "promise": arc["promise"],
-        "bottle_note": arc.get("bottle_note", ""),
-        "margin_quote": arc.get("margin_quote", ""),
-        "time_a": arc.get("time_a", "12:30 PM"),
-        "time_b": arc.get("time_b", "3:05 PM"),
-    }
-    cover_slide["visual_spec"] = visual_payload
+        "text": hook,
+        "support": source_title if source_title and source_title.lower() != hook.lower() else "",
+        "kicker": label,
+        "chapter": label,
+        "voiceover": hook,
+        "creative_strategy": effective_style,
+        "promised_payoff_kind": "action" if payoff_is_action else "detail",
+    }]
 
-    return [
-        cover_slide,
-        {
-            "type": "body",
-            "index": 2,
-            "label": arc["twist_label"],
-            "text": twist_headline,
-            "support": arc.get("bottle_note", ""),
-            "voiceover": vo_twist,
-            "visual_spec": visual_payload,
-        },
-        {
-            "type": "body",
-            "index": 3,
-            "label": arc["shift_label"],
-            "text": shift_headline,
-            "support": arc.get("margin_quote", ""),
-            "voiceover": vo_shift,
-            "visual_spec": visual_payload,
-        },
-        {
-            "type": "cta",
-            "chapter": "CHAPTER TWO",
-            "text": cta_payoff,
-            "voiceover": vo_cta,
-            "keyword": keyword,
-            "product": product,
-            "visual_spec": visual_payload,
-        },
-    ]
+    for idx, atom in enumerate(story_atoms):
+        kind = str(atom.get("kind") or "quote")
+        final = idx == len(story_atoms) - 1
+        slide_label = (
+            "THE ANSWER" if kind == "faq_answer"
+            else ("TRY THIS SMALL STEP" if payoff_is_action else "THE KEY DETAIL")
+            if hook_style in ("anticipation", "number") and final
+            else _KIND_LABELS.get(kind, "THE DETAIL")
+        )
+        text = str(atom.get("text") or "").strip()
+        support = str(atom.get("support") or "").strip()
+        slides.append({
+            "type": "cta" if final else "body",
+            "index": idx + 1,
+            "label": slide_label,
+            "text": text,
+            "support": support[:220],
+            # Keep the middle of a Reel visual: the text remains on screen,
+            # while the narrator saves speech for the final payoff.
+            "voiceover": text if final or (
+                hook_style == "question" and kind == "faq_answer"
+            ) else "",
+            "source_kind": kind,
+            "source_quality": _quality(atom),
+            "creative_strategy": hook_style,
+            "product": product if final else None,
+            "keyword": keyword if final else "",
+        })
+
+    return slides

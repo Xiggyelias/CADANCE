@@ -8,18 +8,20 @@ Two separate jobs here, often conflated:
    default to 25, well under either, and ask the live
    content_publishing_limit endpoint when we can.
 
-2. *Pacing* — what keeps an account healthy and the audience warm. Posting 25
-   times a day would tank reach even if the API allowed it. The scheduler wants
-   1-3 posts/day at human-looking, jittered times.
+2. *Pacing* — what keeps an account healthy and the audience warm. The daily
+   target is capped at 15 and split across active hours with jitter, spacing,
+   and rolling burst checks; a batch is never published all at once.
 
 Both are enforced against the `actions` ledger, so a restart never loses count.
 """
 from __future__ import annotations
 
 import random
+import math
 import time
 from typing import Any
 
+from ..config import MAX_POSTS_PER_DAY
 from ..db import ex, jdump, jload, log_event, now, q1
 
 # kind -> (max_actions, rolling_24h_window_seconds)
@@ -140,6 +142,14 @@ def check(account_id: int, kind: str) -> tuple[bool, str]:
         hrs = window // 3600
         return False, f"{kind} cap reached ({used}/{cap} in {hrs}h)"
 
+    if kind == "publish":
+        acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
+        target = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
+        daily_limit = max(1, math.ceil(target))
+        daily_used = count_in_window(account_id, "publish", 24 * 3600)
+        if daily_used >= daily_limit:
+            return False, f"daily posting pace reached ({daily_used}/{daily_limit})"
+
     burst = BURST_LIMITS.get(kind)
     if burst:
         bcap, bwin = burst
@@ -201,8 +211,8 @@ def health_status(account_id: int) -> dict[str, Any]:
         (account_id,),
     )
     followers = int(latest_m["followers"]) if latest_m else 0
-    target_ppd = float(acct["posts_per_day"] if acct else 1.5)
-    recommended_cap = 5 if followers < 100 else (8 if followers < 1000 else 15)
+    target_ppd = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
+    recommended_cap = MAX_POSTS_PER_DAY
 
     # Check consecutive duplicate risks in upcoming posts
     dupe_rows = q(
@@ -216,7 +226,7 @@ def health_status(account_id: int) -> dict[str, Any]:
     status = "healthy"
     if cd_pub_until or cd_dm_until:
         status = "cooldown"
-    elif fails_2h > 0 or pub_3h_used >= pub_3h_cap - 1 or target_ppd > recommended_cap:
+    elif fails_2h > 0 or pub_3h_used >= pub_3h_cap - 1:
         status = "caution"
 
     last_pub = last_action_ts(account_id, "publish")

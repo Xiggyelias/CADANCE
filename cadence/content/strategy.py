@@ -1,26 +1,9 @@
-"""The strategy brain.
+"""Content planning and learning for a daily batch of short-form posts.
 
-Picks what to post, in what format, with which hook, at what hour — then
-learns from what happened and shifts the mix.
-
-The learner is Thompson sampling over a Beta posterior per *arm*, where an arm
-is (topic × format × hook_style × hour_bucket). Thompson sampling rather than
-epsilon-greedy because it explores in proportion to genuine uncertainty, which
-matters when each trial costs a day of posting and you will only ever have a
-few hundred of them.
-
-Two guards stop the classic failure modes:
-
-  * **Format quota.** Left alone, a bandit that gets one lucky Reel collapses
-    to posting only Reels by week two. The mix is clamped to roughly 55-70%
-    Reels / 20-30% carousels / the rest stills and Stories, which is also what
-    the 2026 reach data supports: Reels win cold reach, carousels win saves.
-
-  * **Reward shaping toward revenue.** Optimising for likes grows an audience
-    that never buys. The reward weights sends and saves (what Instagram
-    actually ranks on, per Mosseri) and link-attributed sales above likes, so
-    the system drifts toward content that sells rather than content that
-    merely performs.
+Cadence samples among seven meaningfully different creative treatments, then
+updates from this account's measured outcomes. The score is a ranking signal,
+not a forecast of reach or sales. Each day can prepare a batch of up to fifteen
+unique posts; publishing still uses spaced slots and account-level safeguards.
 """
 from __future__ import annotations
 
@@ -32,6 +15,7 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ..config import MAX_POSTS_PER_DAY
 from ..db import ex, jdump, jload, log_event, now, q, q1
 from ..instagram import ratelimit
 from . import atomizer, captions, hashtags, story
@@ -49,9 +33,8 @@ FORMAT_BANDS: dict[str, tuple[float, float]] = {
     "story": (0.02, 0.12),
 }
 
-# Candidate posting hours (local). Full 6 AM - 10 PM window supports both calm
-# 1-3/day pacing and high-frequency 10-15/day Reels automation cleanly, while
-# enforcing an overnight 23:00-05:59 anti-spam blackout.
+# Candidate posting hours (local). A 6 AM - 10 PM window supports a steady
+# daily schedule while enforcing an overnight 23:00-05:59 blackout.
 CANDIDATE_HOURS = tuple(range(6, 23))
 
 # Circadian human attention prior by local hour (0..23). Peaks sit on morning
@@ -114,7 +97,29 @@ def reward_for_post(post_id: int) -> float | None:
     )
     if not m:
         return None
-    reach = max(1, int(m["reach"] or 0))
+    raw_reach = int(m["reach"] or 0)
+    plays = int(m["plays"] or 0)
+    if raw_reach == 0 and plays == 0:
+        post = q1("SELECT published_at FROM posts WHERE id=? AND status='published'", (post_id,))
+        published_at = int(post["published_at"] or 0) if post else 0
+        zero_reads = q(
+            """SELECT captured_at FROM metrics WHERE post_id=?
+                 AND captured_at>=? AND COALESCE(reach,0)=0 AND COALESCE(plays,0)=0
+                 ORDER BY captured_at""",
+            (post_id, published_at + 12 * 3600),
+        ) if published_at else []
+        has_repeat_zero = (
+            len(zero_reads) >= 2
+            and int(zero_reads[-1]["captured_at"]) - int(zero_reads[0]["captured_at"]) >= 6 * 3600
+        )
+        if published_at <= now() - 48 * 3600 and has_repeat_zero:
+            # No exposure after two days is a real failure signal. Record one
+            # low-reward trial so the learner stops repeating that treatment;
+            # require two separated, mature readings so an incomplete pull is
+            # not mistaken for a failed creative.
+            return 0.0
+        return None
+    reach = max(1, raw_reach)
     if reach < 30:
         return None      # too little signal; wait for the next capture
 
@@ -196,7 +201,7 @@ def current_format_mix(account_id: int, lookback: int = 24) -> dict[str, float]:
 def _effective_format_bands(account_id: int) -> dict[str, tuple[float, float]]:
     """Prioritize Reels heavily for cold non-follower discovery & follower growth."""
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    rate = float(acct["posts_per_day"] if acct else 1.5)
+    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
     m = q1(
         "SELECT followers FROM account_metrics WHERE account_id=? ORDER BY captured_at DESC LIMIT 1",
         (account_id,),
@@ -254,26 +259,125 @@ def allowed_formats(account_id: int, *, has_video: bool = True) -> list[str]:
 
 
 def sample_arm(
-    account_id: int, topics: list[str], formats: list[str], bucket: int
+    account_id: int, topics: list[str], formats: list[str], bucket: int,
+    *, preferred_hook: str | None = None, preferred_topic: str | None = None,
 ) -> dict[str, Any]:
-    """Thompson sampling: draw from each arm's posterior, take the best draw."""
-    best: tuple[float, dict[str, Any]] | None = None
-    # Subtle cold-start lift (+0.08) for Reels when posterior uncertainty is still uniform
-    for topic in topics:
-        for fmt in formats:
-            for hook in HOOK_STYLES:
-                arm_id = ensure_arm(account_id, topic, fmt, hook, bucket)
-                row = q1("SELECT * FROM arms WHERE id=?", (arm_id,))
-                if not row:
+    """Choose a creative treatment using account-level evidence per format.
+
+    Topic and posting-window outcomes remain recorded on their own arm rows,
+    but pooling the treatment posterior across both prevents seven hook styles
+    from being split into dozens of low-signal topic × hour experiments.
+    """
+    topic_pool = topics or ["general"]
+    fmt_pool = formats or ["carousel"]
+    topic = preferred_topic if preferred_topic in topic_pool else random.choice(topic_pool)
+    best: tuple[float, str, str] | None = None
+    untested: list[tuple[str, str]] = []
+    eligible_hooks: set[str] = set()
+
+    for fmt in fmt_pool:
+        for hook in HOOK_STYLES:
+            if hook == "myth":
+                source = q1(
+                    """SELECT COUNT(*) n FROM atoms h
+                         JOIN atoms m ON m.account_id=h.account_id
+                                      AND m.article_id=h.article_id AND m.topic=h.topic
+                        WHERE h.account_id=? AND h.topic=? AND h.kind='hook'
+                          AND m.kind='myth' AND h.used_count=0 AND m.used_count=0
+                          AND substr(trim(m.text), -1)!='?'""",
+                    (account_id, topic),
+                )
+                if not source or int(source["n"] or 0) == 0:
                     continue
-                boost = 0.08 if (fmt == "reel" and int(row["trials"] or 0) < 3) else 0.0
-                draw = random.betavariate(max(0.05, row["alpha"]), max(0.05, row["beta"])) + boost
-                if best is None or draw > best[0]:
-                    best = (draw, dict(row))
-    if best is None:
-        arm_id = ensure_arm(account_id, topics[0], formats[0], "plain", bucket)
-        return dict(q1("SELECT * FROM arms WHERE id=?", (arm_id,)))  # type: ignore[arg-type]
-    return best[1]
+            if hook in ("question", "anticipation"):
+                sources = q(
+                    """SELECT text, support FROM atoms
+                         WHERE account_id=? AND topic=? AND kind='faq'
+                           AND used_count=0 AND trim(support)!=''
+                           AND substr(trim(text), -1)='?'
+                         LIMIT 12""",
+                    (account_id, topic),
+                )
+                usable = any(
+                    psych_hooks.is_source_question(str(source["text"] or ""))
+                    and len(str(source["support"] or "").split()) >= 5
+                    and psych_hooks.first_frame_ok(str(source["text"] or ""))[0]
+                    for source in sources
+                )
+                if not usable:
+                    continue
+            if hook == "identity":
+                source = q1(
+                    """SELECT COUNT(*) n FROM atoms
+                         WHERE account_id=? AND topic=? AND kind='mistake'
+                           AND used_count=0""",
+                    (account_id, topic),
+                )
+                if not source or int(source["n"] or 0) == 0:
+                    continue
+            eligible_hooks.add(hook)
+            stats = q1(
+                """SELECT COALESCE(SUM(reward_sum), 0) reward,
+                           COALESCE(SUM(trials), 0) trials
+                      FROM arms WHERE account_id=? AND format=?
+                        AND hook_style=?""",
+                (account_id, fmt, hook),
+            )
+            reward = float(stats["reward"] or 0.0) if stats else 0.0
+            trials = int(stats["trials"] or 0) if stats else 0
+            if trials == 0:
+                pending = q1(
+                    """SELECT COUNT(*) n FROM posts
+                        WHERE account_id=? AND format=? AND hook_style=?
+                          AND status IN ('planned','rendering','ready',
+                              'awaiting_approval','approved','publishing')""",
+                    (account_id, fmt, hook),
+                )
+                if not pending or int(pending["n"] or 0) == 0:
+                    untested.append((fmt, hook))
+            alpha = 1.0 + reward
+            beta = 1.0 + max(0.0, trials - reward)
+            boost = 0.08 if fmt == "reel" and trials < 3 else 0.0
+            draw = random.betavariate(alpha, beta) + boost
+            if best is None or draw > best[0]:
+                best = (draw, fmt, hook)
+
+    force_reel_anticipation = False
+    if "reel" in fmt_pool:
+        recent_reels = q1(
+            """SELECT COUNT(*) total,
+                      COALESCE(SUM(CASE WHEN hook_style='anticipation' THEN 1 ELSE 0 END), 0) anticipation
+                 FROM posts WHERE account_id=? AND format='reel'
+                   AND status NOT IN ('failed','skipped')
+                   AND ((status='published' AND published_at>=?)
+                        OR (status IN ('planned','rendering','ready','awaiting_approval',
+                             'approved','publishing') AND scheduled_at BETWEEN ? AND ?))""",
+            (account_id, now() - 14 * 86400, now(), now() + 14 * 86400),
+        )
+        total = int(recent_reels["total"] or 0) if recent_reels else 0
+        anticipation = int(recent_reels["anticipation"] or 0) if recent_reels else 0
+        minimum = (3 * (total + 1) + 9) // 10  # ceil(30% of recent and queued Reels)
+        force_reel_anticipation = (
+            anticipation < minimum and "anticipation" in eligible_hooks
+        )
+
+    if preferred_hook in eligible_hooks and fmt_pool:
+        selected_format, selected_hook = fmt_pool[0], str(preferred_hook)
+    elif force_reel_anticipation:
+        selected_format, selected_hook = "reel", "anticipation"
+    elif untested:
+        selected_format, selected_hook = random.choice(untested)
+    else:
+        selected_format = best[1] if best else fmt_pool[0]
+        selected_hook = best[2] if best else "plain"
+    arm_id = ensure_arm(account_id, topic, selected_format, selected_hook, bucket)
+    row = q1("SELECT * FROM arms WHERE id=?", (arm_id,))
+    return dict(row) if row else {
+        "id": arm_id, "account_id": account_id, "topic": topic,
+        "format": selected_format, "hook_style": selected_hook,
+        "hour_bucket": bucket, "alpha": 1.0, "beta": 1.0,
+        "trials": 0, "reward_sum": 0.0,
+    }
 
 
 def learn(account_id: int) -> int:
@@ -322,13 +426,46 @@ def learn(account_id: int) -> int:
 
 
 def leaderboard(account_id: int, limit: int = 12) -> list[dict[str, Any]]:
+    marks = ",".join("?" for _ in HOOK_STYLES)
     rows = q(
-        """SELECT *, (alpha / (alpha + beta)) AS est
+        f"""SELECT *, (alpha / (alpha + beta)) AS est
              FROM arms WHERE account_id=? AND trials > 0
+               AND hook_style IN ({marks})
             ORDER BY est DESC, trials DESC LIMIT ?""",
-        (account_id, limit),
+        (account_id, *HOOK_STYLES, limit),
     )
     return [dict(r) for r in rows]
+
+
+def treatment_results(account_id: int) -> list[dict[str, Any]]:
+    """Account-level treatment results, pooled over topic and posting window."""
+    rows = q(
+        """SELECT format, hook_style,
+                  COALESCE(SUM(reward_sum), 0) AS reward,
+                  COALESCE(SUM(trials), 0) AS trials,
+                  COALESCE(SUM(revenue), 0) AS revenue
+             FROM arms WHERE account_id=?
+             GROUP BY format, hook_style""",
+        (account_id,),
+    )
+    observed = {
+        (str(r["format"]), str(r["hook_style"])): dict(r)
+        for r in rows if str(r["hook_style"]) in HOOK_STYLES
+    }
+    result: list[dict[str, Any]] = []
+    for fmt in FORMATS:
+        for hook in HOOK_STYLES:
+            row = observed.get((fmt, hook), {})
+            reward = float(row.get("reward") or 0.0)
+            trials = int(row.get("trials") or 0)
+            result.append({
+                "format": fmt,
+                "hook_style": hook,
+                "trials": trials,
+                "est": (1.0 + reward) / (2.0 + trials),
+                "revenue": float(row.get("revenue") or 0.0),
+            })
+    return result
 
 
 # ── scheduling & timing brain ───────────────────────────────────────────────
@@ -343,13 +480,15 @@ def _account_tz(account_id: int) -> ZoneInfo:
 
 def hour_attention_scores(account_id: int) -> list[dict[str, Any]]:
     """24-hour attention curve blending circadian prior with Thompson posteriors."""
+    marks = ",".join("?" for _ in HOOK_STYLES)
     rows = q(
-        """SELECT hour_bucket,
+        f"""SELECT hour_bucket,
                   COALESCE(SUM(alpha), 0) AS a,
                   COALESCE(SUM(beta), 0) AS b,
                   COALESCE(SUM(trials), 0) AS t
-             FROM arms WHERE account_id=? GROUP BY hour_bucket""",
-        (account_id,),
+             FROM arms WHERE account_id=? AND hook_style IN ({marks})
+             GROUP BY hour_bucket""",
+        (account_id, *HOOK_STYLES),
     )
     buckets = {int(r["hour_bucket"]): dict(r) for r in rows}
 
@@ -460,6 +599,9 @@ def next_slots(
     ignore_post_ids: set[int] | None = None,
 ) -> list[int]:
     """Attention-weighted, anti-spam guarded posting timestamps in account timezone."""
+    # Keep the sustainable publishing ceiling in the scheduler itself so older
+    # settings or callers cannot silently put an account back on a high-volume plan.
+    per_day = min(MAX_POSTS_PER_DAY, max(0.25, float(per_day)))
     tz = _account_tz(account_id)
     rows = q(
         """SELECT id, scheduled_at FROM posts
@@ -599,14 +741,82 @@ def active_topics(account_id: int) -> list[str]:
 
 # ── post construction ───────────────────────────────────────────────────────
 SLIDE_PLANS: dict[str, list[str]] = {
-    # format -> which atom kinds to fill the body with, in order.
-    # Reels blend tension (mistake/myth) with practical shifts so craft_reel_story
-    # builds a real narrative arc instead of disconnected FAQ trivia.
-    "reel": ["mistake", "myth", "tip", "tip"],
-    "carousel": ["tip", "tip", "tip", "mistake"],
+    # Reels and carousels get three concise source atoms. The chosen creative
+    # arm changes both the order and the cover promise below.
+    "reel": ["mistake", "myth", "tip"],
+    "carousel": ["tip", "step", "quote"],
     "image": ["tip", "tip"],
     "story": ["tip"],
 }
+
+REEL_PLANS: dict[str, list[str]] = {
+    "anticipation": ["mistake", "stat", "tip"],
+    "number": ["stat", "tip", "step"],
+    "myth": ["myth", "stat", "tip"],
+    "question": ["stat", "tip", "step"],
+    "specificity": ["stat", "step", "tip"],
+    "identity": ["mistake", "faq", "tip"],
+    "plain": ["mistake", "tip", "step"],
+}
+
+CAROUSEL_PLANS: dict[str, list[str]] = {
+    "anticipation": ["mistake", "myth", "tip"],
+    "number": ["stat", "tip", "step"],
+    "myth": ["myth", "stat", "tip"],
+    "question": ["faq", "tip", "step"],
+    "specificity": ["stat", "step", "tip"],
+    "identity": ["mistake", "faq", "tip"],
+    "plain": ["tip", "step", "quote"],
+}
+
+CAROUSEL_STRATEGY_LABELS = {
+    "anticipation": "Payoff last",
+    "number": "Source-backed list",
+    "myth": "Myth check",
+    "question": "Question to answer",
+    "specificity": "One specific detail",
+    "identity": "Relatable moment",
+    "plain": "Clear takeaway",
+}
+
+
+def _order_carousel_atoms(atoms: list[dict[str, Any]], hook_style: str) -> list[dict[str, Any]]:
+    """Shape each carousel treatment around a visibly different reading path."""
+    body: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for atom in atoms:
+        if atom.get("kind") == "hook":
+            continue
+        if atom.get("kind") == "faq":
+            if hook_style in ("question", "anticipation"):
+                continue
+            answer = str(atom.get("support") or "").strip()
+            if not answer:
+                continue
+            atom = {**atom, "kind": "faq_answer", "text": answer, "support": ""}
+        fingerprint = re.sub(r"\W+", " ", str(atom.get("text") or "").lower()).strip()
+        if fingerprint and fingerprint not in seen:
+            body.append(atom)
+            seen.add(fingerprint)
+
+    def best(*kinds: str) -> dict[str, Any] | None:
+        return max(
+            (a for a in body if a.get("kind") in kinds),
+            key=lambda a: float(a.get("quality") or 0.0), default=None,
+        )
+
+    lead_kinds = {
+        "myth": ("myth",), "question": ("faq_answer",),
+        "specificity": ("stat", "step"), "identity": ("mistake",),
+        "number": ("stat",),
+    }.get(hook_style, ())
+    lead = best(*lead_kinds) if lead_kinds else None
+    ordered = ([lead] if lead else []) + [a for a in body if a is not lead]
+    if hook_style in ("anticipation", "number"):
+        payoff = best("tip", "step") or (max(body, key=lambda a: float(a.get("quality") or 0.0)) if body else None)
+        if payoff:
+            ordered = [a for a in ordered if a is not payoff] + [payoff]
+    return ordered
 
 
 def _rendered_titles(topic: str, slides: list[dict[str, Any]]) -> str:
@@ -722,8 +932,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     """Assemble one post: atoms → slides → caption → a row in `posts`.
 
     Enforces uniqueness against recent queued and published posts (`story_fp`,
-    headline text, and recent article rotation) so generating 10-15 Reels/day
-    never repeats the same script or hook.
+    headline text, and recent article rotation) at a sustainable posting pace.
 
     Media is NOT rendered here. Rendering happens close to publish time.
     """
@@ -731,32 +940,66 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     fmt = arm["format"]
     hook_style = arm["hook_style"]
 
-    # A serial hook is only honest inside a real run, so the episode is
-    # claimed up front: if no run is open and none can be started, the style
-    # falls back rather than announcing a part 1 that never gets a part 2.
-    series: dict[str, Any] | None = None
-    if hook_style == "serial":
-        series = claim_episode(account_id, topic)
-        if not series:
-            hook_style = "open_loop"
-
     seen_fps, seen_titles, recent_arts, seen_shingles = _seen_fingerprints(account_id)
     used_ids: set[int] = set()
     excl_hooks: set[int] = set()
     chosen_data: dict[str, Any] | None = None
 
     for attempt in range(5):
-        hook_atoms = atomizer.pick_atoms(
-            account_id, kind="hook", topic=topic, count=1,
-            exclude=excl_hooks, exclude_articles=recent_arts,
-        )
-        if not hook_atoms:
+        hook_atoms: list[dict[str, Any]] = []
+        if hook_style in ("question", "anticipation"):
+            candidates = atomizer.pick_atoms(
+                account_id, kind="faq", topic=topic, count=6,
+                exclude_articles=recent_arts,
+            )
+            hook_atoms = [
+                a for a in candidates
+                if psych_hooks.is_source_question(str(a.get("text") or ""))
+                and len(str(a.get("support") or "").split()) >= 5
+            ][:1]
+        elif hook_style == "myth":
+            myths = atomizer.pick_atoms(
+                account_id, kind="myth", topic=topic, count=8,
+                exclude_articles=recent_arts,
+            )
+            myth_seed = [a for a in myths if not str(a.get("text") or "").strip().endswith("?")][:1]
+            source_article = myth_seed[0].get("article_id") if myth_seed else None
+            if fmt == "carousel" and myth_seed:
+                hook_atoms = myth_seed
+            elif source_article:
+                hook_atoms = atomizer.pick_atoms(
+                    account_id, kind="hook", topic=topic, count=1,
+                    article_id=int(source_article), exclude=excl_hooks,
+                )
+        elif fmt == "carousel":
+            cover_kind = {
+                "identity": "mistake",
+                "specificity": "stat",
+                "number": "stat",
+                "plain": "tip",
+            }.get(hook_style)
+            if cover_kind:
+                hook_atoms = atomizer.pick_atoms(
+                    account_id, kind=cover_kind, topic=topic, count=1,
+                    exclude_articles=recent_arts,
+                )
+                if not hook_atoms and hook_style in ("specificity", "number"):
+                    hook_atoms = atomizer.pick_atoms(
+                        account_id, kind="tip", topic=topic, count=1,
+                        exclude_articles=recent_arts,
+                    )
+        if not hook_atoms and hook_style not in ("question", "anticipation", "myth"):
             hook_atoms = atomizer.pick_atoms(
-                account_id, topic=topic, count=1,
+                account_id, kind="hook", topic=topic, count=1,
                 exclude=excl_hooks, exclude_articles=recent_arts,
             )
-        if not hook_atoms:
-            hook_atoms = atomizer.pick_atoms(account_id, topic=topic, count=1, exclude=excl_hooks)
+            if not hook_atoms:
+                hook_atoms = atomizer.pick_atoms(
+                    account_id, topic=topic, count=1,
+                    exclude=excl_hooks, exclude_articles=recent_arts,
+                )
+            if not hook_atoms:
+                hook_atoms = atomizer.pick_atoms(account_id, topic=topic, count=1, exclude=excl_hooks)
         if not hook_atoms:
             break
 
@@ -767,7 +1010,11 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         actual_topic = hook_atom.get("topic") or topic
 
         body_atoms: list[dict[str, Any]] = []
-        for kind in SLIDE_PLANS.get(fmt, []):
+        atom_plan = (
+            CAROUSEL_PLANS.get(hook_style, SLIDE_PLANS.get(fmt, []))
+            if fmt == "carousel" else REEL_PLANS.get(hook_style, SLIDE_PLANS.get(fmt, []))
+        )
+        for kind in atom_plan:
             picked = atomizer.pick_atoms(
                 account_id, kind=kind, count=1, exclude=attempt_ids,
                 article_id=source_article, exclude_kinds={"hook"},
@@ -785,12 +1032,29 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             attempt_ids.update(int(a["id"]) for a in extra)
 
         if fmt in ("carousel", "reel") and len(body_atoms) < 2:
-            extra = atomizer.pick_atoms(
-                account_id, topic=actual_topic, count=3 - len(body_atoms),
-                exclude=attempt_ids, exclude_kinds={"hook"},
-            )
-            body_atoms.extend(extra)
-            attempt_ids.update(int(a["id"]) for a in extra)
+            # Do not splice facts from a different article just to fill a
+            # layout. Retry this post with a source that has enough material.
+            if source_article:
+                recent_arts.add(int(source_article))
+            continue
+
+        # Never call something a myth check unless the selected source actually
+        # contains a myth atom. Record the honest plain treatment instead.
+        if hook_style == "myth" and not any(a.get("kind") == "myth" for a in body_atoms):
+            hook_style = "plain"
+            bucket = int(arm.get("hour_bucket") or 0)
+            fallback_id = ensure_arm(account_id, actual_topic, fmt, hook_style, bucket)
+            fallback_row = q1("SELECT * FROM arms WHERE id=?", (fallback_id,))
+            if fallback_row:
+                arm = dict(fallback_row)
+
+        if fmt == "carousel":
+            body_atoms = _order_carousel_atoms(body_atoms, hook_style)[:3]
+            if hook_style in ("question", "anticipation") and hook_atom.get("kind") == "faq":
+                answer_text = str(hook_atom.get("support") or "").strip()
+                answer_atom = {**hook_atom, "kind": "faq_answer", "text": answer_text, "support": ""}
+                body_atoms = ([*body_atoms[:2], answer_atom] if hook_style == "anticipation"
+                              else [answer_atom, *body_atoms[:2]])
 
         product = brand.product_for_topic(actual_topic)
         keyword = _keyword_for(account_id, brand, actual_topic, product)
@@ -805,14 +1069,13 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                 product=product,
                 keyword=keyword,
                 seed_idx=len(seen_fps) + attempt,
+                hook_style=hook_style,
+                avoid=_recent_cover_lines(account_id),
             )
-            # Reels are most of the output, so the psychological hook has to
-            # reach them too — the story writer composes its own cover line
-            # from the article, which is informative but not built for the
-            # three-second gate.
-            _apply_psych_hook(slides, hook_style, actual_topic,
-                              len(body_atoms), avoid=_recent_cover_lines(account_id),
-                              series=series)
+            if not slides:
+                if source_article:
+                    recent_arts.add(int(source_article))
+                continue
         else:
             # A psychological style replaces the cover line with one built to
             # survive three seconds; the article's own headline drops to the
@@ -820,25 +1083,57 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             # cannot produce a clean line, or the line fails the first-frame
             # gate, we keep the headline rather than ship something bent.
             cover_text = hook_atom["text"]
-            cover_support = _clip(hook_atom.get("support", ""), 160)
+            cover_support = ("" if hook_atom.get("kind") == "faq"
+                             else _clip(hook_atom.get("support", ""), 160))
             kicker_label = actual_topic.replace("_", " ")
-            if series:
-                kicker_label = f"{series['name']} · part {series['episode']}/{series['episodes']}"
-            elif hook_style in psych_hooks.styles() and hook_style not in ("serial", "anticipation", "stakes"):
-                built = psych_hooks.build(
-                    hook_style, topic=actual_topic,
-                    subject=hook_atom["text"], n_points=max(2, len(body_atoms)),
-                    avoid=_recent_cover_lines(account_id), series=series,
+            if fmt == "carousel":
+                kicker_label = f"{CAROUSEL_STRATEGY_LABELS.get(hook_style, 'Clear takeaway')} · {kicker_label}"
+                if hook_style == "number":
+                    kicker_label = f"{len(body_atoms)} SOURCE POINTS · {kicker_label}"
+            if hook_style in psych_hooks.styles() and hook_style != "plain":
+                myth_available = (
+                    hook_style != "myth" or hook_atom.get("kind") == "myth"
+                    or any(a.get("kind") == "myth" for a in body_atoms)
                 )
+                if myth_available:
+                    payoff_word = "step" if any(a.get("kind") in ("tip", "step") for a in body_atoms) else "detail"
+                    built = psych_hooks.build(
+                        hook_style, topic=actual_topic,
+                        subject=(hook_atom["text"] if hook_style in ("question", "anticipation") else hook_atom["text"]),
+                        n_points=max(2, len(body_atoms)),
+                        payoff_word=payoff_word,
+                        avoid=_recent_cover_lines(account_id),
+                    )
+                else:
+                    built = None
                 if built and psych_hooks.first_frame_ok(built)[0]:
                     cover_text = built
-                    cover_support = _clip(hook_atom["text"], 160)
+                    cover_support = ("" if hook_atom.get("kind") == "faq"
+                                     else _clip(hook_atom["text"], 160))
+                elif hook_style != "plain":
+                    if hook_style in ("question", "anticipation"):
+                        continue
+                    cover_text = psych_hooks._source_line(str(hook_atom.get("text") or ""))
+                    cover_support = ""
+
+            if not psych_hooks.first_frame_ok(cover_text)[0]:
+                if hook_style in ("question", "anticipation"):
+                    continue
+                cover_text = psych_hooks._source_line(str(hook_atom.get("text") or ""))
+                cover_support = ""
+            if not psych_hooks.first_frame_ok(cover_text)[0]:
+                continue
 
             slides = [{
                 "type": "cover",
                 "text": cover_text,
                 "kicker": kicker_label,
                 "support": cover_support,
+                "creative_strategy": hook_style,
+                "promised_payoff_kind": (
+                    "action" if any(a.get("kind") in ("tip", "step") for a in body_atoms)
+                    else "detail"
+                ),
             }]
             for i, atom in enumerate(body_atoms, start=1):
                 slides.append({
@@ -846,15 +1141,20 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                     "text": atom["text"],
                     "support": atom.get("support", "")[:170],
                     "index": i if atom["kind"] not in ("quote", "faq") else 0,
+                    "source_kind": atom.get("kind", ""),
+                    "source_quality": float(atom.get("quality") or 0.0),
+                    "creative_strategy": hook_style,
                     "label": {"myth": "myth", "mistake": "common mistake",
-                              "stat": "by the numbers", "faq": "asked a lot"}.get(atom["kind"], ""),
+                              "stat": "by the numbers", "faq": "asked a lot",
+                              "faq_answer": "the answer"}.get(atom["kind"], ""),
                 })
             if fmt == "carousel":
                 slides.append({
                     "type": "cta",
-                    "text": "Want the full routine?" if actual_topic == "skincare" else "Want the full breakdown?",
+                    "text": "Explore the complete guide.",
                     "keyword": keyword,
                     "product": product,
+                    "creative_strategy": hook_style,
                 })
 
         if fmt in ("image", "story"):
@@ -897,7 +1197,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     fp = chosen_data["fp"]
 
     if fmt == "reel":
-        points = [s["text"] for s in slides[1:-1] if s.get("text")]
+        points = [s["text"] for s in slides[1:] if s.get("text")]
         caption_headline = slides[0]["text"] if slides else hook_atom["text"]
     else:
         points = [
@@ -917,12 +1217,18 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         seed=random.randint(0, 10**6),
     )
 
-    # The one line that turns a view into a follow. Placed after the caption
-    # body and before the tags, where the reader has already decided they want
-    # the next one — asking before that is asking a stranger.
-    tail = series_tail(series)
-    if tail:
-        copy["caption"] = f"{copy['caption'].rstrip()}\n\n{tail}"
+    reviewed_text = "\n".join((jdump(slides), str(copy.get("caption") or "")))
+    claim_flags = captions.content_review_flags(reviewed_text)
+    creative_flags = (
+        virality.editorial_issues(slides, str(copy.get("caption") or ""))
+        if fmt == "reel" else []
+    )
+    review_note = ""
+    if claim_flags or copy.get("scrubbed"):
+        reasons = claim_flags or ["caption wording was changed by a brand rule"]
+        review_note = "Health or results wording needs a source check: " + ", ".join(reasons[:4])
+    elif creative_flags:
+        review_note = "Content quality check: " + " ".join(creative_flags[:3])
 
     is_trial = should_trial(account_id, arm, fmt)
 
@@ -932,7 +1238,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
     # next one too. Repair first, and only refuse what cannot be repaired.
     pred = _grade_and_repair(
         slides, caption=copy["caption"], hook_style=hook_style, topic=topic,
-        fmt=fmt, cta_keyword=keyword, series=series, account_id=account_id,
+        fmt=fmt, cta_keyword=keyword, account_id=account_id,
     )
     if pred.score < _floor(account_id):
         w = pred.weakest
@@ -957,10 +1263,8 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             ),
         )
         ex("""UPDATE posts SET virality_json=?, virality_score=?,
-                  series_id=?, series_episode=? WHERE id=?""",
-           (jdump(pred.to_json()), pred.score,
-            (series or {}).get("id"), (series or {}).get("episode") or 0,
-            post_id))
+                  series_id=NULL, series_episode=0, review_note=? WHERE id=?""",
+           (jdump(pred.to_json()), pred.score, review_note, post_id))
     except sqlite3.IntegrityError:
         # The unique index caught a story the in-Python check missed — two
         # planner passes racing, or a recycle landing on the same fingerprint.
@@ -993,73 +1297,6 @@ def _recent_cover_lines(account_id: int, limit: int = 60) -> set[str]:
             if txt:
                 out.add(txt)
     return out
-
-
-# Named runs, by topic. The name has to sound like something with a beginning
-# and an end, because that is what makes episode 2 worth waiting for.
-SERIES_NAMES: dict[str, tuple[str, ...]] = {
-    "skincare": ("The Barrier Rebuild", "Clear Skin, Slowly"),
-    "weight_loss": ("The Plateau Files", "Six Weeks, Honestly"),
-    "nutrition": ("The 3pm Fix", "Eat Like You Mean It"),
-    "fitness": ("Four Weeks In", "The Consistency Problem"),
-    "energy": ("The Tired Diaries", "Why You Wake Up Tired"),
-    "wellbeing": ("The Wednesday Problem",),
-    "general": ("The Small Things",),
-}
-SERIES_LENGTH = 5
-
-
-def claim_episode(account_id: int, topic: str) -> dict[str, Any] | None:
-    """Take the next episode of an open run, starting one if none is open.
-
-    The episode number lives in the database rather than being counted from
-    the posts table, because a series that restarts at 1 after a redeploy is
-    worse than one that never existed: it tells the audience the run they
-    followed for was not real.
-    """
-    row = q1(
-        """SELECT * FROM series WHERE account_id=? AND topic=? AND active=1
-           ORDER BY id LIMIT 1""", (account_id, topic))
-
-    if not row:
-        pool = SERIES_NAMES.get(topic) or SERIES_NAMES["general"]
-        taken = {str(r["name"]) for r in
-                 q("SELECT name FROM series WHERE account_id=?", (account_id,))}
-        name = next((n for n in pool if n not in taken), "")
-        if not name:
-            return None          # every run for this topic has already aired
-        sid = ex("""INSERT INTO series(account_id,name,topic,episodes,
-                        next_episode,active,created_at) VALUES(?,?,?,?,1,1,?)""",
-                 (account_id, name, topic, SERIES_LENGTH, now()))
-        row = q1("SELECT * FROM series WHERE id=?", (sid,))
-        if not row:
-            return None
-
-    episode = int(row["next_episode"])
-    episodes = int(row["episodes"])
-    if episode > episodes:
-        ex("UPDATE series SET active=0 WHERE id=?", (row["id"],))
-        return None
-
-    ex("UPDATE series SET next_episode=next_episode+1, active=? WHERE id=?",
-       (0 if episode >= episodes else 1, row["id"]))
-    return {"id": int(row["id"]), "name": str(row["name"]),
-            "episode": episode, "episodes": episodes}
-
-
-def series_tail(series: dict[str, Any] | None) -> str:
-    """The line that converts a view into a follow.
-
-    Said plainly and only once. "Follow for part 4" works because it names
-    something specific that does not exist yet; "follow for more" does not.
-    """
-    if not series:
-        return ""
-    ep, total = int(series["episode"]), int(series["episodes"])
-    if ep >= total:
-        return f"That's {series['name']} — all {total} parts are on the profile."
-    return (f"{series['name']}, part {ep} of {total}. "
-            f"Follow so part {ep + 1} finds you.")
 
 
 def _floor(account_id: int) -> int:
@@ -1098,15 +1335,27 @@ def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
         cta_keyword=cta_keyword, series=series, account_id=account_id,
     )
 
-    broken_promise = any("best point is last" in w.issue for w in pred.weaknesses)
+    has_final_answer = any(s.get("source_kind") == "faq_answer" for s in slides[1:])
+    broken_promise = (
+        any("best point is last" in w.issue for w in pred.weaknesses)
+        and not (hook_style == "anticipation" and has_final_answer)
+    )
     if broken_promise and len(slides) > 2:
         body = slides[1:]
-        # "Strongest" here means most concrete: a number beats a length.
-        def weight(s):
+        promised_action = bool(slides[0].get("promised_payoff_kind") == "action")
+        # Prefer the extractor's source quality signal; use concreteness only
+        # as a tie-breaker when older atoms have no quality metadata.
+        def weight(s: dict[str, Any]) -> tuple[float, int, int]:
             txt = str(s.get("body") or s.get("text") or "")
-            return len(txt.split()) + 6 * bool(re.search(r"\d", txt))
+            try:
+                quality = float(s.get("source_quality") or 0.0)
+            except (TypeError, ValueError):
+                quality = 0.0
+            return quality, int(bool(re.search(r"\d", txt))), len(txt.split())
 
-        best = max(range(len(body)), key=lambda i: weight(body[i]))
+        candidates = [i for i, s in enumerate(body)
+                      if not promised_action or s.get("source_kind") in ("tip", "step")]
+        best = max(candidates or list(range(len(body))), key=lambda i: weight(body[i]))
         if best != len(body) - 1:
             body.append(body.pop(best))
             slides[1:] = body
@@ -1116,45 +1365,6 @@ def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
                 account_id=account_id,
             )
     return pred
-
-
-def _apply_psych_hook(slides: list[dict[str, Any]], hook_style: str,
-                      topic: str, n_points: int,
-                      avoid: set[str] | None = None,
-                      series: dict[str, Any] | None = None) -> None:
-    """Keep the concrete article hook headline crisp while annotating series episodes.
-
-    Replaces vague boilerplate templates ('The 3pm Fix, part 2. Start here...')
-    from burying real story hooks: series episode numbering belongs in the
-    kicker/chapter badge & caption, keeping the cover headline specific.
-    """
-    if not slides:
-        return
-    cover = slides[0]
-    if cover.get("type") != "cover":
-        return
-
-    if series:
-        label = str(cover.get("chapter") or cover.get("kicker") or "SERIES").strip()
-        ep_tag = f"{series['name']} · {series['episode']}/{series['episodes']}"
-        cover["chapter"] = ep_tag.upper()
-        cover["kicker"] = ep_tag.upper()
-        return
-
-    if hook_style not in psych_hooks.styles() or hook_style in ("serial", "anticipation", "stakes"):
-        return
-
-    built = psych_hooks.build(
-        hook_style, topic=topic, subject=str(cover.get("text") or ""),
-        n_points=max(2, n_points), avoid=avoid, series=None,
-    )
-    if not built or not psych_hooks.first_frame_ok(built)[0]:
-        return
-
-    original = str(cover.get("text") or "").strip()
-    cover["text"] = built
-    if original and original.lower() != built.lower():
-        cover["support"] = _clip(original, 160)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -1348,6 +1558,15 @@ def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
         avoid_tags=hashtags.recent_tags(account_id),
         seed=random.randint(0, 10**6),
     )
+    claim_flags = captions.content_review_flags(
+        "\n".join((jdump(slides), str(copy["caption"])))
+    )
+    if claim_flags:
+        review_note = "Health or results wording needs a source check: " + ", ".join(claim_flags[:4])
+    elif copy.get("scrubbed"):
+        review_note = "Caption wording was changed by a brand rule; review before publishing."
+    else:
+        review_note = ""
 
     post_id = ex(
         """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
@@ -1359,6 +1578,8 @@ def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
          jdump(slides), jdump(atom_ids), keyword, scheduled_at, now(),
          int(original["id"])),
     )
+    if review_note:
+        ex("UPDATE posts SET review_note=? WHERE id=?", (review_note, post_id))
 
     log_event(
         f"recycled post {original['id']} ({original['format']}/{old_hook}) "
@@ -1374,7 +1595,9 @@ def recycle_winners(account_id: int, brand: Brand, limit: int = 2) -> int:
     if not candidates:
         return 0
 
-    slots = next_slots(account_id, days=4, per_day=1.0)
+    acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
+    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
+    slots = next_slots(account_id, days=4, per_day=rate)
     created = 0
     for original, slot in zip(candidates, slots):
         if recycle_post(account_id, brand, original, slot):
@@ -1386,7 +1609,8 @@ def plan_ahead(account_id: int, brand: Brand, days: int = 3,
                per_day: float | None = None) -> int:
     """Top the queue up to `days` of scheduled posts."""
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    rate = per_day if per_day is not None else float(acct["posts_per_day"] if acct else 1.5)
+    rate = per_day if per_day is not None else float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)
+    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(rate)))
 
     pending = q1(
         """SELECT COUNT(*) n FROM posts
@@ -1436,17 +1660,20 @@ def generate_batch(
     mode: str = "reel",
 ) -> dict[str, Any]:
     """Queue up to `count` unique posts (`reel`, `carousel`, or `mixed`) with zero dupes."""
-    target = max(1, int(count))
-    span_days = max(1, int(days))
+    span_days = max(1, min(30, int(days)))
+    target = max(1, min(MAX_POSTS_PER_DAY * span_days, int(count)))
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    acct_rate = float(acct["posts_per_day"] if acct else 1.5)
-    slot_rate = max(float(target) / span_days, acct_rate, 4.0)
+    acct_rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
+    slot_rate = min(MAX_POSTS_PER_DAY, max(float(target) / span_days, acct_rate))
     topics = active_topics(account_id) or ["nutrition"]
     slots = next_slots(account_id, days=max(span_days + 5, 10), per_day=slot_rate)
 
     tz = _account_tz(account_id)
     post_ids: list[int] = []
     formats_created: dict[str, int] = {}
+    strategies_created: list[str] = []
+    carousel_strategies_attempted: set[str] = set()
+    carousel_test_topic = random.choice(topics) if mode == "carousel" else None
     attempts = 0
     for idx, slot in enumerate(slots):
         if len(post_ids) >= target or attempts >= target * 3:
@@ -1459,17 +1686,42 @@ def generate_batch(
             fmts = ["carousel"] if (idx % 4 == 1) else ["reel"]
         else:
             fmts = ["reel"]
-        arm = sample_arm(account_id, topics, fmts, bucket)
+        if mode == "carousel":
+            # Carousel batches are controlled comparisons: use distinct
+            # treatments so their later saves/shares can be compared fairly.
+            style_order = ("question", "specificity", "number", "identity",
+                           "anticipation", "plain")
+            arm = None
+            for style in style_order:
+                if style in carousel_strategies_attempted or style in strategies_created:
+                    continue
+                candidate = sample_arm(
+                    account_id, topics, fmts, bucket,
+                    preferred_hook=style, preferred_topic=carousel_test_topic,
+                )
+                if candidate["hook_style"] != style:
+                    carousel_strategies_attempted.add(style)
+                    continue
+                carousel_strategies_attempted.add(style)
+                arm = candidate
+                break
+            if arm is None:
+                break
+        else:
+            arm = sample_arm(account_id, topics, fmts, bucket)
         pid = build_post(account_id, brand, arm, slot)
         if pid:
             post_ids.append(pid)
             f_used = arm["format"]
             formats_created[f_used] = formats_created.get(f_used, 0) + 1
+            if mode == "carousel":
+                strategies_created.append(str(arm["hook_style"]))
 
     return {
         "requested": target,
         "created": len(post_ids),
         "skipped_dupes": max(0, attempts - len(post_ids)),
         "formats": formats_created,
+        "strategies": strategies_created,
         "post_ids": post_ids,
     }

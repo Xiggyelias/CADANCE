@@ -96,6 +96,8 @@ def choose_archetype(
     kinds = {str(s.get("label", "")).lower() for s in slides}
     stypes = {str(s.get("type", "")).lower() for s in slides}
 
+    if hook_style == "anticipation":
+        return "kinetic_hook"
     if hook_style in ("myth", "contrast", "false_belief", "pattern_break") or "myth" in kinds:
         return "myth_vs_truth"  # -> split_story diptych
     if hook_style == "number" or "by the numbers" in kinds or any(
@@ -107,6 +109,8 @@ def choose_archetype(
         return "kinetic_hook"
     if hook_style in ("specificity", "time_anchor"):
         return "paper_journal"
+    if hook_style == "identity":
+        return "split_story"
 
     # Spread remaining Reels cleanly across all 3 visual worlds (`story_cinema`, `paper_journal`, `split_story`)
     pool = ("story_cinema", "paper_journal", "split_story", "book_spotlight", "blueprint_editorial")

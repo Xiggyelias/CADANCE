@@ -49,20 +49,28 @@ const S = {
   events: [],
   loading: true,
   expanded: new Set(),
+  queueExpanded: new Set(),
   rawLog: false,
   carouselSlide: 0,
 };
 
 const VIEWS = [
-  { id: 'overview',  label: 'Studio Overview', sub: 'Live autonomous production stage, timing brain, and safety shield.' },
-  { id: 'brain',     label: 'Brain & Safety',  sub: '24-hour audience attention curve, anti-spam guardrails, and bandit memory.' },
-  { id: 'queue',     label: 'Queue',     sub: 'What is scheduled, waiting, and live.' },
-  { id: 'library',   label: 'Library',   sub: 'The content the blog has been turned into.' },
-  { id: 'funnel',    label: 'Funnel',    sub: 'Links, DM triggers and the comments that need you.' },
-  { id: 'analytics', label: 'Analytics', sub: 'What is working, and what the model learned.' },
-  { id: 'report',    label: 'Results & Pitch', sub: 'Shareable client deck, pitch summary, and produced Reels & Carousels.' },
-  { id: 'ads',       label: 'Ads',       sub: 'Blog-first Meta Reels & GIF campaigns and autonomous optimizer.' },
-  { id: 'settings',  label: 'Settings',  sub: 'Accounts, connections and system state.' },
+  { id: 'overview',  label: 'Home', sub: 'Today’s posts, the next publish, and anything that needs your attention.' },
+  { id: 'brain',     label: 'Learning & safety', sub: 'What the content tests are learning and which posts need a source check.' },
+  { id: 'queue',     label: 'Posts', sub: 'Reels and carousels being prepared, scheduled, or reviewed.' },
+  { id: 'library',   label: 'Ideas', sub: 'Source articles and content ideas Cadence can safely use.' },
+  { id: 'funnel',    label: 'Messages', sub: 'Comment replies and links sent when people ask.' },
+  { id: 'analytics', label: 'Performance', sub: 'Reach, watch time, saves, shares, and sales.' },
+  { id: 'report',    label: 'Results', sub: 'A shareable summary of account progress.' },
+  { id: 'ads',       label: 'Ads', sub: 'Paid campaigns and spending controls.' },
+  { id: 'settings',  label: 'Settings', sub: 'Account, publishing pace, connection, and visual style.' },
+];
+
+const NAV_GROUPS = [
+  { id: 'home', label: 'Home', home: 'overview', views: ['overview'] },
+  { id: 'content', label: 'Posts', home: 'queue', views: ['queue', 'library'] },
+  { id: 'growth', label: 'Results', home: 'analytics', views: ['analytics', 'report', 'brain', 'funnel', 'ads'] },
+  { id: 'settings', label: 'Settings', home: 'settings', views: ['settings'] },
 ];
 
 /* ── helpers ──────────────────────────────────────────────────────────── */
@@ -78,6 +86,11 @@ const fmt = (n) => {
 };
 const money = (n) => '$' + (Number(n) || 0).toFixed(2).replace(/\.00$/, '');
 const pct = (n) => (Number(n) || 0).toFixed(1) + '%';
+const STRATEGY_NAMES = {
+  anticipation: 'Payoff last', number: 'Source-backed list', myth: 'Myth check', question: 'Question to answer',
+  specificity: 'One specific detail', identity: 'Relatable moment', plain: 'Clear takeaway',
+};
+const strategyName = (s) => STRATEGY_NAMES[s] || String(s || 'Clear takeaway').replace(/_/g, ' ');
 
 function when(ts) {
   if (!ts) return '—';
@@ -229,49 +242,52 @@ function barRow(label, value, max, gold = false) {
  * opens on demand says the same thing without owning the screen. Anything
  * genuinely urgent (an expiring token) stays expanded. */
 function setupStrip(o) {
-  const items = [];
-  let urgent = false;
+  const blockers = o.config_gaps || [];
+  const tokenWarnings = (o.accounts || []).filter(
+    (x) => x.token_days_left !== null && x.token_days_left <= 7);
+  const automatic = !!o.autopilot;
+  let label, detail, action = '';
+  let tone = '';
 
-  const expiring = (o.accounts || []).filter(
-    (a) => a.token_days_left !== null && a.token_days_left <= 7);
-  for (const a of expiring) {
-    urgent = true;
-    items.push({ urgent: true, text: `@${a.handle}'s access token expires in `
-      + `${a.token_days_left} day${a.token_days_left === 1 ? '' : 's'}. `
-      + 'Publishing stops when it lapses — paste a new one in Settings → Connection.' });
+  if (o.paused) {
+    label = 'All sending is paused';
+    detail = o.pause_reason || 'Publishing, replies and ad changes are paused. Planning can continue.';
+    tone = 'urgent';
+    action = '<button class="btn primary sm" onclick="UI.togglePause()">Resume sending</button>';
+  } else if (blockers.length) {
+    label = o.dry_run ? 'Finish setup before publishing' : 'Publishing needs attention';
+    detail = blockers.join(' ');
+    tone = 'urgent';
+    action = o.dry_run
+      ? `<button class="btn sm" disabled title="Complete the setup items first">Start automatic publishing</button>`
+      : '<button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>';
+  } else if (o.dry_run) {
+    label = 'Preview mode';
+    detail = 'Posts can be planned and rendered, but nothing is sent to Instagram.';
+    action = '<button class="btn sm" onclick="UI.setLive(false)">Start automatic publishing</button>';
+  } else if (automatic) {
+    label = 'Automatic publishing is on';
+    detail = 'Posts publish on schedule. Posts flagged for a source review stay in the review queue.';
+    action = '<button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>';
+  } else {
+    label = 'Live mode · manual approval';
+    detail = 'The system prepares posts; you approve each one before it is sent.';
+    action = '<button class="btn sm" onclick="UI.enableAutopilot()">Enable autopilot</button>';
   }
-  if (o.dry_run) {
-    items.push({ text: 'Dry run — everything plans, renders and queues, but nothing '
-      + 'reaches Instagram. Set CADENCE_DRY_RUN=false when the queue looks right.' });
-  }
-  for (const g of (o.config_gaps || [])) items.push({ text: g });
 
-  const n = items.length;
-  if (!n) {
-    return `<div class="golive ready">
-      <span class="dot" aria-hidden="true"></span>
-      <span>Everything is configured. Posts are publishing to Instagram.</span>
-      <button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>
-    </div>`;
-  }
-  const label = urgent
-    ? 'Needs attention'
-    : `${n} thing${n === 1 ? '' : 's'} to sort before going live`;
-
-  // Only the config gaps actually block going live; dry run is a choice.
-  const blockers = (o.config_gaps || []).length;
-
-  return `<details class="setup${urgent ? ' urgent' : ''}" ${urgent ? 'open' : ''}>
-    <summary>
-      <span class="dot" aria-hidden="true"></span>
-      <span class="label">${esc(label)}</span>
-      ${o.dry_run ? `<button class="btn sm golive-btn" onclick="event.preventDefault();UI.setLive(false)"
-         ${blockers ? 'disabled title="Sort the items below first"' : ''}
-        >Go live</button>` : ''}
-    </summary>
-    <ul>${items.map((i) =>
-      `<li${i.urgent ? ' class="urgent"' : ''}>${esc(i.text)}</li>`).join('')}</ul>
-  </details>`;
+  const warnings = tokenWarnings.map((x) =>
+    `@${x.handle} access token expires in ${x.token_days_left} day${x.token_days_left === 1 ? '' : 's'}. Reconnect it in Settings.`);
+  const list = [...new Set([...blockers, ...warnings])];
+  return `<div class="run-status${tone ? ` ${tone}` : ''}">
+    <div class="run-status-copy">
+      <strong>${esc(label)}</strong>
+      <span>${esc(detail)}</span>
+      ${o.paused && o.pause_reason ? `<span class="hint">Reason: ${esc(o.pause_reason)}</span>` : ''}
+    </div>
+    <div class="run-status-actions">${action}</div>
+    ${list.length ? `<details class="run-status-details"><summary>${list.length} setup item${list.length === 1 ? '' : 's'}</summary>
+      <ul>${list.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+  </div>`;
 }
 
 const statCard = (k, v, d, cls = '') => `
@@ -291,12 +307,13 @@ function renderRail() {
   $('#version').textContent = o ? 'v' + o.version : '';
 
   const pendingTotal = (o?.accounts || []).reduce((n, a) => n + a.awaiting_approval, 0);
-  $('#nav').innerHTML = VIEWS.map((v) => `
-    <button class="${S.view === v.id ? 'on' : ''}" onclick="UI.go('${v.id}')"
-      ${S.view === v.id ? 'aria-current="page"' : ''}>
-      <i class="dot" aria-hidden="true"></i>${v.label}
-      ${v.id === 'queue' && pendingTotal
-        ? `<span class="badge" aria-label="${pendingTotal} awaiting approval">${pendingTotal}</span>`
+  const activeGroup = NAV_GROUPS.find((g) => g.views.includes(S.view))?.id;
+  $('#nav').innerHTML = NAV_GROUPS.map((g) => `
+    <button class="${activeGroup === g.id ? 'on' : ''}" onclick="UI.go('${g.home}')"
+      ${activeGroup === g.id ? 'aria-current="page"' : ''}>
+      <i class="dot" aria-hidden="true"></i>${g.label}
+      ${g.views.includes('queue') && pendingTotal
+        ? `<span class="badge" aria-label="${pendingTotal} posts need review">${pendingTotal}</span>`
         : ''}
     </button>`).join('');
 
@@ -317,44 +334,44 @@ function renderRail() {
 
   const pills = [];
   if (o) {
-    pills.push(o.dry_run
-      ? '<span class="pill dry"><i></i>Dry run</span>'
-      : '<span class="pill live"><i></i>Live</span>');
-    pills.push(`<span class="pill">${o.scheduler?.running ? 'Scheduler on' : 'Scheduler off'}</span>`);
-    const m = o.memory || {};
-    const over = m.rss_mb > m.ceiling_mb * 0.85;
-    pills.push(`<span class="pill ${over ? 'warn' : ''}">${Math.round(m.rss_mb || 0)} / ${m.ceiling_mb} MB</span>`);
+    pills.push(o.paused
+      ? '<span class="pill warn"><i></i>Paused</span>'
+      : (o.dry_run
+        ? '<span class="pill dry"><i></i>Preview only</span>'
+        : '<span class="pill live"><i></i>Live</span>'));
+    if (o.scheduler && !o.scheduler.running)
+      pills.push('<span class="pill warn">Background scheduler is off</span>');
+    else if (o.autopilot || account()?.autopilot)
+      pills.push('<span class="pill">Automatic publishing on</span>');
   }
   const stopped = !!(o && o.paused);
   $('#sys-pills').innerHTML =
     `<button class="btn ${stopped ? 'primary' : 'danger'} sm" style="width:100%"
-       onclick="UI.togglePause()">${stopped ? 'Resume system' : 'Stop everything'}</button>`
+       onclick="UI.togglePause()">${stopped ? 'Resume sending' : 'Pause all sending'}</button>`
     + pills.join('');
 }
 
 function renderHeader() {
   const v = VIEWS.find((x) => x.id === S.view);
+  const group = NAV_GROUPS.find((g) => g.views.includes(S.view));
   $('#view-title').textContent = v.label;
   $('#view-sub').textContent = v.sub;
+  const subnav = $('#view-subnav');
+  const childViews = group?.views.length > 1 ? group.views.map((id) => VIEWS.find((x) => x.id === id)) : [];
+  subnav.innerHTML = childViews.map((child) => `
+    <button class="subnav-btn ${S.view === child.id ? 'on' : ''}"
+      onclick="UI.go('${child.id}')" ${S.view === child.id ? 'aria-current="page"' : ''}>
+      ${child.label}
+    </button>`).join('');
+  subnav.hidden = !childViews.length;
 
   const a = account();
   let actions = '';
-  if (S.view === 'queue' && a) {
-    actions = `<button class="btn ghost sm" onclick="UI.runJob('render')">Render now</button>
-      <button class="btn sm" onclick="UI.plan()">Plan 3 days</button>`;
-  } else if (S.view === 'library' && a) {
+  if (S.view === 'library' && a) {
     actions = `<button class="btn ghost sm" onclick="UI.runJob('ingest')">Poll blog</button>
       <button class="btn sm" onclick="UI.atomise()">Re-atomise</button>`;
-  } else if (S.view === 'overview' && a) {
-    actions = `<button class="btn ghost sm" onclick="UI.runJob('render')">Render next</button>
-      <button class="btn ghost sm" onclick="UI.optimizeTimes()">Optimize times</button>
-      <button class="btn sm" onclick="UI.refresh()">Refresh</button>`;
   } else if (S.view === 'brain' && a) {
-    actions = `<button class="btn primary sm" onclick="UI.optimizeTimes()">Optimize posting times</button>
-      <button class="btn ghost sm" onclick="UI.runJob('learn')">Run learner</button>
-      <button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
-  } else if (S.view === 'overview') {
-    actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
+    actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh results</button>`;
   }
   $('#view-actions').innerHTML = actions;
 }
@@ -490,9 +507,6 @@ function shieldCard(st, detailed = false) {
       </div>
       <button class="btn ghost sm" onclick="UI.clearShield()">Clear</button>
     </div>` : ''}
-    ${(sh.target_posts_per_day || 0) > (sh.recommended_daily_cap || 99) ? `<div class="banner" style="margin:12px 0 6px;padding:9px 12px">
-      <div>Cadence target is <b>${sh.target_posts_per_day}/day</b> (recommended ramp for ${fmt(sh.followers || 0)} followers: &le; ${sh.recommended_daily_cap}/day — burst guard keeps hourly velocity safe).</div>
-    </div>` : ''}
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px">
       ${meters.map(([label, m]) => {
         const used = m?.used || 0, cap = Math.max(1, m?.cap || 1);
@@ -589,98 +603,62 @@ V.overview = () => {
   if (!o) return skeleton();
   if (!o.accounts.length) {
     return `<div class="empty-state">
-      <h3>No accounts connected</h3>
-      <p>Add an Instagram account and point it at a blog. Cadence reads the feed,
-         breaks each post into reusable pieces, and starts building a queue.</p>
+      <h3>Start with one account and one content source</h3>
+      <p>Cadence can prepare posts, schedule them and handle approved comment replies for you.</p>
       <button class="btn primary" onclick="UI.newAccount()">Add your first account</button>
     </div>`;
   }
 
   const a = account() || o.accounts[0];
   const st = S.studio;
+  const lib = a.library || {};
+  const perDay = Math.max(1, Number(a.posts_per_day) || 15);
+  const today = Math.max(0, Number(a.published_today) || 0);
+  const reelPlays = Math.max(0, Number(a.reel_plays) || 0);
+  const viewGoalPct = Math.min(100, reelPlays / 1000000 * 100);
+  const liveAuto = !o.dry_run && !o.paused && (!!o.autopilot || !!a.autopilot);
+  const queueHint = liveAuto
+    ? 'After rendering, each Reel publishes automatically in a spaced, audience-timed slot.'
+    : o.dry_run
+      ? 'Cadence will render the batch. Instagram publishing starts only after live autopilot is enabled.'
+      : 'Cadence will render the batch. Posts wait for approval until autopilot is enabled.';
   let html = setupStrip(o);
-  html += pipelineStrip(st, a, o);
-
-  const totals = o.accounts.reduce((t, x) => ({
-    followers: t.followers + x.followers,
-    delta: t.delta + x.followers_delta_7d,
-    reach: t.reach + x.reach_28d,
-    revenue: t.revenue + (x.revenue?.revenue || 0),
-    clicks: t.clicks + (x.revenue?.clicks || 0),
-    queued: t.queued + x.queued,
-    ready: t.ready + (x.rendered_ready || 0),
-    posted: t.posted + x.published_7d,
-  }), { followers: 0, delta: 0, reach: 0, revenue: 0, clicks: 0, queued: 0, ready: 0, posted: 0 });
-
-  html += `<div class="grid c4">
-    ${statCard('Followers', fmt(totals.followers),
-      `${totals.delta >= 0 ? '+' : ''}${fmt(totals.delta)} in 7d`, 'sage')}
-    ${statCard('Revenue (30d)', money(totals.revenue),
-      `${totals.clicks} link clicks`, 'gold')}
-    ${statCard('Reach (28d)', fmt(totals.reach), `${totals.posted} published in 7d`)}
-    ${statCard('Production Queue', fmt(totals.queued),
-      `${totals.ready} rendered ready to post`, 'sage')}
+  if (a.last_error) {
+    html += `<div class="banner danger"><div><b>Instagram needs attention</b><br>${esc(a.last_error)}</div></div>`;
+  }
+  html += `<div class="card batch-card">
+    <div class="batch-copy">
+      <div class="eyebrow">YOUR NEXT CONTENT BATCH</div>
+      <h2>15 distinct Reels, built from your sources</h2>
+      <p>Each Reel makes one clear promise and delivers the answer in the same video. No numbered episode cliffhangers.</p>
+      <div class="hint">Preparing this batch sets the selected account to a 15-per-day target. Posts are still spaced through active hours.</div>
+      <div class="hint">${esc(queueHint)}</div>
+      <div class="goal-progress">
+        <div title="Sum of Instagram-reported plays across published Reels; replays are included."><span>Cumulative Reel plays toward 1 million</span><b>${fmt(reelPlays)} · ${viewGoalPct.toFixed(1)}%</b></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${viewGoalPct}%"></div></div>
+      </div>
+    </div>
+    <button class="btn primary" onclick="UI.planReels(15)">Prepare 15 Reels</button>
+  </div>
+  <div class="grid c4">
+    ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`,
+      `${esc(a.timezone || 'Local time')} · delivery is spaced`, 'sage')}
+    ${statCard('Posts in motion', fmt(a.queued),
+      `${a.awaiting_approval || 0} waiting for review`)}
+    ${statCard('Next post', a.next_publish_at ? when(a.next_publish_at) : 'Nothing scheduled',
+      esc(a.timezone || 'Local time'))}
+    ${statCard('Reach (28 days)', fmt(a.reach_28d),
+      `${a.published_7d || 0} posts published this week`)}
   </div>`;
 
   const showcase = st?.pipeline?.showcase || [];
   html += `<div class="section-hd">
-    <h2>Studio Screening Filmstrip</h2>
-    <span class="note">Click any Reel or Carousel card to open the Screening Room &amp; inspect voiceover + timing rationale.</span>
+    <h2>Coming up</h2>
+    <button class="btn ghost sm" onclick="UI.go('queue')">Open posts</button>
   </div>`;
   html += showcase.length
-    ? `<div class="filmstrip">${showcase.map(filmstripCard).join('')}</div>`
-    : `<div class="card"><div class="hint">Nothing rendered or queued yet. Click <b>Queue &rarr; Generate</b> to fill the stage.</div></div>`;
-
-  html += `<div class="studio-grid">
-    ${attentionChartCard(st, true)}
-    ${shieldCard(st, false)}
-  </div>`;
-
-  html += `<div class="section-hd"><h2>Accounts &amp; Runway</h2>
-    <span class="note">Runway shows how long your evergreen atom bank lasts at the active daily cadence.</span></div>`;
-
-  html += o.accounts.map((acc) => {
-    const lib = acc.library || {};
-    const rev = acc.revenue || {};
-    const runway = lib.runway_days || 0;
-    const noLibrary = !lib.atoms_total;
-    const runwayTag = noLibrary ? 'idle' : runway > 14 ? 'ok' : runway > 5 ? 'wait' : 'err';
-    const runwayLabel = noLibrary ? 'no blog connected' : `${runway}d runway`;
-    return `<div class="card" style="margin-bottom:10px">
-      <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">
-        <div class="av" style="width:36px;height:36px;border-radius:9px;flex:0 0 36px;
-             display:grid;place-items:center;font-weight:700;color:#0A0B0D;
-             background:${avatarColor(acc.handle)}">${esc(acc.handle[0].toUpperCase())}</div>
-        <div style="flex:1;min-width:200px">
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <strong style="font-size:14.5px;letter-spacing:-.015em">@${esc(acc.handle)}</strong>
-            <span class="tag ${acc.status === 'active' ? 'ok' : acc.status === 'error' ? 'err' : 'idle'}">${esc(acc.status)}</span>
-            <span class="tag ${acc.autopilot ? 'violet' : 'idle'}">${acc.autopilot ? 'Autopilot' : 'Manual approval'}</span>
-            <span class="tag idle">${esc(acc.timezone || 'UTC')}</span>
-          </div>
-          <div class="hint">${fmt(acc.followers)} followers ·
-            ${fmt(acc.reach_28d)} reach (28d) · ${acc.published_7d} posts this week ·
-            ${acc.posts_per_day}/day target</div>
-          ${acc.last_error ? `<div class="hint" style="color:var(--danger)">${esc(acc.last_error)}</div>` : ''}
-        </div>
-        <div style="display:flex;gap:24px;flex-wrap:wrap">
-          <div><div class="k" style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.08em;font-weight:600">Revenue</div>
-            <div style="font-size:18px;font-weight:620;color:var(--gold);font-variant-numeric:tabular-nums">${money(rev.revenue || 0)}</div>
-            <div class="hint">${rev.sales || 0} sales · ${pct(rev.cvr || 0)} CVR</div></div>
-          <div><div class="k" style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.08em;font-weight:600">Library</div>
-            <div style="font-size:18px;font-weight:620;font-variant-numeric:tabular-nums">${fmt(lib.atoms_unused || 0)}</div>
-            <div class="hint"><span class="tag ${runwayTag}">${esc(runwayLabel)}</span></div></div>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
-
-  const feedEvents = (st?.pipeline?.events?.length ? st.pipeline.events : S.events) || [];
-  html += `<div class="section-hd">
-    <h2>Live Autonomous Activity</h2>
-    <button class="btn ghost sm" onclick="UI.toggleRawLog()">${S.rawLog ? 'Studio stream' : 'Technical log'}</button>
-  </div>
-  <div class="card">${S.rawLog ? renderLog() : studioFeed(feedEvents)}</div>`;
+    ? `<div class="filmstrip">${showcase.slice(0, 3).map(filmstripCard).join('')}</div>`
+    : `<div class="card"><div class="hint">No posts are scheduled yet. Prepare a batch above; Cadence will render it and use the scheduled slots.</div></div>`;
 
   return html;
 };
@@ -692,14 +670,14 @@ V.brain = () => {
   if (!st) return skeleton();
   const br = st.brain || {};
   const wins = br.best_windows || [];
-  const arms = br.top_arms || [];
+  const tests = (br.creative_tests || []).filter((t) => ['reel', 'carousel'].includes(t.format));
   const mix = br.format_mix || {};
 
   let html = `<div class="grid c4">
     ${statCard('Prime Window', wins.length ? wins[wins.length - 1].label : '19:00',
       wins.length ? `${wins[wins.length - 1].pct}% attention score` : 'Circadian prior', 'sage')}
-    ${statCard('Brain Confidence', esc(br.confidence || 'Warming Up'),
-      `${br.total_trials || 0} scored post trials`, 'violet')}
+    ${statCard('Learning confidence', esc(br.confidence || 'Building'),
+      `${br.total_trials || 0} posts with results`, 'violet')}
     ${statCard('Shield Status', esc((st.shield?.status || 'healthy').toUpperCase()),
       `${st.shield?.publish_3h?.used || 0}/${st.shield?.publish_3h?.cap || 4} in 3h burst`, 'gold')}
     ${statCard('Reels Share', Math.round((mix.reel || 0) * 100) + '%',
@@ -711,14 +689,14 @@ V.brain = () => {
   html += `<div class="studio-grid">
     ${shieldCard(st, true)}
     <div class="card">
-      <h3>What the Bandit Learned</h3>
-      <div class="hint">Top topic × format × hook × window arms ranked by posterior conversion &amp; save rate.</div>
+      <h3>Creative tests</h3>
+      <div class="hint">Each bar is a combined response score from 0 to 100, pooled across topics and posting windows. Low post counts are early signals.</div>
       <div style="margin-top:14px">
-        ${arms.length ? arms.map((arm) => `<div class="bar-row">
-          <div class="lbl" style="width:170px;flex:0 0 170px">${esc(arm.topic)} · ${esc(arm.format)} (${esc(arm.hook_style)})</div>
-          <div class="bar-track"><div class="bar-fill" style="width:${Math.round((arm.est || 0.5) * 100)}%"></div></div>
-          <div class="val">${Math.round((arm.est || 0.5) * 100)}%</div>
-        </div>`).join('') : `<div class="hint">Posts need ~20h live metrics before arms move from prior exploration into exploitation.</div>`}
+        ${tests.length ? tests.map((test) => `<div class="bar-row">
+          <div class="lbl" style="width:210px;flex:0 0 210px">${esc(test.format)} · ${esc(strategyName(test.hook_style))}</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${test.trials ? Math.round(test.est * 100) : 0}%"></div></div>
+          <div class="val">${test.trials ? `${Math.round(test.est * 100)} score · ${test.trials} posts · ${money(test.revenue)}` : 'Not tested'}</div>
+        </div>`).join('') : `<div class="hint">New posts need about 20 hours and 30 reached people before they count toward results.</div>`}
       </div>
       <div style="border-top:1px solid var(--line);margin-top:14px;padding-top:12px">
         <div class="hint" style="margin-bottom:8px">Active Format Mix</div>
@@ -740,9 +718,9 @@ V.queue = () => {
   if (!S.posts.length) {
     return `<div class="empty-state">
       <h3>Nothing queued</h3>
-      <p>Cadence plans three days ahead. If the library has material, planning
-         now will fill the next few slots.</p>
-      <button class="btn primary" onclick="UI.plan()">Plan the next 3 days</button>
+      <p>Prepare a 15-Reel batch from distinct source material. Cadence renders it, checks each Reel, and publishes eligible posts in spaced slots when autopilot is live.</p>
+      <button class="btn primary" onclick="UI.planReels(15)">Prepare 15 Reels</button>
+      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Test 3 carousel approaches</button>
     </div>`;
   }
 
@@ -756,15 +734,17 @@ V.queue = () => {
   }
 
   let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px">
-    <button class="btn sm" onclick="UI.plan()">Plan next 3 days</button>
-    <button class="btn primary sm" onclick="UI.planReels(15)">+ Generate 15 unique Reels</button>
-    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">+ 3 Carousels</button>
-    <button class="btn ghost sm" onclick="UI.planBatch('mixed', 15)">+ 15 Mix (Reels + Carousels)</button>
+    <button class="btn primary sm" onclick="UI.planReels(15)">Prepare 15 Reels</button>
+    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Test 3 carousel approaches</button>
   </div>`;
   for (const [name, list] of Object.entries(groups)) {
     if (!list.length) continue;
+    const expanded = S.queueExpanded.has(name);
+    const visible = expanded ? list : list.slice(0, 5);
     html += `<div class="section-hd"><h2>${name}</h2><span class="note">${list.length}</span></div>
-      <div class="queue">${list.map(postCard).join('')}</div>`;
+      <div class="queue">${visible.map(postCard).join('')}</div>
+      ${list.length > 5 ? `<button class="btn ghost sm queue-more" onclick="UI.toggleQueueGroup('${esc(name)}')">
+        ${expanded ? 'Show fewer' : `Show all ${list.length}`}</button>` : ''}`;
   }
   return html;
 };
@@ -800,6 +780,7 @@ function postCard(p) {
 
   const metrics = p.status === 'published' ? `<div class="mx">
       <div><b>${fmt(m.reach || 0)}</b> reach</div>
+      ${p.format === 'reel' ? `<div><b>${fmt(m.plays || 0)}</b> plays</div>` : ''}
       <div><b>${fmt(m.likes || 0)}</b> likes</div>
       <div><b>${fmt(m.saves || 0)}</b> saves</div>
       <div><b>${fmt(m.shares || 0)}</b> sends</div>
@@ -809,9 +790,12 @@ function postCard(p) {
 
   let acts = '';
   if (p.status === 'awaiting_approval') {
-    acts = `<button class="btn primary sm" onclick="UI.approve(${p.id})">Approve</button>
-      <button class="btn ghost sm" onclick="UI.publishNow(${p.id})">Publish now</button>
-      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+    acts = p.review_note
+      ? `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Review source</button>
+        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`
+      : `<button class="btn primary sm" onclick="UI.approve(${p.id})">Approve</button>
+        <button class="btn ghost sm" onclick="UI.publishNow(${p.id})">Publish now</button>
+        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
   } else if (p.status === 'failed') {
     acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Re-render</button>
       <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
@@ -834,6 +818,7 @@ function postCard(p) {
         <span class="tag ${cls}">${esc(label)}</span>
         <span class="fmt">${esc(p.format)}</span>
         ${p.archetype ? `<span class="tag idle">${esc(String(p.archetype).replace(/_/g, ' '))}</span>` : ''}
+        ${p.format === 'carousel' && p.hook_style ? `<span class="tag violet">Test: ${esc(strategyName(p.hook_style))}</span>` : ''}
         ${p.gif_url ? `<a class="tag ok" href="${esc(p.gif_url)}" target="_blank" rel="noopener">GIF</a>` : ''}
         <span class="tag idle">${esc(String(p.topic).replace(/_/g, ' '))}</span>
         ${p.cta_keyword ? `<span class="tag violet">DM: ${esc(p.cta_keyword)}</span>` : ''}
@@ -843,6 +828,8 @@ function postCard(p) {
         <span class="hint" style="margin-left:auto">${when(p.published_at || p.scheduled_at)}</span>
       </div>
       <div class="ttl">${esc(p.title)}</div>
+      ${p.review_note ? `<div class="review-note"><b>Source check needed</b><br>${esc(p.review_note)}
+        ${p.source_url ? `<br>Source: <a href="${esc(safeUrl(p.source_url))}" target="_blank" rel="noopener">${esc(p.source_title || 'Open article')}</a>` : '<br>Source link unavailable; check the account library.'}</div>` : ''}
       <div class="cap ${open ? 'open' : ''}" onclick="UI.toggle(${p.id})"
            title="${esc(open ? 'Collapse' : 'Click to read the whole caption')}"
         >${esc(p.caption)}</div>
@@ -1046,14 +1033,14 @@ V.analytics = () => {
 
   const arms = an.arms || [];
   html += `<div class="section-hd"><h2>What the model learned</h2>
-    <span class="note">Each row is a topic × format × hook × time-of-day combination it has tried.</span></div>
+    <span class="note">Each row shows how a creative treatment performed for a topic, format and posting window.</span></div>
     <div class="card pad-0"><table>
       <thead><tr><th>Topic</th><th>Format</th><th>Hook</th><th>Hour</th>
         <th class="num">Tried</th><th class="num">Score</th><th class="num">Revenue</th></tr></thead>
       <tbody>${arms.map((m) => `<tr>
         <td>${esc(String(m.topic).replace(/_/g, ' '))}</td>
         <td><span class="fmt">${esc(m.format)}</span></td>
-        <td class="hint">${esc(m.hook_style)}</td>
+        <td class="hint">${esc(strategyName(m.hook_style))}</td>
         <td class="mono">${m.hour_bucket * 4}:00–${m.hour_bucket * 4 + 3}:59</td>
         <td class="num mono">${m.trials}</td>
         <td class="num"><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
@@ -1261,17 +1248,17 @@ V.settings = () => {
   if (a) {
     html += `<div class="card">
       <h3>@${esc(a.handle)}</h3>
-      <div class="hint">Autopilot publishes without asking. Leave it off until the
-        queue consistently looks the way you want.</div>
+      <div class="hint">Automatic publishing sends eligible posts on schedule. Posts that trigger a source review stay in the queue for you.</div>
       <div class="grid c2" style="margin-top:16px">
         <label class="f"><span>Display name</span>
           <input type="text" id="s-name" value="${esc(a.display_name)}"></label>
         <label class="f"><span>Timezone</span>
           <input type="text" id="s-tz" value="${esc(a.timezone)}"
             placeholder="Africa/Harare"></label>
-        <label class="f"><span>Posts per day</span>
-          <input type="number" id="s-ppd" step="0.5" min="0.5" max="25"
-            value="${a.posts_per_day}"></label>
+        <label class="f"><span>Publishing pace · maximum 15 per day</span>
+          <input type="number" id="s-ppd" step="1" min="1" max="15"
+            value="${Math.min(15, Math.max(1, Number(a.posts_per_day) || 15))}">
+          <span class="hint">This is a daily target. Cadence spaces posts through active hours; it never sends the whole batch at once.</span></label>
         <label class="f"><span>Status</span>
           <select id="s-status">
             ${['active', 'paused', 'draft'].map((v) =>
@@ -1294,11 +1281,6 @@ V.settings = () => {
         Compare them all with <code class="mono">python scripts/style_preview.py</code>.
         Changing either re-renders anything still in the queue.
       </div>
-      <label class="switch" style="margin-bottom:16px">
-        <input type="checkbox" id="s-auto" ${a.autopilot ? 'checked' : ''}>
-        <span class="track"></span>
-        <span>Autopilot — publish without manual approval</span>
-      </label>
       ${audioPanel()}
       <div style="display:flex;gap:9px;flex-wrap:wrap">
         <button class="btn primary" onclick="UI.saveAccount()">Save</button>
@@ -1688,7 +1670,10 @@ const UI = {
   },
 
   /* posts */
-  async approve(id) { await act(() => API.post(`/api/posts/${id}/approve`), 'Approved'); UI.loadView(); },
+  async approve(id, sourceReviewed = false) {
+    await act(() => API.post(`/api/posts/${id}/approve`, sourceReviewed ? { source_reviewed: true } : {}), 'Approved');
+    UI.loadView();
+  },
   async skip(id)    { await act(() => API.post(`/api/posts/${id}/skip`), 'Skipped'); UI.loadView(); },
   async publishNow(id) {
     toast('Publishing…');
@@ -1796,7 +1781,8 @@ const UI = {
     if (p.status === 'planned' || p.status === 'failed') {
       actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.rerender(${p.id})">Render MP4 now</button>` + actionBtns;
     } else if (p.status === 'awaiting_approval') {
-      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.approve(${p.id})">Approve</button>` + actionBtns;
+      const approveLabel = p.review_note ? 'I checked the source — approve' : 'Approve';
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.approve(${p.id}, ${!!p.review_note})">${approveLabel}</button>` + actionBtns;
     } else if (p.status === 'ready' || p.status === 'approved') {
       actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.publishNow(${p.id})">Publish now</button>
         <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.rerender(${p.id})">Re-render</button>` + actionBtns;
@@ -1809,7 +1795,7 @@ const UI = {
             <span class="tag ${cls}">${esc(label)}</span>
             <span class="fmt">${esc(p.format)}</span>
             <span class="tag idle">${esc(String(p.topic || '').replace(/_/g, ' '))}</span>
-            ${p.hook_style ? `<span class="tag idle">${esc(p.hook_style)} hook</span>` : ''}
+            ${p.hook_style ? `<span class="tag idle">${esc(strategyName(p.hook_style))} test</span>` : ''}
             ${p.cta_keyword ? `<span class="tag violet">DM: ${esc(p.cta_keyword)}</span>` : ''}
           </div>
         </div>
@@ -1817,6 +1803,9 @@ const UI = {
       </div>
       <div class="screen-room">
         <div>
+          ${p.review_note ? `<div class="review-note"><b>Source check needed before approval</b><br>${esc(p.review_note)}
+            ${p.source_url ? `<br>Source: <a href="${esc(safeUrl(p.source_url))}" target="_blank" rel="noopener">${esc(p.source_title || 'Open article')}</a>` : '<br>Source link unavailable; check the account library.'}
+            <br>Check the source material and edit any unsupported wording before approving.</div>` : ''}
           ${stageHtml}
           ${pager}
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;justify-content:center">${actionBtns}</div>
@@ -1937,13 +1926,36 @@ const UI = {
   },
 
   async planBatch(mode = 'reel', count = 15) {
-    toast(`Planning ${count} unique ${mode} post(s)…`);
+    if (mode === 'reel' && count === 15 && Number(account()?.posts_per_day || 0) < 15) {
+      toast('Setting this account to a 15-per-day target…');
+      await act(() => API.patch(`/api/accounts/${S.accountId}`, { posts_per_day: 15 }));
+      await loadCore();
+    }
+    toast(mode === 'carousel' ? 'Testing different carousel approaches…' : `Preparing ${count} unique Reels…`);
     const r = await act(() => API.post(`/api/accounts/${S.accountId}/plan`, {
       count, days: 1, mode,
     }));
-    toast(`Created ${r.created || 0} unique post(s)` +
-          (r.skipped_dupes ? ` (${r.skipped_dupes} duplicate skipped)` : ''));
+    const created = Number(r.created) || 0;
+    if (mode === 'carousel') {
+      const approaches = (r.strategies || []).map(strategyName).join(', ');
+      toast(created
+        ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}`
+        : 'No new carousel tests: add fresh source material first.', created ? 'ok' : 'warn');
+    } else {
+      const auto = !S.overview?.dry_run && !S.overview?.paused
+        && (!!S.overview?.autopilot || !!account()?.autopilot);
+      toast(created === count
+        ? `${created} Reels queued at 15/day. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}`
+        : `${created} of ${count} Reels are ready to queue. Add fresh source material for more.`,
+        created ? 'ok' : 'warn');
+    }
     await loadCore(); UI.loadView();
+  },
+
+  toggleQueueGroup(name) {
+    if (S.queueExpanded.has(name)) S.queueExpanded.delete(name);
+    else S.queueExpanded.add(name);
+    render();
   },
 
   async atomise() {
@@ -1958,9 +1970,9 @@ const UI = {
     if (on) {
       await act(() => API.post('/api/flags', { paused: false }), 'Resumed');
     } else {
-      const why = prompt('Stop everything. Why? (optional)') ?? '';
-      await act(() => API.post('/api/flags', { paused: true, reason: why }),
-        'Stopped — nothing will post, DM or spend');
+      if (!confirm('Pause publishing, replies and ad changes? Planning and rendering can continue.')) return;
+      await act(() => API.post('/api/flags', { paused: true }),
+        'Sending paused — planning can continue');
     }
     await loadCore();
     render();
@@ -1969,11 +1981,20 @@ const UI = {
   async setLive(pause) {
     const goingLive = !pause;
     const msg = goingLive
-      ? 'Go live? Scheduled posts will start publishing to Instagram for real.'
+      ? 'Start automatic publishing for all active accounts? Posts and approved replies can reach Instagram. Posts flagged for a source review will stay held.'
       : 'Pause publishing? Cadence keeps planning and rendering, but nothing will be sent.';
     if (!confirm(msg)) return;
-    await act(() => API.post('/api/flags', { dry_run: !goingLive }),
-      goingLive ? 'Live — posts will now publish' : 'Paused — nothing will be sent');
+    await act(() => API.post('/api/flags', goingLive
+      ? { dry_run: false, autopilot: true }
+      : { dry_run: true }),
+    goingLive ? 'Automatic publishing started' : 'Preview mode — nothing will be sent');
+    await loadCore();
+    render();
+  },
+
+  async enableAutopilot() {
+    if (!confirm('Enable automatic publishing for all active accounts? Safe posts already in the queue will publish on schedule; posts flagged for source review will stay held.')) return;
+    await act(() => API.post('/api/flags', { autopilot: true }), 'Autopilot enabled');
     await loadCore();
     render();
   },
@@ -2058,7 +2079,7 @@ const UI = {
         placeholder: 'https://balancebodyblueprint.blogspot.com/',
         hint: 'A plain blog URL works — Cadence finds the feed itself.' }) +
       field('timezone', 'Timezone', { value: Intl.DateTimeFormat().resolvedOptions().timeZone }) +
-      field('posts_per_day', 'Posts per day', { type: 'number', step: '0.5', value: '1.5' }) +
+      field('posts_per_day', 'Publishing pace (1–15 per day)', { type: 'number', step: '1', value: '15', hint: 'Cadence spaces posts through active hours. It does not publish the batch at once.' }) +
       field('adapter', 'Connection', {
         select: [{ v: 'graph', l: 'Official Graph API (recommended)' },
                  { v: 'private', l: 'Private API — violates Instagram ToS' }],
@@ -2107,7 +2128,6 @@ const UI = {
       timezone: $('#s-tz').value,
       posts_per_day: parseFloat($('#s-ppd').value),
       status: $('#s-status').value,
-      autopilot: $('#s-auto').checked ? 1 : 0,
     };
     const pal = $('#s-palette'), lay = $('#s-layout');
     if (pal && lay) body.brand = { palette: pal.value, layout: lay.value };

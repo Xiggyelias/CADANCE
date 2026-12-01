@@ -347,7 +347,7 @@ def _render_post_locked(post_id: int) -> bool:
         caption = f"{caption}\n\n{choice.attribution}"[:2200]
 
     autopilot = bool(account["autopilot"]) or flags.autopilot()
-    status = "approved" if autopilot else "awaiting_approval"
+    status = "approved" if autopilot and not post["review_note"] else "awaiting_approval"
     ex(
         """UPDATE posts SET media_json=?, gif_path=?, archetype=?, status=?,
                error='', audio_json=?, caption=?, loop_safe=? WHERE id=?""",
@@ -376,9 +376,8 @@ def _rescore_rendered(post_id: int, post: dict[str, Any],
     measurable once the MP4 exists, so the score is refreshed rather than left
     describing a post that no longer only exists as text.
 
-    Never raises and never changes status. A post that is rendered and ready
-    must not be held up because a measurement failed — the number is advice,
-    and the publish path does not depend on it.
+    A measurement failure never blocks a post. Explicit editorial failures do:
+    serial teasers and missing payoffs stay out of autopilot until repaired.
     """
     if fmt != "reel" or not media:
         return
@@ -395,6 +394,17 @@ def _rescore_rendered(post_id: int, post: dict[str, Any],
         )
         ex("UPDATE posts SET virality_json=?, virality_score=? WHERE id=?",
            (jdump(pred.to_json()), pred.score, post_id))
+
+        issues = virality.editorial_issues(slides, caption)
+        if issues:
+            current = q1("SELECT review_note FROM posts WHERE id=?", (post_id,))
+            note = str(current["review_note"] or "") if current else ""
+            if not note:
+                note = "Content quality check: " + " ".join(issues[:3])
+            ex("UPDATE posts SET status='awaiting_approval', review_note=? WHERE id=?",
+               (note, post_id))
+            log_event(f"held Reel {post_id} for content quality review: {issues[0]}",
+                      level="warn", scope="review", post_id=post_id)
 
         weak = pred.weakest
         if pred.measured_frames and weak and weak.part == "hook" and weak.cost >= 10:
@@ -446,7 +456,61 @@ def publish_post(post_id: int) -> bool:
     account = q1("SELECT * FROM accounts WHERE id=?", (post["account_id"],))
     if not account:
         return False
+    account = dict(account)
     account_id = int(account["id"])
+
+    from .content import captions
+    slides = jload(post["slides_json"], [])
+    caption = str(post["caption"] or "")
+    claim_flags = captions.content_review_flags(jdump(slides) + "\n" + caption)
+    review_note = str(post["review_note"] or "")
+    source_claim_reviewed = (
+        post["status"] == "approved"
+        and review_note.startswith("Health or results wording needs a source check:")
+    )
+    if claim_flags and not source_claim_reviewed:
+        note = review_note or (
+            "Health or results wording needs a source check: " + ", ".join(claim_flags[:4])
+        )
+        ex("UPDATE posts SET status='awaiting_approval', review_note=? WHERE id=?",
+           (note, post_id))
+        log_event(f"publish held for post {post_id}: source check required for a health or results claim",
+                  level="warn", scope="review", post_id=post_id)
+        return False
+
+    if post["format"] == "reel":
+        from .content import virality
+        issues = virality.editorial_issues(slides, caption)
+        if issues:
+            current_note = str(post["review_note"] or "")
+            note = current_note or ("Content quality check: " + " ".join(issues[:3]))
+            ex("UPDATE posts SET status='awaiting_approval', review_note=? WHERE id=?",
+               (note, post_id))
+            log_event(f"publish held for post {post_id}: {issues[0]}",
+                      level="warn", scope="review", post_id=post_id)
+            return False
+
+    if account["status"] != "active":
+        log_event(f"publish held for post {post_id}: account is {account['status']}",
+                  level="warn", scope="pipeline", account_id=account_id)
+        return False
+
+    if not flags.dry_run():
+        gaps = settings().is_production_ready()
+        handle = str(account.get("handle") or "account")
+        if (account.get("adapter") or "graph") != "graph":
+            gaps.append(f"@{handle} must use the official Graph adapter for live publishing.")
+        if not account.get("ig_user_id") or not account.get("token_enc"):
+            gaps.append(f"@{handle} needs a connected Instagram ID and saved token.")
+        expires = int(account.get("token_expires_at") or 0)
+        if not expires:
+            gaps.append(f"@{handle} token expiry is unknown; reconnect the account.")
+        elif expires <= now() + 7 * 86400:
+            gaps.append(f"@{handle} token expires within seven days; reconnect the account.")
+        if gaps:
+            log_event(f"publish held for post {post_id}: {' '.join(gaps)}",
+                      level="warn", scope="pipeline", account_id=account_id)
+            return False
 
     ok, reason = check(account_id, "publish")
     if not ok:
@@ -542,7 +606,18 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
     """Schedule a companion 9:16 Instagram Story 45m after a Reel goes live."""
     try:
         account_id = int(account["id"])
+        if float(account.get("posts_per_day") or 1.0) < 2.0:
+            return
         if not effective_capabilities(account).get("publish_story"):
+            return
+        pace = q1(
+            """SELECT COUNT(*) n FROM posts WHERE account_id=?
+                 AND status IN ('planned','rendering','ready','awaiting_approval',
+                                'approved','publishing','published')
+                 AND (published_at > ? OR scheduled_at BETWEEN ? AND ?)""",
+            (account_id, now() - 86400, now(), now() + 86400),
+        )
+        if int(pace["n"] or 0) >= 2:
             return
         recent = q1(
             """SELECT 1 FROM posts
@@ -588,6 +663,7 @@ def job_publish(limit: int = 2) -> dict[str, Any]:
     rows = q(
         """SELECT id FROM posts
             WHERE status='approved' AND scheduled_at <= ?
+              AND account_id IN (SELECT id FROM accounts WHERE status='active')
             ORDER BY scheduled_at ASC LIMIT ?""",
         (now(), limit),
     )
@@ -624,7 +700,7 @@ def job_watchdog() -> dict[str, Any]:
 
     for account in active_accounts():
         account_id = int(account["id"])
-        rate = float(account["posts_per_day"] or 1.5)
+        rate = float(account["posts_per_day"] or 15.0)
 
         # A render that died leaves 'rendering' behind, which no job polls.
         released = q(
@@ -816,6 +892,8 @@ def job_ads_plan() -> dict[str, Any]:
     """Ensure blog-first + book-sales ad funnels exist for active accounts with ads configured."""
     from .ads import planner
 
+    if flags.paused():
+        return {"ads_created": 0, "paused": True}
     planned = 0
     for account in active_accounts():
         if not planner.get_ad_account(account["id"]):

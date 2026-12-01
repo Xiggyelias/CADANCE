@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     status            TEXT NOT NULL DEFAULT 'draft',   -- draft|active|paused|error
     autopilot         INTEGER NOT NULL DEFAULT 0,
     timezone          TEXT NOT NULL DEFAULT 'UTC',
-    posts_per_day     REAL NOT NULL DEFAULT 1.5,
+    posts_per_day     REAL NOT NULL DEFAULT 15.0,
     brand_json        TEXT NOT NULL DEFAULT '{}',      -- voice, palette, products, CTAs
     last_error        TEXT DEFAULT '',
     created_at        INTEGER NOT NULL
@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS posts (
     ig_media_id    TEXT DEFAULT '',
     permalink      TEXT DEFAULT '',
     error          TEXT DEFAULT '',
+    review_note    TEXT NOT NULL DEFAULT '',
     attempts       INTEGER NOT NULL DEFAULT 0,
     created_at     INTEGER NOT NULL
 );
@@ -483,6 +484,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("posts", "gif_path", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "archetype", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "story_fp", "TEXT NOT NULL DEFAULT ''"),
+    ("posts", "review_note", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "use_trending_audio", "INTEGER NOT NULL DEFAULT 1"),
     ("accounts", "trial_rate", "REAL NOT NULL DEFAULT 0.0"),
     ("metrics", "replays", "INTEGER DEFAULT 0"),

@@ -6,14 +6,9 @@ Caption architecture, in the order the reader meets it:
                      "more". Everything depends on this line.
   2. PAYOFF        — 2-4 short lines that deliver what the hook promised.
                      Short lines, because the feed is read on a phone.
-  3. SEND PROMPT   — an explicit reason to forward the post. Mosseri has named
-                     sends-per-reach as a top ranking signal and it is the one
-                     most tied to reaching non-followers, so it gets its own
-                     line rather than being folded into a generic CTA.
-  4. CONVERSION    — exactly one ask: comment a keyword, or the bio link.
-                     Two asks halve both.
-  5. DISCLAIMER    — non-negotiable on health content.
-  6. HASHTAGS      — a small laddered set (see hashtags.py).
+  3. NEXT STEP     — one useful action, such as opening the source or guide.
+  4. DISCLAIMER    — non-negotiable on health content.
+  5. HASHTAGS      — a small laddered set (see hashtags.py).
 
 Offline templates produce all of this. An LLM, when configured, rewrites steps
 1-3 with more range; the structure is enforced either way, because structure is
@@ -40,23 +35,23 @@ HOOKS: dict[str, list[str]] = {
     # read as automated.
     "question": [
         "{subject}?",
-        "Ever wondered this: {subject}?",
-        "Quick question: {subject}?",
+        "A closer look at {subject}",
+        "What the source says about {subject}",
     ],
     "mistake": [
-        "The {topic_word} mistake almost everyone makes:",
-        "If you're doing this, stop.",
-        "This one habit is quietly undoing your {topic_word} routine.",
+        "A {topic_word} habit worth reviewing:",
+        "A common {topic_word} question, answered:",
+        "One detail to check in your {topic_word} routine:",
     ],
     "myth": [
-        "This {topic_word} advice is everywhere. It's also wrong.",
-        "Let's kill a myth.",
-        "Most people believe this. The evidence doesn't.",
+        "What the evidence says about this {topic_word} claim:",
+        "Let's check a common {topic_word} claim against its source.",
+        "A closer look at a common {topic_word} belief:",
     ],
     "number": [
-        "{n} things I wish I'd known about {topic_word}.",
-        "{n} small changes that actually hold up.",
-        "Read this in {n} steps.",
+        "{n} points from this {topic_word} source.",
+        "A {n}-part {topic_word} checklist from the source.",
+        "{n} details to consider about {topic_word}.",
     ],
     "plain": [
         "{subject}",
@@ -70,52 +65,6 @@ HOOKS: dict[str, list[str]] = {
     ],
 }
 
-# Sends-per-reach is the signal most tied to reaching non-followers, so the
-# send line is engineered rather than decorative. The ones that work name a
-# *specific person* the reader can picture — "someone who'd find this useful"
-# names nobody and gets forwarded to nobody.
-SEND_PROMPTS = [
-    "Send this to the person who keeps asking you about {topic_word}.",
-    "Someone in your phone is getting {topic_word} wrong this exact way. Send it.",
-    "Tag the friend who swears by the opposite.",
-    "Forward this to whoever told you {wrong_belief}.",
-    "If you've had this argument with someone, send them the receipts.",
-]
-
-# Topic-specific, because a generic send line is a generic result.
-SEND_BY_TOPIC = {
-    "skincare": [
-        "Send this to whoever's been scrubbing their face raw.",
-        "Tag the friend with fourteen serums and no barrier.",
-    ],
-    "weight_loss": [
-        "Send this to anyone still eating 1,200 calories and wondering why they're tired.",
-        "Tag someone who needs to hear that slower is working.",
-    ],
-    "nutrition": [
-        "Send this to whoever says they 'don't have time to cook'.",
-        "Tag the person whose lunch is a coffee.",
-    ],
-    "fitness": [
-        "Send this to your gym friend who skips the warm-up.",
-        "Tag whoever's been training through a niggle.",
-    ],
-    "energy": [
-        "Send this to the friend who's tired every single afternoon.",
-        "Tag someone who thinks more coffee is the fix.",
-    ],
-    "wellbeing": [
-        "Send this to someone trying to fix everything at once.",
-        "Tag the friend who needs permission to start smaller.",
-    ],
-}
-
-SAVE_PROMPTS = [
-    "Save it so you've got it when you need it.",
-    "Worth saving — you'll want the list later.",
-    "Bookmark this one for the next time you're second-guessing.",
-]
-
 TOPIC_WORDS = {
     "skincare": "skincare",
     "weight_loss": "weight loss",
@@ -127,9 +76,9 @@ TOPIC_WORDS = {
 }
 
 # ── claim safety ────────────────────────────────────────────────────────────
-# Health content carries real risk, for the reader and for the account.
-# Instagram restricts miracle-cure and body-shaming claims, and these phrasings
-# are also what gets wellness accounts reported.
+# Flag health and outcome claims for source review. Rewording them automatically
+# can preserve a claim while making it sound safer, so flagged posts stay out of
+# autopilot until a person reviews the underlying source.
 CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bcures?\b", re.I), "helps with"),
     (re.compile(r"\bmiracle\b", re.I), "useful"),
@@ -141,22 +90,38 @@ CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bdoctors hate\b", re.I), "doctors discuss"),
     (re.compile(r"\b100% effective\b", re.I), "well supported"),
     (re.compile(r"\bnever fails?\b", re.I), "reliable"),
+    (re.compile(r"\b(?:heals?|reverses?|prevents?|eliminates?|fixes?)\b", re.I), "needs source review"),
+    (re.compile(r"\b(?:balances?|boosts?|resets?)\s+(?:your|the)?\s*(?:hormones?|metabolism|gut|skin|blood sugar)\b", re.I), "needs source review"),
+    (re.compile(r"\b(?:in|within)\s+\d+\s+(?:days?|weeks?|months?)\b", re.I), "needs source review"),
+    (re.compile(r"\b(?:lose|drop|shed)\s+\d+\s*(?:pounds?|lbs?|kilograms?|kg)\s+(?:in|within)\s+(?:just\s+)?\d+\s+(?:days?|weeks?)\b", re.I), "rapid weight-loss promise needs source review"),
+    (re.compile(r"\b(?:supports?|boosts?|detox(?:es)?|cleanses?|protects?|repairs?)\s+(?:the\s+)?(?:liver|kidneys?|immune system|energy)\b", re.I), "health benefit claim needs source review"),
+    (re.compile(r"\b\d+\s*x\s+the\s+(?:fiber|protein|vitamin|nutrient)\b", re.I), "comparative nutrition claim needs source review"),
 ]
 
 
 def scrub_claims(text: str, extra_banned: list[str] | None = None) -> tuple[str, list[str]]:
-    """Soften unsupportable health claims. Returns (clean_text, what_changed)."""
+    """Preserve wording and return claims that require human source review."""
     changed: list[str] = []
     for pattern, replacement in CLAIM_PATTERNS:
         if pattern.search(text):
             changed.append(pattern.pattern)
-            text = pattern.sub(replacement, text)
+            # Keep the original for review. Replacing one claim with another
+            # can change the meaning without adding evidence.
     for word in (extra_banned or []):
         if word and word.lower() in text.lower():
             changed.append(word)
             text = re.sub(re.escape(word), "", text, flags=re.I)
     text = re.sub(r"\s{2,}", " ", text)
     return text.strip(), changed
+
+
+def content_review_flags(text: str) -> list[str]:
+    """Claim patterns found across slides, voiceover and caption."""
+    found: list[str] = []
+    for pattern, _replacement in CLAIM_PATTERNS:
+        if pattern.search(text) and pattern.pattern not in found:
+            found.append(pattern.pattern)
+    return found
 
 
 # ── offline composition ─────────────────────────────────────────────────────
@@ -182,33 +147,15 @@ def _topic_word(topic: str) -> str:
 
 def build_hook(style: str, *, subject: str, topic: str, n: int = 3,
                rng: random.Random | None = None) -> str:
-    rng = rng or random.Random()
-    subject_clean = subject.rstrip("?.! ")
-    contrast = _split_contrast(subject_clean)
-
-    # A template that needs something the subject doesn't have produces
-    # nonsense, so fall back rather than force it.
-    if style == "contrast" and not contrast:
-        style = rng.choice(("mistake", "plain", "number"))
-    if style == "question" and not _reads_as_question(subject_clean):
-        # "Simple Habits That Support a Healthy Heart Every Day?" is not a
-        # question, it is a statement with a question mark bolted on.
-        style = rng.choice(("plain", "mistake"))
-
-    templates = HOOKS.get(style) or HOOKS["plain"]
-    tpl = rng.choice(templates)
-    wrong, right = contrast or ("", "")
-    hook = tpl.format(
-        subject=subject_clean,
-        topic_word=_topic_word(topic),
-        n=n,
-        wrong=wrong,
-        right=right,
-    )
-    hook = re.sub(r"\s{2,}", " ", hook).strip()
-    hook = re.sub(r"\?{2,}", "?", hook)      # "…difference??" from a title that already asked
+    del style, topic, n, rng
+    # Keep the exact first-frame promise in the caption. Generic templates
+    # turn useful ideas into copy about the source instead of the viewer.
+    hook = " ".join(str(subject or "").replace("\u00a0", " ").split())
+    hook = re.sub(r"(?i)\b(?:part|episode|chapter)\s*#?\s*\d+\s*(?:of|/)\s*\d+\b", "", hook)
+    hook = re.sub(r"\s+", " ", hook).strip(" \t\r\n:;–—-")
+    hook = re.split(r"(?<=[.!?])\s+", hook, maxsplit=1)[0].strip()
     if len(hook) > HOOK_BUDGET:
-        hook = hook[: HOOK_BUDGET - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+        hook = hook[: HOOK_BUDGET + 1].rsplit(" ", 1)[0].rstrip(",;:")
     return hook
 
 
@@ -244,8 +191,6 @@ def compose_offline(
     seed: int | None = None,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
-    tw = _topic_word(topic)
-
     hook = build_hook(hook_style, subject=headline, topic=topic,
                       n=max(3, len(points)), rng=rng)
 
@@ -259,19 +204,6 @@ def compose_offline(
         if not point.endswith((".", "!", "?", "…", ":")):
             point += "."
         body_lines.append(f"{i}. {point}" if len(points) > 2 else point)
-
-    # Prefer a topic-specific send line; they name a person the reader can
-    # actually picture, which is the whole mechanism.
-    specific = SEND_BY_TOPIC.get(topic)
-    if specific and rng.random() < 0.7:
-        send_line = rng.choice(specific)
-    else:
-        contrast = _split_contrast(headline)
-        send_line = rng.choice(SEND_PROMPTS).format(
-            topic_word=tw,
-            wrong_belief=(contrast[0].lower()[:50] if contrast else "the opposite"),
-        )
-    save_line = rng.choice(SAVE_PROMPTS)
 
     if cta_keyword:
         cta = (
@@ -289,7 +221,7 @@ def compose_offline(
     parts = [hook, ""]
     if body_lines:
         parts += body_lines + [""]
-    parts += [rng.choice([send_line, save_line]), "", cta]
+    parts += [cta]
     if brand.disclaimer:
         parts += ["", brand.disclaimer]
 
@@ -307,7 +239,7 @@ def compose_offline(
         full = caption + "\n\n" + " ".join(tags)
 
     if scrubbed:
-        log_event(f"softened {len(scrubbed)} health claim(s) in caption",
+        log_event(f"held {len(scrubbed)} health claim(s) for source review",
                   level="warn", scope="captions", patterns=scrubbed[:5])
 
     return {
@@ -321,10 +253,10 @@ def compose_offline(
 
 # ── LLM composition ─────────────────────────────────────────────────────────
 SYSTEM = (
-    "You write Instagram captions for a wellness blog. You are careful with "
-    "health claims: you never promise cures, guaranteed outcomes, or specific "
-    "timelines, and you never shame a reader's body. You write plainly, in "
-    "short lines, with no emoji walls and no hashtag stuffing."
+    "You write clear Instagram captions from a wellness blog source. Keep every "
+    "health statement within the supplied points. Do not invent results, numbers, "
+    "timelines, diagnoses, or treatment instructions. Avoid body shaming, fear, "
+    "urgency, and promises. Write plainly, in short lines."
 )
 
 
@@ -366,26 +298,25 @@ Key points already on the slides:
 
 Rules:
 - Open with a hook under 120 characters. It must stand alone — it is the only
-  line visible before "more".
+  line visible before "more". Preserve the exact post headline as the first
+  caption line; do not replace it with a generic teaser.
 - Then 2-4 very short lines delivering the payoff. Do not just restate the slides.
-- Then exactly one line that gives a concrete reason to SEND the post to a
-  specific person.
-- Then exactly one call to action: {offer or 'point to the bio link'}
-- No health claims that are not already in the key points. No cures, no
-  guarantees, no timelines.
+- End with exactly one useful next step: {offer or 'read the full source from the link in bio'}.
+- Keep claims within the supplied points. If support is unclear, use neutral
+  wording and let the source review rule hold it for a person.
+- Do not add urgency, a share request, an invented statistic, or a promised result.
 - No emoji walls. At most two emoji, or none.
 - Do not include hashtags — they are added separately.
 
-Return JSON: {{"hook": "...", "body": "...", "send_line": "...", "cta": "..."}}"""
+Return JSON: {{"hook": "...", "body": "...", "cta": "..."}}"""
 
     data = llm.complete_json(prompt, system=SYSTEM, max_tokens=800)
     if not isinstance(data, dict) or not data.get("hook"):
         return None
 
     pieces = [
-        str(data.get("hook", "")).strip(), "",
+        str(headline or data.get("hook", "")).strip(), "",
         str(data.get("body", "")).strip(), "",
-        str(data.get("send_line", "")).strip(), "",
         str(data.get("cta", "")).strip(),
     ]
     if brand.disclaimer:

@@ -87,18 +87,11 @@ TOPIC_PALETTE = {
     "general": "sage",
 }
 
-# The first six are structural (what shape the sentence takes). The rest are
-# psychological (which mechanism makes someone stop). Both are arms the bandit
-# samples, so the account learns which actually holds ITS audience rather than
-# inheriting a guess.
+# Keep the experiment set small enough to learn from at a sustainable posting
+# pace. Each arm is a real, visible creative treatment, not a near-duplicate
+# wording variant.
 HOOK_STYLES = (
-    "question", "mistake", "myth", "number", "plain", "contrast",
-    "open_loop", "cost_reveal", "pattern_break", "identity",
-    "specificity", "false_belief", "time_anchor",
-    # Watch-time and return-visit mechanics rather than first-frame ones.
-    # They are arms like the rest: the account decides which of them holds
-    # its own audience, instead of inheriting anyone's guess.
-    "anticipation", "stakes", "serial",
+    "anticipation", "number", "myth", "question", "specificity", "identity", "plain",
 )
 
 # Vocabulary used to match a product's NAME & DESCRIPTION to a content topic,

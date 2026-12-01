@@ -1,40 +1,10 @@
-"""Score a post before it goes out, and say what is weak about it.
+"""Score whether a post is clear, concise, and delivers its promised payoff.
 
-Why this exists in an autonomous system. Everything upstream optimises for
-*making* a post; nothing was deciding whether a particular post deserved a
-slot. On an account posting several times a day, that matters more than it
-sounds: Instagram learns what your account is from what it shows, and a run of
-posts that open badly teaches it to show you to fewer people. A weak post is
-not neutral — it is a withdrawal.
-
-Hosted tools exist that score an uploaded clip (Higgsfield's Virality
-Predictor is the best known; it reports a hook score, a hold rate and an
-overall figure for a clip of up to 15 seconds). None of them is something an
-unattended system can call on every post, so this does the same job locally:
-it reads the post Cadence is about to publish, and the file it actually
-rendered, and returns three numbers plus the specific reason for each one.
-
-What it measures, and why each is in here:
-
-  HOOK   — survives the first three seconds. Length you can read at a glance,
-           an unresolved thought, a concrete number, second person, and a
-           first frame with enough contrast and movement to stop a thumb.
-  HOLD   — earns the rest of the watch. Time to the first useful thing, how
-           densely the points are packed, whether the end loops back to the
-           start, and whether a promise made in the hook is actually kept.
-  SPREAD — gives a reason to send, save or come back. A payload worth keeping,
-           a call to action, and a series that makes the next post wanted.
-
-Two honesties the module keeps:
-
-  * A score is a prediction, not a promise. No feature here is causal on its
-    own; they are the things that correlate with watch time and that we can
-    measure without a human. Treat a low score as "this one needs work", never
-    as a guarantee about a high one.
-  * It calibrates. Once the account has results of its own, the heuristic is
-    blended with what that account's own audience actually rewarded for this
-    kind of post, so the opinion in this file matters less over time. That is
-    the point: it should be a scaffold, not a ceiling.
+The score checks the first-frame text and rendered contrast, the speed of the
+first useful detail, source-backed copy density, and whether an anticipation
+hook's payoff is last. It is an editing aid, not a prediction of reach. Where
+results are available, an account-level prior adds context without turning a
+heuristic score into a guarantee.
 """
 from __future__ import annotations
 
@@ -53,29 +23,11 @@ from ..db import q1
 IDEAL_HOOK_CHARS = (28, 72)
 IDEAL_HOOK_WORDS = (5, 12)
 
-# Markers of an unresolved thought — the thing that makes a viewer stay to find
-# out. Matched on the hook only.
-OPEN_LOOP = re.compile(
-    r"(?i)\b(one (?:of|thing|step)|until|but|except|nobody|no one|"
-    r"the (?:last|real|only|actual)|what (?:nobody|no one|they)|"
-    r"here'?s why|that'?s why|almost)\b|\.\.\.$")
-
-PATTERN_BREAK = re.compile(
-    r"(?i)\b(isn'?t|aren'?t|won'?t|doesn'?t|don'?t|never|not|wrong|backwards|"
-    r"stop|forget|opposite)\b")
-
-SECOND_PERSON = re.compile(r"(?i)\b(you|your|you'?re|you'?ve)\b")
-NUMERAL = re.compile(r"\d")
-
 # Words that promise a payoff. If the hook uses one, the body has to contain
 # something that looks like the payoff, or the post is bait.
 PROMISE = re.compile(
     r"(?i)\b(last one|the last|stay (?:for|to)|at the end|number \d|"
-    r"the (?:third|fourth|fifth)|save this)\b")
-
-CTA = re.compile(
-    r"(?i)\b(comment|dm|save|share|send this|link in bio|follow|tap|try it)\b")
-
+    r"comes last|final beat|the (?:third|fourth|fifth)|save this)\b")
 
 @dataclass
 class Weakness:
@@ -110,6 +62,62 @@ class Prediction:
         }
 
 
+_SERIAL_OR_BAIT = re.compile(
+    r"(?i)(?:\b(?:part|episode|chapter)\s*#?\s*\d+\s*(?:of|/)\s*\d+\b|"
+    r"(?:^|[:–—-])\s*\d+\s*(?:of|/)\s*\d+\b)|"
+    r"follow for (?:the )?(?:next )?(?:part|episode)|follow so part|follow the series|"
+    r"the price of getting this wrong|every week you keep this up costs|"
+    r"get this wrong for a month|one thing cancels it out|"
+    r"save this before the last one|you(?:'|’)ve been told the wrong thing|"
+    r"the advice everyone repeats.{0,20}wrong"
+)
+_META_HOOK = re.compile(
+    r"(?i)\b(source-backed|the source says|the useful detail comes last|"
+    r"waiting at the end|one useful detail|the practical detail is waiting)\b"
+)
+_PROMO_ONLY = re.compile(
+    r"(?i)\b(link in bio|fuller? blueprint|full guide|chapter\s+(?:one|two|three|\d+)|"
+    r"follow for (?:the )?(?:next )?(?:part|episode)|buy now|shop now)\b"
+)
+
+
+def editorial_issues(slides: list[dict[str, Any]], caption: str = "") -> list[str]:
+    """Hard holds for serial teasers and Reels with no real payoff."""
+    items = list(slides or [])
+    if not items:
+        return ["There is no Reel script to review."]
+    hook = str(items[0].get("text") or items[0].get("body") or "").strip()
+    all_copy = "\n".join([
+        hook, str(caption or ""),
+        *[str(s.get("text") or s.get("body") or "") for s in items[1:]],
+    ])
+    issues: list[str] = []
+    if _SERIAL_OR_BAIT.search(all_copy):
+        issues.append("The post uses a serial tease or engagement bait instead of delivering a complete idea now.")
+    if _META_HOOK.search(hook):
+        issues.append("The opening talks about the source instead of giving viewers a reason to watch.")
+    try:
+        from .hooks import first_frame_ok
+        ok, reason = first_frame_ok(hook)
+        if not ok:
+            issues.append(f"The first frame needs a clearer opening: {reason}.")
+    except Exception:
+        pass
+    useful = [
+        str(s.get("text") or s.get("body") or "").strip()
+        for s in items[1:]
+        if len(str(s.get("text") or s.get("body") or "").split()) >= 6
+        and not _PROMO_ONLY.search(str(s.get("text") or s.get("body") or ""))
+    ]
+    if not useful:
+        issues.append("The Reel has no concrete source point after the hook.")
+    promised_action = items[0].get("promised_payoff_kind") == "action"
+    final = items[-1] if len(items) > 1 else {}
+    if promised_action and final.get("source_kind") not in ("tip", "step"):
+        issues.append("The hook promises an action, but the last beat does not deliver one.")
+    return issues
+
+
 # ── the hook: does it survive three seconds ─────────────────────────────────
 def score_hook(hook: str, *, frames: dict[str, float] | None = None
                ) -> tuple[int, list[Weakness]]:
@@ -140,33 +148,19 @@ def score_hook(hook: str, *, frames: dict[str, float] | None = None
                                     "not a hook",
                             "say it in twelve words or fewer", 6))
 
-    if OPEN_LOOP.search(text):
-        score += 14
-    else:
-        out.append(Weakness("hook", "nothing is left unresolved, so there is "
-                                    "no reason to stay",
-                            "withhold the what: 'one of these is undoing the "
-                            "rest'", 14))
-
-    if NUMERAL.search(text):
-        score += 8
-    else:
-        out.append(Weakness("hook", "no concrete number",
-                            "'twice a week' holds where 'regularly' does not", 8))
-
-    if SECOND_PERSON.search(text):
-        score += 8
-    else:
-        out.append(Weakness("hook", "it is not addressed to anyone",
-                            "make the viewer the subject: 'if you've ever…'", 8))
-
-    if PATTERN_BREAK.search(text):
-        score += 6
-
     if re.match(r"(?i)^(hi|hey|hello|so|ok|okay|today|in this video|welcome)\b", text):
         score -= 20
         out.append(Weakness("hook", "opens on throat-clearing",
                             "delete the first few words and start on the claim", 20))
+
+    if _SERIAL_OR_BAIT.search(text):
+        score -= 28
+        out.append(Weakness("hook", "the opening depends on a series or engagement prompt",
+                            "make the post complete and useful on its own", 28))
+    if _META_HOOK.search(text):
+        score -= 20
+        out.append(Weakness("hook", "the opening describes the source instead of the viewer's question",
+                            "lead with the specific problem or useful point", 20))
 
     # What the rendered first frames actually look like.
     if frames:
@@ -244,7 +238,7 @@ def score_hold(slides: list[dict[str, Any]], *, hook_style: str = "",
     # Time to the first useful thing. One slide of preamble is one slide too
     # many at this length.
     first = bodies[0]
-    if NUMERAL.search(first) or len(first.split()) >= 5:
+    if len(first.split()) >= 5:
         score += 12
     else:
         out.append(Weakness("hold", "the second frame does not yet say "
@@ -273,20 +267,32 @@ def score_hold(slides: list[dict[str, Any]], *, hook_style: str = "",
                                     "not watching",
                             "cut each line to about twelve words", 10))
 
-    numeric = sum(1 for b in bodies if NUMERAL.search(b))
-    if numeric >= max(1, n // 2):
+    concrete = sum(1 for b in bodies if len(b.split()) >= 6)
+    if concrete >= max(1, n // 2):
         score += 8
     else:
-        out.append(Weakness("hold", "the points are general rather than "
-                                    "measurable",
-                            "give at least half of them a number", 8))
+        out.append(Weakness("hold", "the points are too general",
+                            "use concrete details supported by the source", 8))
 
     # A promise made in the hook has to be kept at the end.
     hook_text = str(slides[0].get("body") or slides[0].get("text") or "") if slides else ""
-    if PROMISE.search(hook_text) or hook_style == "anticipation":
-        last = bodies[-1]
-        strongest = max(bodies, key=lambda b: len(b.split()) + 3 * bool(NUMERAL.search(b)))
-        if last is strongest or NUMERAL.search(last):
+    if PROMISE.search(hook_text) or hook_style in ("anticipation", "number"):
+        body_slides = [s for s in slides[1:] if str(s.get("body") or s.get("text") or "").strip()]
+
+        def payoff_weight(slide: dict[str, Any]) -> tuple[float, int]:
+            try:
+                quality = float(slide.get("source_quality") or 0.0)
+            except (TypeError, ValueError):
+                quality = 0.0
+            return quality, len(str(slide.get("body") or slide.get("text") or "").split())
+
+        promised_action = bool(slides and slides[0].get("promised_payoff_kind") == "action")
+        if promised_action:
+            fulfilled = bool(body_slides and body_slides[-1].get("source_kind") in ("tip", "step"))
+        else:
+            strongest = max(body_slides, key=payoff_weight, default=None)
+            fulfilled = bool(body_slides and body_slides[-1] is strongest)
+        if fulfilled:
             score += 10
         else:
             out.append(Weakness("hold", "the hook promises the best point is "
@@ -305,31 +311,19 @@ def score_spread(slides: list[dict[str, Any]], caption: str, *,
     score = 40
     cap = str(caption or "")
 
-    if CTA.search(cap):
-        score += 14
-    else:
-        out.append(Weakness("spread", "the caption asks for nothing",
-                            "one clear ask: comment a word, or save it", 14))
-
-    if cta_keyword:
-        score += 12
-    else:
-        out.append(Weakness("spread", "no comment-to-DM keyword, so comments "
-                                      "cannot become conversations",
-                            "attach a keyword so a comment opens a DM", 12))
-
-    # Something worth keeping. A list of numbers is saveable; an opinion is not.
+    # Reward a grounded, useful detail without requiring an engagement prompt
+    # or a numerically formatted list.
     bodies = [str(s.get("body") or s.get("text") or "") for s in slides[1:]]
-    if sum(1 for b in bodies if NUMERAL.search(b)) >= 2:
+    if any(len(b.split()) >= 8 for b in bodies):
         score += 10
     else:
-        out.append(Weakness("spread", "nothing here is worth saving",
-                            "make it specific enough to come back to", 10))
+        out.append(Weakness("spread", "the post needs a useful, specific detail",
+                            "add a detail supported by the source", 10))
 
-    if series:
-        # The only mechanic that compounds: it turns one view into a reason to
-        # follow, and a follow into the next view at no cost.
-        score += 14
+    if _SERIAL_OR_BAIT.search("\n".join([cap, *bodies])):
+        score -= 18
+        out.append(Weakness("spread", "the caption withholds the idea for a later part",
+                            "deliver the complete point in this post", 18))
 
     if len(cap) < 60:
         score -= 6

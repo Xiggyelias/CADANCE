@@ -401,7 +401,7 @@ def pick_instagram_audio(
 ) -> AudioChoice | None:
     """Choose a cached Instagram track, weighted toward what is actually viral."""
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    ppd = float(acct["posts_per_day"] if acct else 1.5)
+    ppd = float(acct["posts_per_day"] if acct else 15.0)
     eff_cooldown = max(1, min(TRACK_COOLDOWN_DAYS, round(18.0 / max(1.0, ppd))))
     cutoff = now() - eff_cooldown * 86400
 

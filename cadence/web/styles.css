@@ -161,6 +161,24 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   padding: 1px 6px; border-radius: 99px;
 }
 
+.subnav {
+  display: flex; gap: 6px; flex-wrap: wrap;
+  margin: -13px 0 18px; padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.subnav[hidden] { display: none; }
+.subnav-btn {
+  all: unset; cursor: pointer; color: var(--muted);
+  padding: 6px 10px; border-radius: 7px; font-size: 12.5px; font-weight: 550;
+}
+.subnav-btn:hover { color: var(--text); background: var(--surface); }
+.subnav-btn.on { color: var(--sage); background: var(--sage-dim); }
+.review-note {
+  margin: 10px 0; padding: 10px 12px; border: 1px solid rgba(225, 173, 104, .5);
+  border-radius: 10px; color: var(--gold); background: rgba(225, 173, 104, .08);
+  font-size: 12px; line-height: 1.5;
+}
+
 .rail-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
 
 /* ── account switcher ───────────────────────────────────────────────────── */
@@ -254,6 +272,26 @@ h1 { font-size: 23px; font-weight: 640; letter-spacing: -0.028em; }
   border-radius: var(--r-lg);
   padding: 18px;
 }
+.batch-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 22px;
+  margin-bottom: 14px; padding: 22px;
+  border-color: rgba(111,216,168,.25); background: linear-gradient(110deg, var(--sage-dim), var(--surface) 62%);
+}
+.batch-copy { max-width: 690px; }
+.batch-copy .eyebrow {
+  color: var(--sage); font-size: 10px; font-weight: 700;
+  letter-spacing: .1em; margin-bottom: 7px;
+}
+.batch-copy h2 { font-size: 18px; font-weight: 650; letter-spacing: -.025em; }
+.batch-copy p { color: var(--text); font-size: 13px; margin-top: 5px; }
+.batch-copy .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+.goal-progress { margin-top: 12px; max-width: 520px; }
+.goal-progress > div:first-child {
+  display: flex; justify-content: space-between; gap: 12px; margin-bottom: 5px;
+  color: var(--muted); font-size: 11.5px;
+}
+.goal-progress b { color: var(--sage); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.batch-card > .btn { flex: 0 0 auto; }
 .card.pad-0 { padding: 0; overflow: hidden; }
 .card h3 {
   font-size: 13px; font-weight: 600; letter-spacing: -0.01em;
@@ -334,6 +372,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* ── post queue ─────────────────────────────────────────────────────────── */
 .queue { display: flex; flex-direction: column; gap: 10px; }
+.queue-more { display: flex; margin: 10px auto 4px; }
 .post {
   display: grid; grid-template-columns: 94px 1fr auto;
   gap: 16px; align-items: start;
@@ -518,6 +557,22 @@ select { cursor: pointer; }
 .setup.urgent { border-color: rgba(232, 121, 94, 0.3); }
 .setup.urgent > summary .dot { background: var(--danger); }
 .setup.urgent > summary .label { color: var(--danger); }
+
+.run-status {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 14px 16px; margin-bottom: 14px;
+  border: 1px solid rgba(111,216,168,.25); border-radius: var(--r-lg);
+  background: var(--sage-dim);
+}
+.run-status.urgent { border-color: rgba(232,121,94,.35); background: var(--danger-dim); }
+.run-status-copy { display: flex; flex: 1; min-width: 220px; flex-direction: column; gap: 3px; }
+.run-status-copy strong { color: var(--text); font-size: 14px; }
+.run-status-copy > span { color: var(--muted); font-size: 12.5px; }
+.run-status-actions { margin-left: auto; }
+.run-status-details { flex: 1 0 100%; color: var(--muted); font-size: 12px; }
+.run-status-details summary { cursor: pointer; color: var(--gold); }
+.run-status-details ul { margin: 6px 0 0 18px; }
+.run-status-details li { margin-top: 4px; }
 
 .copyfield {
   display: flex; gap: 8px; align-items: center;
@@ -770,6 +825,9 @@ select { cursor: pointer; }
   }
   .nav::-webkit-scrollbar { display: none; }
   .nav button { flex: 0 0 auto; }
+  .subnav { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .subnav::-webkit-scrollbar { display: none; }
+  .subnav-btn { white-space: nowrap; }
 
   /* Account switching used to be display:none here, which made a
      multi-account tool single-account on a phone. It is now a horizontal
@@ -798,6 +856,9 @@ select { cursor: pointer; }
   .main { padding: 18px 14px 60px; }
   .topbar { flex-direction: column; align-items: stretch; gap: 12px; }
   h1 { font-size: 20px; }
+
+  .batch-card { align-items: stretch; flex-direction: column; gap: 14px; padding: 17px; }
+  .batch-card > .btn { width: 100%; }
 
   .grid.c4, .grid.c3, .grid.c2 { grid-template-columns: 1fr; }
 

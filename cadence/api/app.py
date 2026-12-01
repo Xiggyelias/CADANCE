@@ -17,6 +17,7 @@ import hmac
 import json
 import mimetypes
 import pathlib
+import threading
 import time
 from typing import Any
 
@@ -28,9 +29,9 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from .. import flags, memory, scheduler
-from ..config import encrypt, settings
-from ..content import atomizer, audio, hashtags, ingest, strategy
+from .. import flags, memory, pipeline, scheduler
+from ..config import MAX_POSTS_PER_DAY, encrypt, settings
+from ..content import atomizer, audio, captions, hashtags, ingest, strategy
 from ..content.brand import PALETTES, Brand
 from ..db import (
     ex, init_db, jdump, jload, log_event, now, q, q1, row_to_dict, rows_to_dicts,
@@ -447,6 +448,26 @@ def api_overview(_: bool = Auth) -> Any:
             """SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='published'
                 AND published_at > ?""", (aid, now() - 7 * 86400),
         )
+        try:
+            from zoneinfo import ZoneInfo
+            account_tz = ZoneInfo(str(a.get("timezone") or "UTC"))
+        except Exception:
+            account_tz = dt.timezone.utc
+        local_day_start = int(dt.datetime.now(account_tz).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp())
+        published_today = q1(
+            "SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='published' AND published_at>=?",
+            (aid, local_day_start),
+        )
+        reel_plays = q1(
+            """SELECT COALESCE(SUM((SELECT m.plays FROM metrics m
+                                     WHERE m.post_id=p.id
+                                     ORDER BY m.captured_at DESC LIMIT 1)),0) n
+                 FROM posts p
+                WHERE p.account_id=? AND p.format='reel' AND p.status='published'""",
+            (aid,),
+        )
         rendered_ready = q1(
             """SELECT COUNT(*) n FROM posts WHERE account_id=?
                 AND status IN ('ready','awaiting_approval','approved')
@@ -468,11 +489,14 @@ def api_overview(_: bool = Auth) -> Any:
             **{k: a[k] for k in ("id", "handle", "display_name", "adapter",
                                  "status", "autopilot", "timezone", "posts_per_day")},
             "followers": followers,
+            "posts_per_day": min(MAX_POSTS_PER_DAY, max(0.25, float(a.get("posts_per_day") or MAX_POSTS_PER_DAY))),
             "followers_delta_7d": followers - int(prev["followers"]) if prev else 0,
             "reach_28d": int(latest["reach_28d"]) if latest else 0,
             "queued": int(queued["n"]) if queued else 0,
             "awaiting_approval": int(pending["n"]) if pending else 0,
             "published_7d": int(published_7d["n"]) if published_7d else 0,
+            "published_today": int(published_today["n"]) if published_today else 0,
+            "reel_plays": int(reel_plays["n"]) if reel_plays else 0,
             "rendered_ready": int(rendered_ready["n"]) if rendered_ready else 0,
             "next_publish_at": int(next_pub["t"] or 0) if next_pub else 0,
             "shield": {
@@ -497,13 +521,13 @@ def api_overview(_: bool = Auth) -> Any:
         "paused": flags.paused(),
         "pause_reason": flags.pause_reason(),
         "dry_run": flags.dry_run(),
-        "autopilot": flags.autopilot(),
+        "autopilot": _autopilot_enabled(accounts),
         "ad_dry_run": flags.ad_dry_run(),
         "ad_autopilot": flags.ad_autopilot(),
         "llm_provider": settings().llm_provider,
         "scheduler": scheduler.status(),
         "memory": memory.snapshot(),
-        "config_gaps": settings().is_production_ready() + _account_gaps(accounts),
+        "config_gaps": _live_readiness_gaps(accounts),
         "version": __import__("cadence").__version__,
     }
 
@@ -514,16 +538,44 @@ def _account_gaps(accounts: list[dict[str, Any]]) -> list[str]:
     Without this, "Go live" is clickable with no credentials connected and
     every post fails one by one with an auth error.
     """
+    active = [a for a in accounts if a.get("status") == "active"]
     gaps: list[str] = []
-    for a in accounts:
-        if a.get("status") not in ("active", "draft"):
+    if not active:
+        gaps.append("Activate and connect an Instagram account before starting automatic publishing.")
+    for a in active:
+        handle = str(a.get("handle") or "account")
+        if (a.get("adapter") or "graph") != "graph":
+            gaps.append(f"@{handle} must use the official Instagram Graph connection for live publishing.")
             continue
-        if (a.get("adapter") or "graph") == "graph" and not a.get("ig_user_id"):
-            gaps.append(
-                f"@{a['handle']} is not connected to Instagram yet — "
-                "Settings → Connection."
-            )
+        if not a.get("ig_user_id"):
+            gaps.append(f"@{handle} is not connected to Instagram — open Settings → Connection.")
+        if not a.get("token_enc"):
+            gaps.append(f"@{handle} has no saved Instagram access token — reconnect it in Settings.")
+        else:
+            expires = int(a.get("token_expires_at") or 0)
+            if not expires:
+                gaps.append(f"@{handle}'s token expiry is unknown — reconnect it so Cadence can monitor renewal.")
+            elif expires <= now() + 7 * 86400:
+                gaps.append(f"@{handle}'s access token expires within 7 days — reconnect it before going live.")
     return gaps
+
+
+def _live_readiness_gaps(accounts: list[dict[str, Any]] | None = None) -> list[str]:
+    if accounts is None:
+        accounts = rows_to_dicts(q("SELECT * FROM accounts ORDER BY id"))
+    gaps = settings().is_production_ready() + _account_gaps(accounts)
+    if not scheduler.status().get("running"):
+        gaps.append("The scheduler is stopped; automatic publishing cannot run.")
+    return gaps
+
+
+def _autopilot_enabled(accounts: list[dict[str, Any]] | None = None) -> bool:
+    """Honor the system switch and any legacy account-level setting."""
+    if flags.autopilot():
+        return True
+    if accounts is None:
+        accounts = rows_to_dicts(q("SELECT status,autopilot FROM accounts"))
+    return any(a.get("status") == "active" and bool(a.get("autopilot")) for a in accounts)
 
 
 # ── accounts ────────────────────────────────────────────────────────────────
@@ -548,7 +600,7 @@ def api_create_account(payload: dict = Body(...), _: bool = Auth) -> Any:
         (handle, payload.get("display_name") or handle,
          payload.get("adapter") or "graph",
          payload.get("timezone") or "UTC",
-         float(payload.get("posts_per_day") or 1.5),
+         max(0.25, min(MAX_POSTS_PER_DAY, float(payload.get("posts_per_day") or MAX_POSTS_PER_DAY))),
          jdump(brand.to_json()), now()),
     )
 
@@ -560,8 +612,19 @@ def api_create_account(payload: dict = Body(...), _: bool = Auth) -> Any:
 
 @app.patch("/api/accounts/{account_id}")
 def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
-    allowed = {"display_name", "status", "autopilot", "timezone",
+    allowed = {"display_name", "status", "timezone",
                "posts_per_day", "adapter", "use_trending_audio", "trial_rate"}
+    existing = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not existing:
+        raise HTTPException(404, "no such account")
+    if payload.get("status") == "active" and not flags.dry_run():
+        candidates = rows_to_dicts(q("SELECT * FROM accounts ORDER BY id"))
+        for candidate in candidates:
+            if int(candidate["id"]) == account_id:
+                candidate["status"] = "active"
+        gaps = _live_readiness_gaps(candidates)
+        if gaps:
+            raise HTTPException(409, "Account cannot go live: " + " ".join(gaps))
     sets, params = [], []
     if payload.get("handle"):
         new_handle = str(payload["handle"]).lstrip("@").strip().lower()
@@ -571,10 +634,12 @@ def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Aut
     for key, value in payload.items():
         if key in allowed:
             sets.append(f"{key}=?")
-            if key in ("autopilot", "use_trending_audio"):
+            if key == "use_trending_audio":
                 params.append(int(bool(value)))
             elif key == "trial_rate":
                 params.append(max(0.0, min(1.0, float(value))))
+            elif key == "posts_per_day":
+                params.append(max(0.25, min(MAX_POSTS_PER_DAY, float(value))))
             else:
                 params.append(value)
     if sets:
@@ -838,6 +903,9 @@ def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth
     posts = []
     for row in q(sql, params):
         post = dict(row)
+        source = q1("SELECT title,url FROM articles WHERE id=?", (post.get("article_id"),)) if post.get("article_id") else None
+        post["source_title"] = source["title"] if source else ""
+        post["source_url"] = source["url"] if source else ""
         post["hashtags"] = jload(post.pop("hashtags_json"), [])
         post["slides"] = jload(post.pop("slides_json"), [])
         post["audio"] = jload(post.pop("audio_json", ""), {})
@@ -858,9 +926,15 @@ def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth
 
 
 @app.post("/api/posts/{post_id}/approve")
-def api_approve(post_id: int, _: bool = Auth) -> Any:
-    ex("UPDATE posts SET status='approved', error='' WHERE id=? AND status IN "
-       "('awaiting_approval','ready','failed')", (post_id,))
+def api_approve(post_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
+    post = q1("SELECT status,review_note FROM posts WHERE id=?", (post_id,))
+    if not post:
+        raise HTTPException(404, "no such post")
+    if post["review_note"] and not payload.get("source_reviewed"):
+        raise HTTPException(409, "Review the source and confirm before approving this post.")
+    if post["status"] not in ("awaiting_approval", "ready", "failed"):
+        raise HTTPException(409, "This post is not waiting for approval.")
+    ex("UPDATE posts SET status='approved', error='' WHERE id=?", (post_id,))
     return {"ok": True}
 
 
@@ -872,6 +946,23 @@ def api_skip(post_id: int, _: bool = Auth) -> Any:
 
 @app.post("/api/posts/{post_id}/publish")
 def api_publish_now(post_id: int, _: bool = Auth) -> Any:
+    post = q1("SELECT status,review_note,account_id FROM posts WHERE id=?", (post_id,))
+    if not post:
+        raise HTTPException(404, "no such post")
+    if post["review_note"] and post["status"] != "approved":
+        raise HTTPException(409, "This post needs a source review. Approve it after reviewing, then publish it.")
+    if post["status"] not in ("approved", "ready", "awaiting_approval"):
+        raise HTTPException(409, "This post is not ready to publish.")
+    if flags.dry_run():
+        raise HTTPException(409, "Live publishing is off. Resolve setup items and enable it first.")
+    if flags.paused():
+        raise HTTPException(409, "Publishing is paused. Resume the system first.")
+    gaps = _live_readiness_gaps()
+    if gaps:
+        raise HTTPException(409, "Live publishing is blocked: " + " ".join(gaps))
+    account = q1("SELECT status FROM accounts WHERE id=?", (post["account_id"],))
+    if not account or account["status"] != "active":
+        raise HTTPException(409, "Activate this account before publishing.")
     ex("UPDATE posts SET status='approved', scheduled_at=? WHERE id=?", (now(), post_id))
     ok = publish_post(post_id)
     post = row_to_dict(q1("SELECT status,error,permalink FROM posts WHERE id=?", (post_id,)))
@@ -897,18 +988,44 @@ def api_render(post_id: int, background: int = Query(default=0), _: bool = Auth)
 
 @app.patch("/api/posts/{post_id}")
 def api_edit_post(post_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
+    if not post:
+        raise HTTPException(404, "no such post")
+    if post["status"] in ("published", "skipped", "rendering", "publishing"):
+        raise HTTPException(409, "This post can no longer be edited in the queue.")
     sets, params = [], []
+    caption = str(payload.get("caption", post["caption"]))[:2200]
+    slides = payload.get("slides", jload(post["slides_json"], []))
     if "caption" in payload:
         sets.append("caption=?")
-        params.append(str(payload["caption"])[:2200])
+        params.append(caption)
     if "scheduled_at" in payload:
         sets.append("scheduled_at=?")
         params.append(int(payload["scheduled_at"]))
     if "slides" in payload:
         sets.append("slides_json=?")
-        params.append(jdump(payload["slides"]))
+        params.append(jdump(slides))
         sets.append("status=?")
         params.append("planned")      # slides changed → needs a re-render
+    if "caption" in payload or "slides" in payload:
+        reviewed_text = "\n".join((str(post["title"]), caption, jdump(slides)))
+        claim_flags = captions.content_review_flags(reviewed_text)
+        account = q1("SELECT * FROM accounts WHERE id=?", (post["account_id"],))
+        banned = brand_for(dict(account)).banned_words if account else []
+        _, changed = captions.scrub_claims(reviewed_text, banned)
+        if claim_flags:
+            review_note = "Health or results wording needs a source check: " + ", ".join(claim_flags[:4])
+        elif any(word in banned for word in changed):
+            review_note = "Caption wording includes a brand-restricted term; review before publishing."
+        else:
+            review_note = ""
+        sets.append("review_note=?")
+        params.append(review_note)
+        if "slides" not in payload and post["status"] in (
+            "ready", "approved", "awaiting_approval"
+        ):
+            sets.append("status=?")
+            params.append("awaiting_approval")
     if not sets:
         return {"ok": False, "detail": "nothing to update"}
     params.append(post_id)
@@ -932,6 +1049,15 @@ def api_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) 
             days=int(payload.get("days", 1)),
             mode=mode,
         )
+        if out.get("created", 0):
+            # Start preparing media immediately. The regular render worker
+            # picks up the remaining batch without blocking this API request.
+            threading.Thread(
+                target=pipeline.job_render,
+                kwargs={"limit": min(4, int(out["created"]))},
+                daemon=True,
+                name="cadence-batch-render",
+            ).start()
         from .. import mongo_sync
 
         mongo_sync.push_async("batch_plan")
@@ -1127,6 +1253,7 @@ def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
         "growth": growth,
         "by_format": by_format,
         "arms": strategy.leaderboard(account_id),
+        "creative_tests": strategy.treatment_results(account_id),
         "format_mix": strategy.current_format_mix(account_id),
         "revenue": flinks.revenue_summary(account_id, days),
         "top_posts": flinks.top_earning_posts(account_id),
@@ -1254,6 +1381,7 @@ def api_studio(account_id: int, _: bool = Auth) -> Any:
             "hours": hours,
             "best_windows": strategy.best_posting_windows(account_id, limit=3),
             "top_arms": strategy.leaderboard(account_id, limit=8),
+            "creative_tests": strategy.treatment_results(account_id),
             "format_mix": strategy.current_format_mix(account_id),
             "total_trials": total_trials,
             "confidence": confidence,
@@ -1321,13 +1449,13 @@ def api_system(_: bool = Auth) -> Any:
         "persistence": persistence.status(),
         "mongo": mongo_sync.status(),
         "dry_run": flags.dry_run(),
-        "autopilot": flags.autopilot(),
+        "autopilot": _autopilot_enabled(),
         "ffmpeg": ffmpeg_available(),
         "fonts": fonts_available(),
         "llm": {"provider": settings().llm_provider, "live": llm.available()},
         "private_adapter_enabled": settings().enable_private_adapter,
         "public_url": settings().public_url,
-        "config_gaps": settings().is_production_ready(),
+        "config_gaps": _live_readiness_gaps(),
         "palettes": list(PALETTES.keys()),
         "topics": hashtags.topics_available(),
     }
@@ -1338,10 +1466,33 @@ def api_set_flags(payload: dict = Body(...), _: bool = Auth) -> Any:
     """Flip dry run / autopilot / ad flags without editing .env or restarting."""
     if "paused" in payload:
         flags.set_paused(bool(payload["paused"]), str(payload.get("reason") or ""))
+    if "dry_run" in payload and not bool(payload["dry_run"]):
+        gaps = _live_readiness_gaps()
+        if gaps:
+            raise HTTPException(409, "Live mode is blocked: " + " ".join(gaps))
+    if "autopilot" in payload and bool(payload["autopilot"]) and not flags.dry_run():
+        gaps = _live_readiness_gaps()
+        if gaps:
+            raise HTTPException(409, "Autopilot is blocked: " + " ".join(gaps))
+    if (payload.get("paused") is False and not flags.dry_run()
+            and _autopilot_enabled()):
+        gaps = _live_readiness_gaps()
+        if gaps:
+            raise HTTPException(409, "System cannot resume automatic publishing: " + " ".join(gaps))
     if "dry_run" in payload:
         flags.set_dry_run(bool(payload["dry_run"]))
     if "autopilot" in payload:
-        flags.set_autopilot(bool(payload["autopilot"]))
+        enabled = bool(payload["autopilot"])
+        flags.set_autopilot(enabled)
+        if enabled:
+            ex("""UPDATE posts SET status='approved'
+                   WHERE status IN ('ready','awaiting_approval')
+                     AND COALESCE(review_note,'')=''
+                     AND account_id IN (SELECT id FROM accounts WHERE status='active')""")
+        else:
+            # The system switch is the single publishing control. Clear legacy
+            # per-account overrides so none can keep publishing behind it.
+            ex("UPDATE accounts SET autopilot=0")
     if "ad_dry_run" in payload:
         flags.set_ad_dry_run(bool(payload["ad_dry_run"]))
     if "ad_autopilot" in payload:
@@ -1454,6 +1605,8 @@ def api_ads_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) 
 def api_ads_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
     from ..ads import planner as ad_planner
 
+    if flags.paused():
+        raise HTTPException(409, "Ad changes are paused. Resume sending first.")
     return ad_planner.plan_funnel_campaigns(
         account_id,
         blog_share=payload.get("blog_share"),
@@ -1489,6 +1642,8 @@ def api_ads_campaign_status(
     status = str(payload.get("status") or "PAUSED").upper()
     if status not in ("ACTIVE", "PAUSED"):
         raise HTTPException(400, "status must be ACTIVE or PAUSED")
+    if status == "ACTIVE" and flags.paused():
+        raise HTTPException(409, "Ad changes are paused. Resume sending first.")
     cmp_row = q1(
         "SELECT * FROM ad_campaigns WHERE id=? AND account_id=?",
         (campaign_id, account_id),
