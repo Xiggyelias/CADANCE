@@ -119,7 +119,16 @@ def inspect_token(token: str) -> Discovery:
         return d
 
     d.token_type = str(data.get("type") or "")
-    d.expires_at = int(data.get("expires_at") or 0)
+    # A token may have no token-level expiry but still have a data-access
+    # expiry. Use the earliest recorded expiry; only two zero values mean
+    # Meta confirms it does not expire.
+    token_expiry = int(data.get("expires_at") or 0)
+    expiries = [
+        int(data.get(key) or 0)
+        for key in ("expires_at", "data_access_expires_at")
+        if int(data.get(key) or 0) > 0
+    ]
+    d.expires_at = min(expiries) if expiries else 0
     d.scopes = sorted(str(x) for x in (data.get("scopes") or []))
     # A token minted by a *different* app will authenticate but cannot publish
     # through this one, and the resulting error is opaque. Say so now.
@@ -132,7 +141,9 @@ def inspect_token(token: str) -> Discovery:
     d.missing = [k for k in NEEDED_SCOPES if k not in d.scopes]
     d.missing_optional = [k for k in OPTIONAL_SCOPES if k not in d.scopes]
     # expires_at 0 = never (System User). Anything over ~50 days is already long-lived.
-    d.long_lived = d.expires_at == 0 or (d.expires_at - int(data.get("issued_at") or 0)) > 45 * 86400
+    d.long_lived = token_expiry == 0 or (
+        token_expiry - int(data.get("issued_at") or 0)
+    ) > 45 * 86400
     return d
 
 

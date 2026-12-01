@@ -28,6 +28,8 @@ JOBS: list[dict[str, Any]] = [
      "desc": "Recover posts that fell out of the pipeline"},
     {"id": "publish", "grace": 3600,      "fn": pipeline.job_publish,      "minutes": 2,
      "desc": "Publish posts that are due and approved"},
+    {"id": "token_health", "fn": pipeline.job_token_health, "minutes": 60,
+     "desc": "Verify saved Instagram token expiry"},
     {"id": "render", "executor": "heavy",       "fn": pipeline.job_render,       "minutes": 10,
      "desc": "Render media for upcoming slots"},
     {"id": "funnel",       "fn": pipeline.job_funnel,       "minutes": 5,

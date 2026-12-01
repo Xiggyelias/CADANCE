@@ -334,15 +334,19 @@ function renderRail() {
 
   const pills = [];
   if (o) {
+    const liveBlocked = !o.paused && !o.dry_run
+      && (!!(o.config_gaps || []).length || !o.scheduler?.running);
     pills.push(o.paused
       ? '<span class="pill warn"><i></i>Paused</span>'
-      : (o.dry_run
+      : (liveBlocked
+        ? '<span class="pill warn"><i></i>Live · needs attention</span>'
+        : o.dry_run
         ? '<span class="pill dry"><i></i>Preview only</span>'
         : '<span class="pill live"><i></i>Live</span>'));
     if (o.scheduler && !o.scheduler.running)
       pills.push('<span class="pill warn">Background scheduler is off</span>');
     else if (o.autopilot || account()?.autopilot)
-      pills.push('<span class="pill">Automatic publishing on</span>');
+      pills.push(`<span class="pill">${liveBlocked ? 'Autopilot enabled · blocked' : 'Automatic publishing on'}</span>`);
   }
   const stopped = !!(o && o.paused);
   $('#sys-pills').innerHTML =
@@ -616,9 +620,13 @@ V.overview = () => {
   const today = Math.max(0, Number(a.published_today) || 0);
   const reelPlays = Math.max(0, Number(a.reel_plays) || 0);
   const viewGoalPct = Math.min(100, reelPlays / 1000000 * 100);
-  const liveAuto = !o.dry_run && !o.paused && (!!o.autopilot || !!a.autopilot);
+  const blocked = !!((o.config_gaps || []).length || !o.scheduler?.running);
+  const liveAuto = !o.dry_run && !o.paused && !blocked
+    && (!!o.autopilot || !!a.autopilot);
   const queueHint = liveAuto
     ? 'After rendering, each Reel publishes automatically in a spaced, audience-timed slot.'
+    : blocked && !o.dry_run && !o.paused && (!!o.autopilot || !!a.autopilot)
+      ? 'Automatic publishing is enabled but blocked. Fix the setup item above; due posts will resume automatically.'
     : o.dry_run
       ? 'Cadence will render the batch. Instagram publishing starts only after live autopilot is enabled.'
       : 'Cadence will render the batch. Posts wait for approval until autopilot is enabled.';

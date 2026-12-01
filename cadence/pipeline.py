@@ -22,7 +22,7 @@ import traceback
 from typing import Any
 
 from . import flags
-from .config import settings
+from .config import decrypt, settings
 from .content import (atomizer, audio, ingest, render_hyperframes,
                       render_image, render_video, voiceover)
 from .content.brand import Brand
@@ -70,7 +70,7 @@ def _fail(post_id: int, message: str, *, retryable: bool, retry_status: str) -> 
     if retryable and attempts < MAX_PUBLISH_ATTEMPTS:
         status = retry_status
     ex(
-        "UPDATE posts SET status=?, error=?, attempts=? WHERE id=?",
+        "UPDATE posts SET status=?, error=?, attempts=?, render_started_at=0 WHERE id=?",
         (status, message[:400], attempts, post_id),
     )
     log_event(
@@ -154,7 +154,8 @@ def _render_post_locked(post_id: int) -> bool:
 
     fmt = post["format"]
     topic = post["topic"]
-    ex("UPDATE posts SET status='rendering' WHERE id=?", (post_id,))
+    ex("UPDATE posts SET status='rendering', render_started_at=? WHERE id=?",
+       (now(), post_id))
 
     choice = audio.AudioChoice()
     gif_path = ""
@@ -350,7 +351,7 @@ def _render_post_locked(post_id: int) -> bool:
     status = "approved" if autopilot and not post["review_note"] else "awaiting_approval"
     ex(
         """UPDATE posts SET media_json=?, gif_path=?, archetype=?, status=?,
-               error='', audio_json=?, caption=?, loop_safe=? WHERE id=?""",
+               error='', audio_json=?, caption=?, loop_safe=?, render_started_at=0 WHERE id=?""",
         (jdump(media), gif_path, archetype, status, jdump(choice.to_json()),
          caption, 1 if fmt == "reel" else 0, post_id),
     )
@@ -503,9 +504,9 @@ def publish_post(post_id: int) -> bool:
         if not account.get("ig_user_id") or not account.get("token_enc"):
             gaps.append(f"@{handle} needs a connected Instagram ID and saved token.")
         expires = int(account.get("token_expires_at") or 0)
-        if not expires:
+        if expires == 0:
             gaps.append(f"@{handle} token expiry is unknown; reconnect the account.")
-        elif expires <= now() + 7 * 86400:
+        elif expires != -1 and expires <= now() + 7 * 86400:
             gaps.append(f"@{handle} token expires within seven days; reconnect the account.")
         if gaps:
             log_event(f"publish held for post {post_id}: {' '.join(gaps)}",
@@ -671,6 +672,58 @@ def job_publish(limit: int = 2) -> dict[str, Any]:
     return {"published": published}
 
 
+def job_token_health(limit: int = 10) -> dict[str, int]:
+    """Resolve unchecked Graph-token expiry using Meta's token debugger.
+
+    Meta returns ``expires_at=0`` for a valid token that does not expire. Store
+    that confirmed state as -1; zero remains the distinct unchecked state used
+    by older bootstrapped accounts.
+    """
+    cfg = settings()
+    if not cfg.meta_app_id or not cfg.meta_app_secret:
+        return {"checked": 0, "updated": 0}
+
+    rows = q(
+        """SELECT id, handle, token_enc FROM accounts
+            WHERE status='active' AND adapter='graph' AND COALESCE(token_enc,'')!=''
+              AND COALESCE(token_expires_at,0)=0
+            ORDER BY id LIMIT ?""",
+        (max(1, min(100, int(limit))),),
+    )
+    checked = updated = 0
+    from .instagram import onboard
+
+    for row in rows:
+        token = decrypt(str(row["token_enc"] or ""))
+        if not token:
+            continue
+        checked += 1
+        try:
+            inspected = onboard.inspect_token(token)
+        except Exception as exc:
+            log_event(f"token health check failed for @{row['handle']}: {exc}",
+                      level="warn", scope="auth", account_id=int(row["id"]))
+            continue
+        if inspected.error or inspected.missing or not inspected.app_matches:
+            detail = inspected.error or (
+                "token is missing required Graph permissions: "
+                + ", ".join(inspected.missing[:4])
+            )
+            log_event(f"token health check could not clear @{row['handle']}: {detail}",
+                      level="warn", scope="auth", account_id=int(row["id"]))
+            continue
+        expiry = inspected.expires_at if inspected.expires_at > 0 else -1
+        ex("UPDATE accounts SET token_expires_at=? WHERE id=? AND token_expires_at=0",
+           (expiry, int(row["id"])))
+        updated += 1
+        log_event(
+            f"verified @{row['handle']} Graph token; "
+            + (f"expires at {expiry}" if expiry > 0 else "Meta confirms it does not expire"),
+            scope="auth", account_id=int(row["id"]),
+        )
+    return {"checked": checked, "updated": updated}
+
+
 # How late a post may be before the watchdog treats it as stranded rather
 # than merely delayed. Two hours is past any normal render or rate-limit wait.
 OVERDUE_GRACE_S = 2 * 3600
@@ -705,12 +758,19 @@ def job_watchdog() -> dict[str, Any]:
         # A render that died leaves 'rendering' behind, which no job polls.
         released = q(
             """SELECT id FROM posts
-                WHERE account_id=? AND status IN ('rendering','publishing')
-                  AND scheduled_at < ?""",
-            (account_id, cutoff),
+                WHERE account_id=? AND (
+                    (status='rendering' AND (
+                        (render_started_at>0 AND render_started_at < ?)
+                        OR (render_started_at=0 AND
+                            (created_at < ? OR scheduled_at < ?))
+                    ))
+                    OR (status='publishing' AND scheduled_at < ?)
+                )""",
+            (account_id, now() - OVERDUE_GRACE_S,
+             now() - OVERDUE_GRACE_S, cutoff, cutoff),
         )
         for row in released:
-            ex("UPDATE posts SET status='planned', media_json='[]' WHERE id=?",
+            ex("UPDATE posts SET status='planned', media_json='[]', render_started_at=0 WHERE id=?",
                (int(row["id"]),))
             report["released"] += 1
 

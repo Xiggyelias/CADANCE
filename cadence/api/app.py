@@ -125,6 +125,7 @@ def _startup() -> None:
     def _warmup_tick() -> None:
         try:
             if q1("SELECT 1 FROM accounts WHERE status='active' LIMIT 1"):
+                pipeline.job_token_health()
                 if not q1("SELECT 1 FROM account_metrics LIMIT 1"):
                     pipeline.job_measure()
                 pipeline.job_render(limit=2)
@@ -483,9 +484,10 @@ def api_overview(_: bool = Auth) -> Any:
         shield = ratelimit.health_status(aid)
         followers = int(latest["followers"]) if latest else 0
         expires = int(a.get("token_expires_at") or 0)
-        token_days = round((expires - now()) / 86400) if expires else None
+        token_days = round((expires - now()) / 86400) if expires > 0 else None
         out.append({
             "token_days_left": token_days,
+            "token_never_expires": expires == -1,
             **{k: a[k] for k in ("id", "handle", "display_name", "adapter",
                                  "status", "autopilot", "timezone", "posts_per_day")},
             "followers": followers,
@@ -553,9 +555,9 @@ def _account_gaps(accounts: list[dict[str, Any]]) -> list[str]:
             gaps.append(f"@{handle} has no saved Instagram access token — reconnect it in Settings.")
         else:
             expires = int(a.get("token_expires_at") or 0)
-            if not expires:
+            if expires == 0:
                 gaps.append(f"@{handle}'s token expiry is unknown — reconnect it so Cadence can monitor renewal.")
-            elif expires <= now() + 7 * 86400:
+            elif expires != -1 and expires <= now() + 7 * 86400:
                 gaps.append(f"@{handle}'s access token expires within 7 days — reconnect it before going live.")
     return gaps
 
@@ -731,7 +733,12 @@ def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> A
                     timeout=8.0,
                 ).json().get("data") or {}
                 if dbg.get("is_valid") and "expires_at" in dbg:
-                    expires = int(dbg["expires_at"] or 0)
+                    expiries = [
+                        int(dbg.get(key) or 0)
+                        for key in ("expires_at", "data_access_expires_at")
+                        if int(dbg.get(key) or 0) > 0
+                    ]
+                    expires = min(expiries) if expiries else -1
             except Exception:
                 pass
     ex("UPDATE accounts SET status='active', last_error='', token_expires_at=? WHERE id=?",
@@ -787,7 +794,7 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
     ex("""UPDATE accounts SET adapter='graph', ig_user_id=?, fb_page_id=?, token_enc=?,
               token_expires_at=?, status='active', last_error='' WHERE id=?""",
        (chosen.ig_user_id, chosen.page_id, encrypt(found.token),
-        found.expires_at, account_id))
+        found.expires_at or -1, account_id))
     invalidate(account_id)
 
     fresh = dict(q1("SELECT * FROM accounts WHERE id=?", (account_id,)))  # type: ignore[arg-type]

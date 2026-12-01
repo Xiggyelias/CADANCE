@@ -28,8 +28,12 @@ The dashboard checks these conditions before it enables live mode or autopilot:
 - The media URL is public HTTPS, and a public dashboard has an admin password.
 - At least one active account uses the official Graph adapter and has a
   connected Instagram ID and saved access token.
-- A saved token has a recorded expiry more than seven days away.
+- A saved token is verified as non-expiring or has a recorded expiry more than
+  seven days away.
 - The scheduler is running.
+- Saved Graph tokens are checked against Meta when their recorded expiry is
+  unknown. A valid token Meta confirms never expires is recorded separately
+  from an unchecked token, so it does not block publishing.
 
 Publishing starts in dry-run mode. Resolve the named setup blockers, preview a
 batch, and enable live automatic publishing in the dashboard. Existing account
@@ -59,6 +63,10 @@ there is not enough fresh material to make 15 distinct posts. Review flagged
 claims, source quality, major product changes and sensitive audience messages.
 Cadence can surface blockers and hold unsafe queued content, but it cannot
 renew credentials or make those decisions on the owner's behalf.
+
+If a deploy interrupts a render, the watchdog releases a render that has been
+stuck for two hours so it can be tried again. A recoverable post keeps its
+scheduled slot unless it is already overdue.
 
 ## Practical operating rule
 
