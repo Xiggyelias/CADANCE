@@ -305,10 +305,11 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     """Choose a stable scene slot, cycling sequential post IDs without repeats."""
     if pool_size <= 1:
         return 0
-    try:
-        post_id = int(seed)
-    except (TypeError, ValueError):
-        post_id = 0
+    # The built-in renderer passes an integer ID. HyperFrames passes its file
+    # name (for example ``reel372``); treating that as an opaque hash brought
+    # back random collisions and repeated opening photos. Normalize both forms.
+    match = re.fullmatch(r"(?:reel)?(\d+)", str(seed or "").strip(), re.IGNORECASE)
+    post_id = int(match.group(1)) if match else 0
     if post_id > 0:
         return (post_id - 1) % pool_size
     key = str(seed or "")
