@@ -196,6 +196,13 @@ def _install_sqlite_from_stream(raw_gz_stream, label: str) -> bool:
             Path(str(target) + suffix).unlink(missing_ok=True)
         staging.replace(target)
 
+        # The snapshot may predate columns added by a newer app image. The
+        # normal startup migration already ran before auto-restore, so migrate
+        # the installed database now, before reading or updating post rows.
+        from .db import init_db
+
+        init_db()
+
         # If the database was restored onto an ephemeral / fresh disk where
         # previous MP4/slide renders are absent, return those posts to 'planned'
         # so the scheduler cleanly re-renders them before publish.
