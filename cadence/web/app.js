@@ -1944,16 +1944,19 @@ const UI = {
       count, days: 1, mode,
     }));
     const created = Number(r.created) || 0;
+    const renderNote = r.render_deferred
+      ? ' Rendering is queued for the next automatic worker pass.'
+      : '';
     if (mode === 'carousel') {
       const approaches = (r.strategies || []).map(strategyName).join(', ');
       toast(created
-        ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}`
+        ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}.${renderNote}`
         : 'No new carousel tests: add fresh source material first.', created ? 'ok' : 'warn');
     } else {
       const auto = !S.overview?.dry_run && !S.overview?.paused
         && (!!S.overview?.autopilot || !!account()?.autopilot);
       toast(created === count
-        ? `${created} Reels queued at 15/day. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}`
+        ? `${created} Reels queued at 15/day. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}${renderNote}`
         : `${created} of ${count} Reels are ready to queue. Add fresh source material for more.`,
         created ? 'ok' : 'warn');
     }

@@ -19,6 +19,7 @@ import mimetypes
 import pathlib
 import threading
 import time
+import traceback
 from typing import Any
 
 from fastapi import (
@@ -88,6 +89,19 @@ def require_auth(cadence_session: str | None = Cookie(default=None)) -> bool:
 
 
 Auth = Depends(require_auth)
+
+_BATCH_LOCKS: dict[int, threading.Lock] = {}
+_BATCH_LOCKS_GUARD = threading.Lock()
+
+
+def _batch_lock(account_id: int) -> threading.Lock:
+    """Serialize batch planning per account to prevent simultaneous dupes."""
+    with _BATCH_LOCKS_GUARD:
+        lock = _BATCH_LOCKS.get(account_id)
+        if lock is None:
+            lock = threading.Lock()
+            _BATCH_LOCKS[account_id] = lock
+        return lock
 
 
 # ── lifecycle ───────────────────────────────────────────────────────────────
@@ -1050,25 +1064,61 @@ def api_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) 
         mode = str(payload.get("mode") or payload.get("format") or "reel").lower()
         if mode not in ("reel", "carousel", "mixed"):
             mode = "reel"
-        out = strategy.generate_batch(
-            account_id, brand,
-            count=int(payload["count"]),
-            days=int(payload.get("days", 1)),
-            mode=mode,
-        )
-        if out.get("created", 0):
-            # Start preparing media immediately. The regular render worker
-            # picks up the remaining batch without blocking this API request.
-            threading.Thread(
-                target=pipeline.job_render,
-                kwargs={"limit": min(4, int(out["created"]))},
-                daemon=True,
-                name="cadence-batch-render",
-            ).start()
-        from .. import mongo_sync
+        lock = _batch_lock(account_id)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(
+                409,
+                "A batch is already being prepared for this account. Wait for it to finish, then refresh Posts.",
+            )
+        try:
+            try:
+                out = strategy.generate_batch(
+                    account_id, brand,
+                    count=int(payload["count"]),
+                    days=int(payload.get("days", 1)),
+                    mode=mode,
+                )
+            except Exception as exc:
+                log_event(
+                    f"{mode} batch planning failed ({type(exc).__name__}): {exc}\n"
+                    f"{traceback.format_exc()[:1800]}",
+                    level="error", scope="planner", account_id=account_id,
+                )
+                raise HTTPException(
+                    500,
+                    "Cadence could not prepare this batch. The cause is recorded in Results → Events.",
+                ) from exc
 
-        mongo_sync.push_async("batch_plan")
-        return out
+            if out.get("created", 0):
+                # Render now when the server has room. If a worker thread cannot
+                # start, leave rows planned; the regular scheduler will render
+                # them on its next pass instead of turning a saved batch into a
+                # misleading HTTP 500.
+                try:
+                    threading.Thread(
+                        target=pipeline.job_render,
+                        kwargs={"limit": min(4, int(out["created"]))},
+                        daemon=True,
+                        name="cadence-batch-render",
+                    ).start()
+                except Exception as exc:
+                    out["render_deferred"] = True
+                    log_event(
+                        f"batch created but immediate render could not start: {exc}",
+                        level="warn", scope="planner", account_id=account_id,
+                    )
+            from .. import mongo_sync
+
+            try:
+                mongo_sync.push_async("batch_plan")
+            except Exception as exc:
+                log_event(
+                    f"batch created but snapshot sync could not start: {exc}",
+                    level="warn", scope="persistence", account_id=account_id,
+                )
+            return out
+        finally:
+            lock.release()
     created = strategy.plan_ahead(
         account_id, brand,
         days=int(payload.get("days", 3)),
