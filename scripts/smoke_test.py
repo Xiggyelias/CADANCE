@@ -1134,6 +1134,8 @@ _clipped = story_mod._short_clause("You do not need to force yourself to snack i
 check("story clause trimmer never ends on dangling determiners like 'if your'",
       not _clipped.lower().endswith(("if", "your", "the", "a", "my")),
       _clipped)
+check("clean_phrase strips trailing 'without'",
+      not hf_mod.clean_phrase("Start strength training at home without equipment today", max_words=5).lower().endswith("without"))
 
 _families = {
     hf_mod._ARCH_FAMILY.get(hf_mod.choose_archetype(

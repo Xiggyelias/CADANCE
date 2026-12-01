@@ -334,23 +334,23 @@ def craft_reel_story(
             )
             prod_name = (product or {}).get("label", "our companion book")
             prompt = (
-                "Turn this blog article into a magnetic, emotionally gripping 4-beat Reel story.\n"
-                "Open by creating an ILLUSION the listener recognizes ('Look closely at...', 'Picture...') — pull them in psychologically rather than lecturing.\n"
-                "Place `[pause]` ONLY between Sentence 1 and Sentence 2 at a natural period/dash break (never split a noun phrase mid-sentence).\n"
-                "Keep language warm, observational, evocative — never cheesy guru clickbait.\n"
-                "Return strict JSON list of 3 beat objects (punchy, high-retention pacing, total script under 42 words):\n"
-                '[{"chapter":"THE ILLUSION","headline":"<=5 words","sub":"<=7 words","voiceover":"<=12 crisp words with [pause]"},'
-                '{"chapter":"THE CRACK","headline":"<=5 words","sub":"<=7 words","voiceover":"<=13 crisp words with [pause] before turn"},'
-                '{"chapter":"THE RELEASE","headline":"<=5 words","sub":"<=7 words","voiceover":"<=12 crisp words with [pause]"}]\n\n'
+                "Turn this blog article into a punchy, high-retention 4-beat Reel story (13-16s spoken total).\n"
+                "Open by creating an ILLUSION the listener recognizes ('Look closely at...', 'Picture...') — pull them in psychologically.\n"
+                "Place `[pause]` ONLY between Sentence 1 and Sentence 2 at a natural break.\n"
+                "Keep language warm, observational, evocative — ultra crisp (max 11 words per beat voiceover).\n"
+                "Return strict JSON list of 3 beat objects:\n"
+                '[{"chapter":"THE ILLUSION","headline":"<=5 words","sub":"<=7 words","voiceover":"<=11 crisp words with [pause]"},'
+                '{"chapter":"THE CRACK","headline":"<=5 words","sub":"<=7 words","voiceover":"<=12 crisp words with [pause] before turn"},'
+                '{"chapter":"THE RELEASE","headline":"<=5 words","sub":"<=7 words","voiceover":"<=11 crisp words with [pause]"}]\n\n'
                 f"Article: {article_title}\nExcerpt: {article_excerpt[:240]}\nFacts:\n{facts}\nBook: {prod_name}"
             )
             beats = llm.complete_json(prompt, max_tokens=900)
             if isinstance(beats, list) and len(beats) >= 3:
                 kw_spoken = keyword.upper().strip()
                 vo_cta = (
-                    f"And that quiet mistake is only piece one. [pause] I mapped every hidden swap inside Chapter Two — comment {kw_spoken}, and I'll send the page."
+                    f"Every swap is mapped in Chapter Two. [pause] Comment {kw_spoken} — I'll send it."
                     if kw_spoken else
-                    "See the rest of the hidden traps and quiet swaps on Balance Body Blueprint via the link in bio."
+                    "See all swaps on Balance Body Blueprint via the link in bio."
                 )
                 return [
                     {

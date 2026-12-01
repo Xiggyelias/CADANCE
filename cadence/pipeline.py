@@ -16,6 +16,7 @@ Stage order and timing:
 from __future__ import annotations
 
 import pathlib
+import threading
 import time
 import traceback
 from typing import Any
@@ -112,8 +113,32 @@ def job_plan() -> dict[str, Any]:
     return report
 
 
+_RENDER_LOCKS_GUARD = threading.Lock()
+_RENDER_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _render_lock_for(post_id: int) -> threading.Lock:
+    with _RENDER_LOCKS_GUARD:
+        lk = _RENDER_LOCKS.get(post_id)
+        if lk is None:
+            lk = threading.Lock()
+            _RENDER_LOCKS[post_id] = lk
+        return lk
+
+
 # ── stage: render ───────────────────────────────────────────────────────────
 def render_post(post_id: int) -> bool:
+    lk = _render_lock_for(post_id)
+    if not lk.acquire(blocking=False):
+        log_event(f"render_post({post_id}) skipped duplicate concurrent call", level="debug", scope="render")
+        return False
+    try:
+        return _render_post_locked(post_id)
+    finally:
+        lk.release()
+
+
+def _render_post_locked(post_id: int) -> bool:
     post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
     if not post:
         return False
@@ -290,6 +315,10 @@ def render_post(post_id: int) -> bool:
                     if vo_plan.ok:
                         still_mp4 = _attach_reel_audio(still_mp4)
                     media = [still_mp4]
+            if fmt == "reel" and media and render_video.ffmpeg_available():
+                probe_info = render_video.probe(media[0])
+                if float(probe_info.get("duration_s") or 0) <= 0.5:
+                    raise RuntimeError("rendered MP4 failed integrity check (missing moov atom)")
             if media and settings().generate_gif:
                 try:
                     gif_path = render_video.mp4_to_gif(

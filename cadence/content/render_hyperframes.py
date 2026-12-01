@@ -177,6 +177,7 @@ _DANGLING_TAIL = frozenset({
     "if", "your", "my", "our", "their", "its", "his", "her", "this", "these",
     "those", "is", "are", "was", "were", "can", "will", "could", "should",
     "would", "from", "into", "about", "so", "than", "unless", "until", "because",
+    "without", "beyond", "against", "through",
 })
 
 

@@ -887,7 +887,6 @@ def api_render(post_id: int, background: int = Query(default=0), _: bool = Auth)
     if background:
         import threading
 
-        ex("UPDATE posts SET status='rendering' WHERE id=?", (post_id,))
         threading.Thread(target=render_post, args=(post_id,), daemon=True).start()
         return {"ok": True, "status": "rendering", "async": True, "media": []}
     ok = render_post(post_id)

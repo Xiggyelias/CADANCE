@@ -245,7 +245,8 @@ def scene_broll_files(topic: str) -> tuple[str, str, str, str, str]:
         return derived
 
     t, c = SCENE_PHOTOS.get(topic, SCENE_PHOTOS["general"])
-    return (t, t, t, c, c)
+    alt = "energy_sunrise.jpg" if c != "energy_sunrise.jpg" else "wellbeing_table.jpg"
+    return (t, alt, c, c, alt)
 
 
 def _two_line(text: str, *, max_chars: int = 44) -> tuple[str, str] | None:
@@ -306,7 +307,10 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     )
     for key, idx, field in _titles:
         src = slides[idx] if len(slides) > idx else {}
-        pair = _two_line(str(src.get(field) or ""))
+        val = str(src.get(field) or "")
+        if not val and key == "title1b":
+            val = str(src.get("text") or "")
+        pair = _two_line(val)
         if pair:
             fb[key] = pair
     vs: dict[str, Any] = {}
