@@ -143,6 +143,32 @@ def _build_filter(n: int, durs: list[float], *, motion: bool = True) -> tuple[st
     return ";".join(parts), prev
 
 
+def _probe_video_fps(path: str) -> tuple[str, int]:
+    """Read stream frame rate so `xfade` inputs stay aligned across ffmpeg versions."""
+    probe_bin = shutil.which("ffprobe")
+    if probe_bin:
+        try:
+            r = subprocess.run(
+                [probe_bin, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+                 "-of", "default=nw=1:nk=1", path],
+                capture_output=True, text=True, timeout=15,
+            )
+            for line in (r.stdout or "").splitlines():
+                raw = line.strip()
+                if "/" in raw:
+                    num_s, den_s = raw.split("/", 1)
+                    num, den = int(num_s), int(den_s)
+                    if num > 0 and den > 0 and 5.0 <= (num / den) <= 120.0:
+                        return f"{num}/{den}", max(num, num * 1000 // max(1, den))
+                elif raw.isdigit() and 5 <= int(raw) <= 120:
+                    val = int(raw)
+                    return str(val), val * 1000
+        except Exception:
+            pass
+    return "24", 24000
+
+
 def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
                crf: int = 20) -> str:
     """Cross-dissolve a finished Reel's tail back into its opening frames.
@@ -153,9 +179,9 @@ def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
     one of the three signals Instagram ranks Reels on. One extra pass is cheap
     insurance.
 
-    Returns the new path, or the original unchanged if the clip is too short
-    to spare a tail or the pass fails — a loop is an optimisation, never a
-    reason to lose a rendered Reel.
+    Uses two independent demuxer inputs instead of single-input stream splitting
+    so the opening clip finishes reading after `tail` seconds without buffering
+    an entire decoded Reel in container RAM.
     """
     src = pathlib.Path(mp4_path)
     if not src.exists() or not ffmpeg_available():
@@ -167,22 +193,25 @@ def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
         return mp4_path
 
     tail = min(tail_s, duration * 0.18)
-    offset = max(0.05, duration - tail)
+    offset = max(0.05, duration - tail - 0.03)
+    fps_expr, tb_den = _probe_video_fps(str(src))
     out = src.with_name(src.stem + "_loop.mp4")
 
     cmd = [
         settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(src),
+        "-t", f"{tail + 0.15:.3f}", "-i", str(src),
         "-filter_complex",
-        # Take the head, place it over the tail, and dissolve between them.
-        "[0:v]split=2[a][b];"
-        f"[b]trim=0:{tail:.3f},setpts=PTS-STARTPTS,settb=AVTB,format=yuv420p[head];"
-        f"[a]settb=AVTB,format=yuv420p[main];"
+        f"[0:v]fps={fps_expr},setsar=1,settb=1/{tb_den},format=yuv420p[main];"
+        f"[1:v]trim=0:{tail:.3f},fps={fps_expr},setsar=1,"
+        f"setpts=PTS-STARTPTS,settb=1/{tb_den},format=yuv420p[head];"
         f"[main][head]xfade=transition=fade:duration={tail:.3f}"
         f":offset={offset:.3f}[v]",
         "-map", "[v]", "-map", "0:a?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+        "-x264-params", "rc-lookahead=10",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-max_muxing_queue_size", "1024",
         "-c:a", "copy", "-threads", str(max(1, settings().ffmpeg_threads)),
         str(out),
     ]
@@ -190,12 +219,17 @@ def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:
         out.unlink(missing_ok=True)
+        log_event("loop close timed out; keeping the hard-cut Reel",
+                  level="warn", scope="render")
         return mp4_path
 
-    if proc.returncode != 0 or not out.exists():
+    if proc.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
+        err_tail = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[-1][:180]
         out.unlink(missing_ok=True)
-        log_event("loop close failed; keeping the hard-cut Reel",
-                  level="warn", scope="render")
+        log_event(
+            f"loop close failed (rc={proc.returncode}: {err_tail}); keeping the hard-cut Reel",
+            level="warn", scope="render",
+        )
         return mp4_path
 
     src.unlink(missing_ok=True)

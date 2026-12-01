@@ -106,10 +106,15 @@ class GraphAdapter(Adapter):
 
     # ── media URL mapping ───────────────────────────────────────────────────
     def _public_url(self, local_path: str) -> str:
-        """Map a locally rendered file onto the public /m/ route."""
+        """Map a locally rendered file onto the public /m/ route with cache-busting."""
         name = os.path.basename(local_path)
         root = settings().public_url.rstrip("/")
-        return f"{root}/m/{urllib.parse.quote(name)}"
+        url = f"{root}/m/{urllib.parse.quote(name)}"
+        try:
+            st = os.stat(local_path)
+            return f"{url}?v={int(st.st_mtime)}"
+        except OSError:
+            return url
 
     # ── verification / profile ──────────────────────────────────────────────
     def verify(self) -> ProfileStats:

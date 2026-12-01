@@ -203,6 +203,20 @@ def health() -> Any:
         return JSONResponse({"ok": False}, status_code=503)
 
 
+def _media_url(path_str: str) -> str:
+    """Serve /m/<file>?v=<mtime> so CDN/browser caches never serve stale re-renders."""
+    if not path_str:
+        return ""
+    p = pathlib.Path(str(path_str))
+    url = f"/m/{p.name}"
+    try:
+        if p.exists() and p.is_file():
+            return f"{url}?v={int(p.stat().st_mtime)}"
+    except OSError:
+        pass
+    return url
+
+
 @app.get("/m/{filename}")
 def serve_media(filename: str) -> Any:
     safe = pathlib.Path(filename).name
@@ -212,7 +226,7 @@ def serve_media(filename: str) -> Any:
     ctype = mimetypes.guess_type(safe)[0] or "application/octet-stream"
     return FileResponse(
         path, media_type=ctype,
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "public, max-age=60, must-revalidate"},
     )
 
 
@@ -918,7 +932,17 @@ def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth
     if status:
         sql += " AND status IN (" + ",".join("?" * len(status.split(","))) + ")"
         params.extend(status.split(","))
-    sql += " ORDER BY scheduled_at DESC LIMIT ?"
+    sql += """ ORDER BY
+        CASE
+            WHEN status='awaiting_approval' THEN 0
+            WHEN status IN ('approved','ready','rendering','publishing') THEN 1
+            WHEN status='planned' THEN 2
+            ELSE 3
+        END ASC,
+        CASE
+            WHEN status IN ('published','failed','skipped') THEN -scheduled_at
+            ELSE scheduled_at
+        END ASC LIMIT ?"""
     params.append(limit)
 
     posts = []
@@ -931,9 +955,9 @@ def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth
         post["slides"] = jload(post.pop("slides_json"), [])
         post["audio"] = jload(post.pop("audio_json", ""), {})
         media = jload(post.pop("media_json"), [])
-        post["media"] = [f"/m/{pathlib.Path(m).name}" for m in media]
+        post["media"] = [_media_url(m) for m in media]
         gp = str(post.get("gif_path") or "")
-        post["gif_url"] = f"/m/{pathlib.Path(gp).name}" if gp else ""
+        post["gif_url"] = _media_url(gp) if gp else ""
         metric = q1(
             "SELECT * FROM metrics WHERE post_id=? ORDER BY captured_at DESC LIMIT 1",
             (post["id"],),
@@ -1004,7 +1028,7 @@ def api_render(post_id: int, background: int = Query(default=0), _: bool = Auth)
     ok = render_post(post_id)
     post = row_to_dict(q1("SELECT status,error,media_json FROM posts WHERE id=?", (post_id,)))
     media = jload(post.pop("media_json", ""), [])
-    return {"ok": ok, **post, "media": [f"/m/{pathlib.Path(m).name}" for m in media]}
+    return {"ok": ok, **post, "media": [_media_url(m) for m in media]}
 
 
 @app.patch("/api/posts/{post_id}")
@@ -1077,6 +1101,7 @@ def api_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) 
                     count=int(payload["count"]),
                     days=int(payload.get("days", 1)),
                     mode=mode,
+                    until_ts=(int(payload["until_ts"]) if payload.get("until_ts") else None),
                 )
             except Exception as exc:
                 log_event(
@@ -1324,9 +1349,9 @@ def _hydrate_studio_post(row: Any, tz: Any, curve_map: dict[int, dict[str, Any]]
     post["slides"] = jload(post.pop("slides_json", ""), [])
     post["audio"] = jload(post.pop("audio_json", ""), {})
     media = jload(post.pop("media_json", ""), [])
-    post["media"] = [f"/m/{pathlib.Path(m).name}" for m in media]
+    post["media"] = [_media_url(m) for m in media]
     gp = str(post.get("gif_path") or "")
-    post["gif_url"] = f"/m/{pathlib.Path(gp).name}" if gp else ""
+    post["gif_url"] = _media_url(gp) if gp else ""
     sched = int(post.get("scheduled_at") or 0)
     if sched > 0:
         local_dt = dt.datetime.fromtimestamp(sched, tz=tz)
@@ -1593,8 +1618,8 @@ def api_ads_overview(account_id: int, _: bool = Auth) -> Any:
     for cr in rows_to_dicts(q(
         "SELECT * FROM ad_creatives WHERE account_id=? ORDER BY id DESC LIMIT 40", (account_id,),
     )):
-        cr["gif_url"] = f"/m/{pathlib.Path(cr['gif_path']).name}" if cr.get("gif_path") else ""
-        cr["video_url"] = f"/m/{pathlib.Path(cr['video_path']).name}" if cr.get("video_path") else ""
+        cr["gif_url"] = _media_url(cr["gif_path"]) if cr.get("gif_path") else ""
+        cr["video_url"] = _media_url(cr["video_path"]) if cr.get("video_path") else ""
         creatives.append(cr)
 
     ads_list = []
@@ -1754,8 +1779,8 @@ def api_ads_render_creative(account_id: int, creative_id: int, _: bool = Auth) -
     ex("UPDATE ad_creatives SET video_path=?, gif_path=? WHERE id=?", (video_path, gif_path, creative_id))
     return {
         "ok": True,
-        "video_url": f"/m/{pathlib.Path(video_path).name}",
-        "gif_url": f"/m/{pathlib.Path(gif_path).name}",
+        "video_url": _media_url(video_path),
+        "gif_url": _media_url(gif_path),
     }
 
 

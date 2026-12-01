@@ -22,6 +22,7 @@ from ..db import log_event
 _PACE_LOCK = threading.Lock()
 _LAST_CALL_TS = 0.0
 _MIN_CALL_GAP_S = 1.4
+_HTTP_TIMEOUT = 18.0
 
 
 class LLMError(RuntimeError):
@@ -106,7 +107,7 @@ def _anthropic(prompt: str, system: str, max_tokens: int, temperature: float) ->
     }
     if system:
         body["system"] = system
-    with httpx.Client(timeout=90.0) as c:
+    with httpx.Client(timeout=httpx.Timeout(_HTTP_TIMEOUT, connect=5.0)) as c:
         r = c.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -136,8 +137,8 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
     headers = {"content-type": "application/json"}
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
-    with httpx.Client(timeout=90.0) as c:
-        for attempt in range(3):
+    with httpx.Client(timeout=httpx.Timeout(_HTTP_TIMEOUT, connect=5.0)) as c:
+        for attempt in range(2):
             with _PACE_LOCK:
                 global _LAST_CALL_TS
                 wait = _MIN_CALL_GAP_S - (time.monotonic() - _LAST_CALL_TS)

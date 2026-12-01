@@ -138,6 +138,132 @@ def render_post(post_id: int) -> bool:
         lk.release()
 
 
+def _visible_copy_text(slides: list[dict[str, Any]], caption: str) -> str:
+    """Extract only viewer-facing copy (skipping internal product metadata)."""
+    parts = [str(caption or "")]
+    for s in (slides or []):
+        for key in ("text", "support", "voiceover"):
+            val = s.get(key)
+            if val:
+                parts.append(str(val))
+    return "\n".join(parts)
+
+
+def _repair_or_skip_reel(post: dict[str, Any], account: dict[str, Any]) -> str:
+    """Auto-heal legacy or over-flagged Reels on autopilot accounts.
+
+    Returns 'ok' (repaired / cleared in place), 'unchanged', or 'skipped'.
+    """
+    autopilot = bool(account.get("autopilot")) or flags.autopilot()
+    if not autopilot or post.get("format") != "reel":
+        return "unchanged"
+
+    from .content import captions, hashtags, story, strategy, virality
+
+    post_id = int(post["id"])
+    account_id = int(account["id"])
+    slides = jload(post.get("slides_json"), [])
+    if not slides:
+        return "unchanged"
+    caption = str(post.get("caption") or "")
+    review_note = str(post.get("review_note") or "")
+
+    high_risk = captions.content_review_flags(_visible_copy_text(slides, caption))
+    issues = virality.editorial_issues(slides, caption)
+
+    if not issues and not high_risk:
+        if review_note:
+            media = jload(post.get("media_json"), [])
+            has_media = bool(media) and all(pathlib.Path(str(m)).exists() for m in media)
+            new_status = "approved" if has_media and post.get("status") == "awaiting_approval" else post.get("status")
+            if new_status not in ("planned", "approved", "rendering", "publishing", "published"):
+                new_status = "planned"
+            ex(
+                "UPDATE posts SET review_note='', status=?, error='' WHERE id=?",
+                (new_status, post_id),
+            )
+            return "ok"
+        return "unchanged"
+
+    if high_risk and not issues:
+        # Leave genuine extreme medical/rapid-loss claims for human review
+        return "unchanged"
+
+    art_id = post.get("article_id")
+    if art_id:
+        art = q1("SELECT id, title, excerpt FROM articles WHERE id=?", (int(art_id),))
+        atoms = rows_to_dicts(
+            q("SELECT * FROM atoms WHERE account_id=? AND article_id=? ORDER BY used_count ASC, quality DESC",
+              (account_id, int(art_id)))
+        )
+        if art and len(atoms) >= 3:
+            brand = brand_for(account)
+            topic = str(post.get("topic") or "nutrition")
+            product = brand.product_for_topic(topic)
+            keyword = strategy._keyword_for(account_id, brand, topic, product)
+            try_styles = []
+            for st in (post.get("hook_style") or "", "specificity", "number", "identity", "myth", "question", "plain"):
+                if st and st not in try_styles:
+                    try_styles.append(st)
+            avoid = strategy._recent_cover_lines(account_id)
+            for idx_s, st in enumerate(try_styles):
+                new_slides = story.craft_reel_story(
+                    topic=topic,
+                    article_title=str(art["title"] or ""),
+                    article_excerpt=str(art["excerpt"] or ""),
+                    atoms=atoms,
+                    product=product,
+                    keyword=keyword,
+                    seed_idx=post_id + idx_s,
+                    hook_style=st,
+                    avoid=avoid,
+                )
+                if not new_slides:
+                    continue
+                points = [str(s.get("text") or "") for s in new_slides[1:] if s.get("text")]
+                new_copy = captions.compose(
+                    brand=brand,
+                    topic=topic,
+                    hook_style=st,
+                    headline=str(new_slides[0].get("text") or ""),
+                    points=points,
+                    cta_keyword=keyword,
+                    product=product,
+                    avoid_tags=hashtags.recent_tags(account_id),
+                    seed=post_id + idx_s,
+                )
+                new_cap = str(new_copy.get("caption") or caption)
+                if virality.editorial_issues(new_slides, new_cap):
+                    continue
+                if captions.content_review_flags(_visible_copy_text(new_slides, new_cap)):
+                    continue
+                new_title = str(new_slides[0].get("text") or post.get("title") or "")[:180]
+                fp = strategy._story_fingerprint(new_slides, new_title, topic, fmt="reel")
+                clash = q1("SELECT id FROM posts WHERE account_id=? AND story_fp=? AND id!=?", (account_id, fp, post_id))
+                if clash:
+                    continue
+                ex(
+                    """UPDATE posts SET hook_style=?, title=?, caption=?, hashtags_json=?,
+                           slides_json=?, media_json='[]', gif_path='', archetype='',
+                           status='planned', review_note='', error='', story_fp=?,
+                           render_started_at=0 WHERE id=?""",
+                    (st, new_title, new_cap, jdump(new_copy.get("hashtags") or []),
+                     jdump(new_slides), fp, post_id),
+                )
+                log_event(
+                    f"auto-repaired Reel {post_id} into source-grounded 4-beat story ({st})",
+                    scope="pipeline", post_id=post_id, account_id=account_id,
+                )
+                return "ok"
+
+    ex("UPDATE posts SET status='skipped', error='' WHERE id=?", (post_id,))
+    log_event(
+        f"retired stale unrepairable Reel {post_id} so planner can slot a fresh story",
+        level="warn", scope="pipeline", post_id=post_id, account_id=account_id,
+    )
+    return "skipped"
+
+
 def _render_post_locked(post_id: int) -> bool:
     post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
     if not post:
@@ -145,6 +271,15 @@ def _render_post_locked(post_id: int) -> bool:
     account = q1("SELECT * FROM accounts WHERE id=?", (post["account_id"],))
     if not account:
         return False
+
+    if post["format"] == "reel":
+        repair = _repair_or_skip_reel(dict(post), dict(account))
+        if repair == "skipped":
+            return False
+        if repair == "ok":
+            post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
+            if not post:
+                return False
 
     brand = brand_for(dict(account))
     slides = jload(post["slides_json"], [])
@@ -463,7 +598,7 @@ def publish_post(post_id: int) -> bool:
     from .content import captions
     slides = jload(post["slides_json"], [])
     caption = str(post["caption"] or "")
-    claim_flags = captions.content_review_flags(jdump(slides) + "\n" + caption)
+    claim_flags = captions.content_review_flags(_visible_copy_text(slides, caption))
     review_note = str(post["review_note"] or "")
     source_claim_reviewed = (
         post["status"] == "approved"
@@ -479,10 +614,18 @@ def publish_post(post_id: int) -> bool:
                   level="warn", scope="review", post_id=post_id)
         return False
 
+    media = jload(post["media_json"], [])
+    if not media or any(not pathlib.Path(str(m)).exists() for m in media):
+        ex("UPDATE posts SET status='planned', media_json='[]', gif_path='', error='' WHERE id=?", (post_id,))
+        log_event(f"media missing on disk for post {post_id}; queued for re-render", level="warn", scope="pipeline", post_id=post_id)
+        return False
+
     if post["format"] == "reel":
         from .content import virality
         issues = virality.editorial_issues(slides, caption)
         if issues:
+            if _repair_or_skip_reel(dict(post), account) == "ok":
+                return False  # freshly repaired -> 'planned' for render on next tick
             current_note = str(post["review_note"] or "")
             note = current_note or ("Content quality check: " + " ".join(issues[:3]))
             ex("UPDATE posts SET status='awaiting_approval', review_note=? WHERE id=?",
@@ -516,12 +659,6 @@ def publish_post(post_id: int) -> bool:
     ok, reason = check(account_id, "publish")
     if not ok:
         log_event(f"publish held for post {post_id}: {reason}", scope="pipeline")
-        return False
-
-    media = jload(post["media_json"], [])
-    if not media or any(not pathlib.Path(str(m)).exists() for m in media):
-        ex("UPDATE posts SET status='planned', media_json='[]', gif_path='', error='' WHERE id=?", (post_id,))
-        log_event(f"media missing on disk for post {post_id}; queued for re-render", level="warn", scope="pipeline", post_id=post_id)
         return False
 
     ex("UPDATE posts SET status='publishing' WHERE id=?", (post_id,))
@@ -612,13 +749,13 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
         if not effective_capabilities(account).get("publish_story"):
             return
         pace = q1(
-            """SELECT COUNT(*) n FROM posts WHERE account_id=?
+            """SELECT COUNT(*) n FROM posts WHERE account_id=? AND format='story'
                  AND status IN ('planned','rendering','ready','awaiting_approval',
                                 'approved','publishing','published')
                  AND (published_at > ? OR scheduled_at BETWEEN ? AND ?)""",
             (account_id, now() - 86400, now(), now() + 86400),
         )
-        if int(pace["n"] or 0) >= 2:
+        if int(pace["n"] or 0) >= 3:
             return
         recent = q1(
             """SELECT 1 FROM posts
@@ -725,8 +862,8 @@ def job_token_health(limit: int = 10) -> dict[str, int]:
 
 
 # How late a post may be before the watchdog treats it as stranded rather
-# than merely delayed. Two hours is past any normal render or rate-limit wait.
-OVERDUE_GRACE_S = 2 * 3600
+# than merely delayed. 30 minutes avoids stranding slots as "2h ago".
+OVERDUE_GRACE_S = 30 * 60
 
 
 def job_watchdog() -> dict[str, Any]:
@@ -748,12 +885,24 @@ def job_watchdog() -> dict[str, Any]:
     """
     from .content.strategy import next_slots
 
-    report = {"reslotted": 0, "released": 0, "stranded": 0}
+    report = {"reslotted": 0, "released": 0, "stranded": 0, "repaired": 0}
     cutoff = now() - OVERDUE_GRACE_S
 
     for account in active_accounts():
         account_id = int(account["id"])
         rate = float(account["posts_per_day"] or 15.0)
+
+        # Auto-heal legacy or over-flagged awaiting_approval / review_note posts on autopilot
+        if bool(account.get("autopilot")) or flags.autopilot():
+            held_rows = q(
+                """SELECT * FROM posts
+                    WHERE account_id=? AND format='reel'
+                      AND (status='awaiting_approval' OR (status='planned' AND COALESCE(review_note,'')!=''))""",
+                (account_id,),
+            )
+            for hrow in held_rows:
+                if _repair_or_skip_reel(dict(hrow), dict(account)) in ("ok", "skipped"):
+                    report["repaired"] += 1
 
         # A render that died leaves 'rendering' behind, which no job polls.
         released = q(

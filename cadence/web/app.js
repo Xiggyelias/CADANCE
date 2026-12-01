@@ -539,13 +539,16 @@ function shieldCard(st, detailed = false) {
   </div>`;
 }
 
+const isVideoUrl = (u) => /\.mp4(\?|$)/i.test(String(u || ''));
+
 function filmstripCard(p) {
   const [cls, label] = STATUS[p.status] || ['idle', p.status];
-  const vid = (p.media || []).find((m) => String(m).endsWith('.mp4'));
-  const img = p.gif_url || (p.media || []).find((m) => !String(m).endsWith('.mp4'));
+  const vid = (p.media || []).find(isVideoUrl);
+  const img = p.gif_url || (p.media || []).find((m) => !isVideoUrl(m));
   let stage;
   if (vid) {
-    stage = `<video src="${esc(vid)}" muted loop playsinline autoplay preload="metadata"></video>
+    const posterAttr = p.gif_url ? ` poster="${esc(p.gif_url)}"` : '';
+    stage = `<video src="${esc(vid)}"${posterAttr} muted loop playsinline autoplay preload="metadata"></video>
       <span class="stage-play">&#9654; Screen</span>`;
   } else if (img) {
     stage = `<img src="${esc(img)}" alt="" loading="lazy">
@@ -777,10 +780,10 @@ function postCard(p) {
   const [cls, label] = STATUS[p.status] || ['idle', p.status];
   const m = p.metrics || {};
   const open = S.expanded.has(p.id);
-  const vidSrc = (p.media || []).find((m) => String(m).endsWith('.mp4'));
-  const imgSrc = (p.media || []).find((m) => !String(m).endsWith('.mp4')) || p.gif_url || '';
+  const vidSrc = (p.media || []).find(isVideoUrl);
+  const imgSrc = (p.media || []).find((m) => !isVideoUrl(m)) || p.gif_url || '';
   const thumbInner = vidSrc
-    ? `<video class="thumb ratio-9x16" src="${esc(vidSrc)}" muted loop playsinline autoplay preload="metadata"></video>`
+    ? `<video class="thumb ratio-9x16" src="${esc(vidSrc)}"${p.gif_url ? ` poster="${esc(p.gif_url)}"` : ''} muted loop playsinline autoplay preload="metadata"></video>`
     : (imgSrc
       ? `<img class="thumb" src="${esc(imgSrc)}" alt="" loading="lazy">`
       : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'not<br>rendered'}</div>`);
@@ -1609,7 +1612,7 @@ const UI = {
         S.studio = await API.get(`/api/accounts/${id}/studio`);
       } else if (S.view === 'queue' && id) {
         const [postsRes, studioRes] = await Promise.all([
-          API.get(`/api/accounts/${id}/posts?limit=60`),
+          API.get(`/api/accounts/${id}/posts?limit=120`),
           S.studio ? Promise.resolve(S.studio) : API.get(`/api/accounts/${id}/studio`),
         ]);
         S.posts = postsRes.posts;
@@ -1722,8 +1725,8 @@ const UI = {
     const [cls, label] = STATUS[p.status] || ['idle', p.status];
     const media = p.media || [];
     const slides = p.slides || [];
-    const vids = media.filter((m) => String(m).endsWith('.mp4'));
-    const imgs = media.filter((m) => !String(m).endsWith('.mp4'));
+    const vids = media.filter(isVideoUrl);
+    const imgs = media.filter((m) => !isVideoUrl(m));
     const totalSlides = Math.max(imgs.length, slides.length);
     const idx = totalSlides ? ((slideIdx % totalSlides) + totalSlides) % totalSlides : 0;
     S.carouselSlide = idx;

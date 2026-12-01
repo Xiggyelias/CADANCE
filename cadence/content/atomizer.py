@@ -480,6 +480,13 @@ def pick_atoms(
                    ORDER BY used_count ASC, quality DESC, RANDOM() LIMIT ?""",
                 (account_id, article_id, cutoff, max(6, count * 4)),
             ))
+            # Final same-article fallback so small libraries can build a Carousel/mix cleanly;
+            # story_fp and near-duplicate guards still block repeat posts.
+            relaxed.append((
+                """SELECT * FROM atoms WHERE account_id=? AND article_id=?
+                   ORDER BY used_count ASC, quality DESC, RANDOM() LIMIT ?""",
+                (account_id, article_id, max(6, count * 4)),
+            ))
         if topic and topic != "general":
             relaxed.append((
                 """SELECT * FROM atoms WHERE account_id=? AND topic=?

@@ -666,7 +666,19 @@ check("every style is a bandit arm",
           for st in _ph.styles()),
       "a style the planner cannot pick is dead code")
 
-_built = [_ph.build(st, topic="skincare", n_points=3) for st in _ph.styles()]
+_sample_subjects = {
+    "anticipation": "How often should you wash oily skin?",
+    "question": "Does moisturizing oily skin still help daily?",
+    "myth": "Harsh scrubs clear oily skin faster",
+    "number": "Three gentle steps calm a stressed barrier",
+    "specificity": "Over-exfoliating weakens the skin barrier overnight",
+    "identity": "Trying five active serums at once backfires",
+    "plain": "Gentle cleansing protects moisture before sleep",
+}
+_built = [
+    _ph.build(st, topic="skincare", subject=_sample_subjects.get(st, "Gentle cleansing protects your barrier daily."), n_points=3)
+    for st in _ph.styles()
+]
 _built = [b for b in _built if b]
 check("styles produce usable lines", len(_built) >= 6, f"only {len(_built)}")
 check("every built hook survives the 3s gate",
@@ -1142,10 +1154,56 @@ _families = {
         [{"type": "cover", "text": "x"}, {"type": "body", "text": "y"}, {"type": "cta", "text": "z"}],
         hook_style=hs, topic="nutrition", seed=i,
     ))
-    for i, hs in enumerate(("open_loop", "false_belief", "specificity", "time_anchor", "cost_reveal"))
+    for i, hs in enumerate(("anticipation", "myth", "specificity", "number", "identity"))
 }
-check("HyperFrames rotates across all 3 visual worlds (cinema, journal, split)",
-      len(_families) >= 3, str(_families))
+check("HyperFrames rotates across all 5 visual worlds (cinema, journal, split, poster, spotlight)",
+      len(_families) >= 4, str(_families))
+
+_crafted = story_mod.craft_reel_story(
+    topic="nutrition",
+    article_title="Balanced Afternoons",
+    atoms=[
+        {"kind": "hook", "text": "Why afternoon focus crashes even after lunch"},
+        {"kind": "mistake", "text": "Sweet glazes add hidden sugar before noon without fiber", "quality": 0.8},
+        {"kind": "tip", "text": "Pair leafy greens with savory olive oil and protein at lunch", "quality": 0.9},
+        {"kind": "step", "text": "Keep a savory condiment prepped for busy weekdays", "quality": 0.85},
+    ],
+    keyword="PLAYBOOK",
+    hook_style="identity",
+)
+check("continuous 4-beat Reel scripts voice every scene without dead silence",
+      len(_crafted) == 4 and all(str(s.get("voiceover") or "").strip() for s in _crafted),
+      str([(s.get("type"), bool(s.get("voiceover"))) for s in _crafted]))
+check("continuous Reel scripts pass editorial quality gates cleanly",
+      not vir_mod.editorial_issues(_crafted, "Balanced afternoon meal shifts."),
+      str(vir_mod.editorial_issues(_crafted, "Balanced afternoon meal shifts.")))
+
+from cadence import bootstrap as boot_mod, pipeline as pipe_mod   # noqa: E402
+from cadence.content import render_video as _rv_test  # noqa: E402
+_cl_src = __import__("inspect").getsource(_rv_test.close_loop)
+check("close_loop uses dual demuxer inputs (no split=2 RAM blowup)",
+      "-t" in _cl_src and "split=2" not in _cl_src)
+
+# Companion Story teaser still schedules even with >2 Reels in queue
+_old_ppd = float((q1("SELECT posts_per_day FROM accounts WHERE id=1") or {"posts_per_day": 1.5})["posts_per_day"] or 1.5)
+ex("UPDATE accounts SET posts_per_day=15 WHERE id=1")
+for _si in range(3):
+    ex(
+        """INSERT INTO posts(account_id,format,topic,hook_style,title,caption,status,scheduled_at,created_at,story_fp)
+           VALUES(1,'reel','nutrition','plain',?,?,'approved',?,?,?)""",
+        (f"StoryGateTest {_si}", "Cap", now() + 3600 * (_si + 1), now(), f"__sg_{_si}"),
+    )
+pipe_mod._queue_reel_story_teaser(
+    dict(q1("SELECT * FROM accounts WHERE id=1")),
+    {"id": 999, "article_id": None, "topic": "nutrition", "cta_keyword": "", "title": "Fresh Lunch Shift"},
+)
+_st_row = q1("SELECT id FROM posts WHERE account_id=1 AND format='story' AND title LIKE 'Story:%' ORDER BY id DESC LIMIT 1")
+check("companion IG Story queues alongside a high-volume Reel queue",
+      _st_row is not None)
+if _st_row:
+    ex("DELETE FROM posts WHERE id=?", (int(_st_row["id"]),))
+ex("DELETE FROM posts WHERE story_fp LIKE '__sg_%'")
+ex("UPDATE accounts SET posts_per_day=? WHERE id=1", (_old_ppd,))
 check("whisper music bed stays <= 8% under voiceover",
       audio_mod._duck(audio_mod.AudioChoice(audio_volume=100), has_voiceover=True).audio_volume <= 8)
 
@@ -1166,7 +1224,6 @@ check("mongo_sync push skips cleanly when unconfigured",
 ps = persistence.status()
 check("persistence.status exposes mongo status", isinstance(ps.get("mongo"), dict) and "configured" in ps["mongo"])
 
-from cadence import bootstrap as boot_mod, pipeline as pipe_mod   # noqa: E402
 check("bootstrap defaults unconfigured safely", boot_mod.configured() is False)
 check("missing media file returns post cleanly to planned instead of crashing",
       callable(pipe_mod.publish_post))

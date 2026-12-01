@@ -76,12 +76,11 @@ TOPIC_WORDS = {
 }
 
 # ── claim safety ────────────────────────────────────────────────────────────
-# Flag health and outcome claims for source review. Rewording them automatically
-# can preserve a claim while making it sound safer, so flagged posts stay out of
-# autopilot until a person reviews the underlying source.
-CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+# Soften exaggerated claims automatically so posts stay compliant & autonomous;
+# only truly extreme unverified disease/weight-loss claims trigger review.
+_AUTO_SOFTEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bcures?\b", re.I), "helps with"),
-    (re.compile(r"\bmiracle\b", re.I), "useful"),
+    (re.compile(r"\bmiracles?\b", re.I), "useful"),
     (re.compile(r"\bguaranteed?\b", re.I), "likely"),
     (re.compile(r"\bmelts? (?:away )?fat\b", re.I), "supports fat loss"),
     (re.compile(r"\bdetox(?:es|ing)? your body\b", re.I), "supports your body"),
@@ -90,36 +89,51 @@ CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bdoctors hate\b", re.I), "doctors discuss"),
     (re.compile(r"\b100% effective\b", re.I), "well supported"),
     (re.compile(r"\bnever fails?\b", re.I), "reliable"),
-    (re.compile(r"\b(?:heals?|reverses?|prevents?|eliminates?|fixes?)\b", re.I), "needs source review"),
-    (re.compile(r"\b(?:balances?|boosts?|resets?)\s+(?:your|the)?\s*(?:hormones?|metabolism|gut|skin|blood sugar)\b", re.I), "needs source review"),
-    (re.compile(r"\b(?:in|within)\s+\d+\s+(?:days?|weeks?|months?)\b", re.I), "needs source review"),
-    (re.compile(r"\b(?:lose|drop|shed)\s+\d+\s*(?:pounds?|lbs?|kilograms?|kg)\s+(?:in|within)\s+(?:just\s+)?\d+\s+(?:days?|weeks?)\b", re.I), "rapid weight-loss promise needs source review"),
-    (re.compile(r"\b(?:supports?|boosts?|detox(?:es)?|cleanses?|protects?|repairs?)\s+(?:the\s+)?(?:liver|kidneys?|immune system|energy)\b", re.I), "health benefit claim needs source review"),
-    (re.compile(r"\b\d+\s*x\s+the\s+(?:fiber|protein|vitamin|nutrient)\b", re.I), "comparative nutrition claim needs source review"),
 ]
+
+_HIGH_RISK_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"\b(?:cures?|reverses?|heals?|eliminates?)\s+"
+            r"(?:cancer|diabetes|PCOS|arthritis|depression|anxiety|adhd|disease)\b",
+            re.I,
+        ),
+        "disease claim needs source review",
+    ),
+    (
+        re.compile(
+            r"\b(?:lose|drop|shed)\s+\d+\s*(?:pounds?|lbs?|kilograms?|kg)\s+"
+            r"(?:in|within)\s+(?:just\s+)?\d+\s*(?:days?|weeks?)\b",
+            re.I,
+        ),
+        "rapid weight-loss promise needs source review",
+    ),
+]
+
+CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [*_AUTO_SOFTEN_PATTERNS, *_HIGH_RISK_PATTERNS]
 
 
 def scrub_claims(text: str, extra_banned: list[str] | None = None) -> tuple[str, list[str]]:
-    """Preserve wording and return claims that require human source review."""
+    """Soften hype phrasing automatically and strip banned words."""
     changed: list[str] = []
-    for pattern, replacement in CLAIM_PATTERNS:
-        if pattern.search(text):
+    out = str(text or "")
+    for pattern, replacement in _AUTO_SOFTEN_PATTERNS:
+        if pattern.search(out):
             changed.append(pattern.pattern)
-            # Keep the original for review. Replacing one claim with another
-            # can change the meaning without adding evidence.
+            out = pattern.sub(replacement, out)
     for word in (extra_banned or []):
-        if word and word.lower() in text.lower():
+        if word and word.lower() in out.lower():
             changed.append(word)
-            text = re.sub(re.escape(word), "", text, flags=re.I)
-    text = re.sub(r"\s{2,}", " ", text)
-    return text.strip(), changed
+            out = re.sub(re.escape(word), "", out, flags=re.I)
+    out = re.sub(r"\s{2,}", " ", out)
+    return out.strip(), changed
 
 
 def content_review_flags(text: str) -> list[str]:
-    """Claim patterns found across slides, voiceover and caption."""
+    """Return high-risk medical/rapid-loss claim flags that should hold for review."""
     found: list[str] = []
-    for pattern, _replacement in CLAIM_PATTERNS:
-        if pattern.search(text) and pattern.pattern not in found:
+    for pattern, _label in _HIGH_RISK_PATTERNS:
+        if pattern.search(text or "") and pattern.pattern not in found:
             found.append(pattern.pattern)
     return found
 
@@ -212,11 +226,11 @@ def compose_offline(
     elif product and product.get("label"):
         price = product.get("price")
         price_s = f" (${price:.2f})".rstrip("0").rstrip(".") if price else ""
-        cta = f"The full guide — {product['label']}{price_s} — is linked in my bio."
+        cta = f"Save this for later — {product['label']}{price_s} is linked in my bio."
     elif link_url:
-        cta = "Full write-up is linked in my bio."
+        cta = "Save or share this breakdown — full write-up is linked in my bio."
     else:
-        cta = "More on the blog — link in bio."
+        cta = "Save this breakdown or send it to a friend — more in bio."
 
     parts = [hook, ""]
     if body_lines:

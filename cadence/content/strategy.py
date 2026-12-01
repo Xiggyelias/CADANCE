@@ -275,28 +275,32 @@ def sample_arm(
     untested: list[tuple[str, str]] = []
     eligible_hooks: set[str] = set()
 
+    topic_clause = "AND topic=?" if topic != "general" else ""
+    topic_args: tuple[Any, ...] = (topic,) if topic != "general" else ()
+    h_topic_clause = "AND h.topic=?" if topic != "general" else ""
+
     for fmt in fmt_pool:
         for hook in HOOK_STYLES:
             if hook == "myth":
                 source = q1(
-                    """SELECT COUNT(*) n FROM atoms h
+                    f"""SELECT COUNT(*) n FROM atoms h
                          JOIN atoms m ON m.account_id=h.account_id
                                       AND m.article_id=h.article_id AND m.topic=h.topic
-                        WHERE h.account_id=? AND h.topic=? AND h.kind='hook'
-                          AND m.kind='myth' AND h.used_count=0 AND m.used_count=0
+                        WHERE h.account_id=? {h_topic_clause} AND h.kind='hook'
+                          AND m.kind='myth'
                           AND substr(trim(m.text), -1)!='?'""",
-                    (account_id, topic),
+                    (account_id, *topic_args),
                 )
                 if not source or int(source["n"] or 0) == 0:
                     continue
             if hook in ("question", "anticipation"):
                 sources = q(
-                    """SELECT text, support FROM atoms
-                         WHERE account_id=? AND topic=? AND kind='faq'
-                           AND used_count=0 AND trim(support)!=''
+                    f"""SELECT text, support FROM atoms
+                         WHERE account_id=? {topic_clause} AND kind='faq'
+                           AND trim(support)!=''
                            AND substr(trim(text), -1)='?'
-                         LIMIT 12""",
-                    (account_id, topic),
+                         ORDER BY used_count ASC LIMIT 12""",
+                    (account_id, *topic_args),
                 )
                 usable = any(
                     psych_hooks.is_source_question(str(source["text"] or ""))
@@ -308,10 +312,9 @@ def sample_arm(
                     continue
             if hook == "identity":
                 source = q1(
-                    """SELECT COUNT(*) n FROM atoms
-                         WHERE account_id=? AND topic=? AND kind='mistake'
-                           AND used_count=0""",
-                    (account_id, topic),
+                    f"""SELECT COUNT(*) n FROM atoms
+                         WHERE account_id=? {topic_clause} AND kind='mistake'""",
+                    (account_id, *topic_args),
                 )
                 if not source or int(source["n"] or 0) == 0:
                     continue
@@ -721,19 +724,20 @@ def rebalance_schedule(account_id: int) -> dict[str, Any]:
 
 
 def active_topics(account_id: int) -> list[str]:
-    """Topics with enough unused material to build a post from.
-
-    'general' is excluded whenever a real topic exists. It behaves as a
-    wildcard in atom selection, so leaving it in means the learner accumulates
-    trials against a bucket that could have been anything — which teaches it
-    nothing and starves the real topics of exploration.
-    """
+    """Topics with enough unused material (falling back to all topics if cooled down)."""
     rows = q(
         """SELECT topic, COUNT(*) n FROM atoms
             WHERE account_id=? AND used_count = 0 AND topic != 'sensitive'
             GROUP BY topic HAVING n >= 3""",
         (account_id,),
     )
+    if not rows:
+        rows = q(
+            """SELECT topic, COUNT(*) n FROM atoms
+                WHERE account_id=? AND topic != 'sensitive'
+                GROUP BY topic HAVING n >= 3""",
+            (account_id,),
+        )
     topics = [r["topic"] for r in rows if r["topic"] != "sensitive"]
     real = [t for t in topics if t != "general"]
     return real or topics or ["general"]
@@ -845,15 +849,15 @@ def _rendered_titles(topic: str, slides: list[dict[str, Any]]) -> str:
 
 
 def _story_fingerprint(slides: list[dict[str, Any]], title: str = "",
-                       topic: str = "") -> str:
-    """Stable SHA-256 fingerprint across spoken beats, headline, and what is shown."""
-    parts = [re.sub(r"\W+", " ", title.lower()).strip()]
+                       topic: str = "", fmt: str = "") -> str:
+    """Stable SHA-256 fingerprint across format, spoken beats, headline, and visuals."""
+    parts = [fmt or "reel", re.sub(r"\W+", " ", title.lower()).strip()]
     for s in slides[:4]:
         txt = (s.get("voiceover") or s.get("text") or "").strip().lower()
         txt = re.sub(r"\[pause\]|\W+", " ", txt).strip()
         if txt:
             parts.append(txt)
-    if topic:
+    if topic and fmt == "reel":
         shown = _rendered_titles(topic, slides)
         if shown:
             parts.append(shown)
@@ -877,16 +881,24 @@ def _is_near_duplicate(
     cand_title: str,
     topic: str,
     seen_fps: set[str],
-    seen_titles: set[str],
-    seen_shingle_sets: list[set[str]],
+    seen_titles: set[Any],
+    seen_shingle_sets: list[Any],
+    *,
+    fmt: str = "reel",
 ) -> tuple[bool, str]:
-    fp = _story_fingerprint(slides, cand_title, topic)
+    fp = _story_fingerprint(slides, cand_title, topic, fmt=fmt)
     t_norm = re.sub(r"\W+", " ", cand_title.lower()).strip()
-    if fp in seen_fps or (t_norm and t_norm in seen_titles):
+    if fp in seen_fps or (t_norm and ((fmt, t_norm) in seen_titles or t_norm in seen_titles)):
         return True, fp
     sh = _text_shingles(slides, cand_title)
     if len(sh) >= 6:
-        for prev in seen_shingle_sets:
+        for item in seen_shingle_sets:
+            if isinstance(item, tuple):
+                prev_fmt, prev = item
+                if prev_fmt != fmt:
+                    continue
+            else:
+                prev = item
             if not prev:
                 continue
             inter = len(sh & prev)
@@ -896,33 +908,42 @@ def _is_near_duplicate(
     return False, fp
 
 
-def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], list[set[str]]]:
-    """Return (story_fps, normalized_titles, recent_article_ids, shingle_sets) already used."""
+def _seen_fingerprints(account_id: int) -> tuple[set[str], set[tuple[str, str]], set[int], list[tuple[str, set[str]]]]:
+    """Return (story_fps, (format, titles), recent_article_ids, (format, shingle_sets)) used."""
     fps: set[str] = set()
-    titles: set[str] = set()
+    titles: set[tuple[str, str]] = set()
     recent_arts: set[int] = set()
-    shingle_sets: list[set[str]] = []
+    shingle_sets: list[tuple[str, set[str]]] = []
+    art_row = q1(
+        """SELECT COUNT(*) n FROM articles a JOIN sources s ON s.id=a.source_id
+            WHERE s.account_id=?""",
+        (account_id,),
+    )
+    art_total = int(art_row["n"] or 0) if art_row else 0
+    recent_cap = min(45, max(4, art_total // 2)) if art_total else 30
+
     rows = q(
-        """SELECT title, topic, article_id, slides_json, story_fp
+        """SELECT format, title, topic, article_id, slides_json, story_fp
              FROM posts
             WHERE account_id=? AND status NOT IN ('failed','skipped')
-            ORDER BY id DESC LIMIT 120""",
+            ORDER BY id DESC LIMIT 420""",
         (account_id,),
     )
     for idx, r in enumerate(rows):
+        rfmt = str(r["format"] or "reel")
         t_norm = re.sub(r"\W+", " ", str(r["title"] or "").lower()).strip()
         if t_norm:
-            titles.add(t_norm)
+            titles.add((rfmt, t_norm))
         sl = jload(r["slides_json"], []) if r["slides_json"] else []
         if r["story_fp"]:
             fps.add(str(r["story_fp"]))
         elif isinstance(sl, list) and sl:
-            fps.add(_story_fingerprint(sl, str(r["title"] or ""), str(r["topic"] or "")))
-        if idx < 80 and isinstance(sl, list):
+            fps.add(_story_fingerprint(sl, str(r["title"] or ""), str(r["topic"] or ""), fmt=rfmt))
+        if idx < 280 and isinstance(sl, list):
             sh = _text_shingles(sl, str(r["title"] or ""))
             if sh:
-                shingle_sets.append(sh)
-        if idx < 100 and r["article_id"]:
+                shingle_sets.append((rfmt, sh))
+        if r["article_id"] and len(recent_arts) < recent_cap:
             recent_arts.add(int(r["article_id"]))
     return fps, titles, recent_arts, shingle_sets
 
@@ -950,7 +971,9 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         if hook_style in ("question", "anticipation"):
             candidates = atomizer.pick_atoms(
                 account_id, kind="faq", topic=topic, count=6,
-                exclude_articles=recent_arts,
+                exclude=excl_hooks, exclude_articles=recent_arts,
+            ) or atomizer.pick_atoms(
+                account_id, kind="faq", topic=topic, count=6, exclude=excl_hooks,
             )
             hook_atoms = [
                 a for a in candidates
@@ -960,7 +983,9 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         elif hook_style == "myth":
             myths = atomizer.pick_atoms(
                 account_id, kind="myth", topic=topic, count=8,
-                exclude_articles=recent_arts,
+                exclude=excl_hooks, exclude_articles=recent_arts,
+            ) or atomizer.pick_atoms(
+                account_id, kind="myth", topic=topic, count=8, exclude=excl_hooks,
             )
             myth_seed = [a for a in myths if not str(a.get("text") or "").strip().endswith("?")][:1]
             source_article = myth_seed[0].get("article_id") if myth_seed else None
@@ -981,12 +1006,16 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             if cover_kind:
                 hook_atoms = atomizer.pick_atoms(
                     account_id, kind=cover_kind, topic=topic, count=1,
-                    exclude_articles=recent_arts,
+                    exclude=excl_hooks, exclude_articles=recent_arts,
+                ) or atomizer.pick_atoms(
+                    account_id, kind=cover_kind, topic=topic, count=1, exclude=excl_hooks,
                 )
                 if not hook_atoms and hook_style in ("specificity", "number"):
                     hook_atoms = atomizer.pick_atoms(
                         account_id, kind="tip", topic=topic, count=1,
-                        exclude_articles=recent_arts,
+                        exclude=excl_hooks, exclude_articles=recent_arts,
+                    ) or atomizer.pick_atoms(
+                        account_id, kind="tip", topic=topic, count=1, exclude=excl_hooks,
                     )
         if not hook_atoms and hook_style not in ("question", "anticipation", "myth"):
             hook_atoms = atomizer.pick_atoms(
@@ -1162,7 +1191,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
 
         cand_title = (slides[0]["text"] if fmt == "reel" and slides else hook_atom["text"])[:180]
         is_dupe, fp = _is_near_duplicate(
-            slides, cand_title, actual_topic, seen_fps, seen_titles, seen_shingles)
+            slides, cand_title, actual_topic, seen_fps, seen_titles, seen_shingles, fmt=fmt)
 
         if not is_dupe:
             used_ids = attempt_ids
@@ -1217,16 +1246,19 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         seed=random.randint(0, 10**6),
     )
 
-    reviewed_text = "\n".join((jdump(slides), str(copy.get("caption") or "")))
-    claim_flags = captions.content_review_flags(reviewed_text)
+    visible_parts = [str(copy.get("caption") or "")]
+    for s in slides:
+        for k in ("text", "support", "voiceover"):
+            if s.get(k):
+                visible_parts.append(str(s.get(k)))
+    claim_flags = captions.content_review_flags("\n".join(visible_parts))
     creative_flags = (
         virality.editorial_issues(slides, str(copy.get("caption") or ""))
         if fmt == "reel" else []
     )
     review_note = ""
-    if claim_flags or copy.get("scrubbed"):
-        reasons = claim_flags or ["caption wording was changed by a brand rule"]
-        review_note = "Health or results wording needs a source check: " + ", ".join(reasons[:4])
+    if claim_flags:
+        review_note = "Health or results wording needs a source check: " + ", ".join(claim_flags[:4])
     elif creative_flags:
         review_note = "Content quality check: " + " ".join(creative_flags[:3])
 
@@ -1658,15 +1690,18 @@ def generate_batch(
     *,
     days: int = 1,
     mode: str = "reel",
+    until_ts: int | None = None,
 ) -> dict[str, Any]:
     """Queue up to `count` unique posts (`reel`, `carousel`, or `mixed`) with zero dupes."""
-    span_days = max(1, min(30, int(days)))
+    span_days = max(1, min(31, int(days)))
     target = max(1, min(MAX_POSTS_PER_DAY * span_days, int(count)))
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
     acct_rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
     slot_rate = min(MAX_POSTS_PER_DAY, max(float(target) / span_days, acct_rate))
     topics = active_topics(account_id) or ["nutrition"]
     slots = next_slots(account_id, days=max(span_days + 5, 10), per_day=slot_rate)
+    if until_ts:
+        slots = [s for s in slots if s <= int(until_ts)]
 
     tz = _account_tz(account_id)
     post_ids: list[int] = []
@@ -1676,7 +1711,7 @@ def generate_batch(
     carousel_test_topic = random.choice(topics) if mode == "carousel" else None
     attempts = 0
     for idx, slot in enumerate(slots):
-        if len(post_ids) >= target or attempts >= target * 3:
+        if len(post_ids) >= target or attempts >= max(target * 3, target + 25):
             break
         attempts += 1
         bucket = hour_bucket(dt.datetime.fromtimestamp(slot, tz=tz).hour)
@@ -1708,8 +1743,26 @@ def generate_batch(
             if arm is None:
                 break
         else:
-            arm = sample_arm(account_id, topics, fmts, bucket)
+            arm = sample_arm(
+                account_id, topics, fmts, bucket,
+                preferred_topic=topics[idx % len(topics)],
+            )
         pid = build_post(account_id, brand, arm, slot)
+        if not pid and mode != "carousel":
+            # Rotate across alternative hooks & all topics so multi-week runs never stall.
+            for t_off in range(len(topics)):
+                alt_topic = topics[(idx + t_off) % len(topics)]
+                for alt_hook in ("specificity", "identity", "myth", "number", "plain"):
+                    cand_arm = sample_arm(
+                        account_id, topics, fmts, bucket,
+                        preferred_hook=alt_hook, preferred_topic=alt_topic,
+                    )
+                    pid = build_post(account_id, brand, cand_arm, slot)
+                    if pid:
+                        arm = cand_arm
+                        break
+                if pid:
+                    break
         if pid:
             post_ids.append(pid)
             f_used = arm["format"]

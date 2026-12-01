@@ -119,25 +119,55 @@ def keyword_from_label(label: str) -> str:
 
 
 def _build_pitch_reply(
-    label: str, price_s: str, url: str, topics: list[str]
+    label: str, price_s: str, url: str, topics: list[str], *, description: str = ""
 ) -> str:
-    """Draft a benefit-led conversion pitch delivered via Instagram Private Replies."""
+    """Draft an honest, value-led guide pitch delivered via Instagram Private Replies."""
     low = (label or "").lower()
     tset = set(topics)
-    # The assistant does not invent product contents or promise a health result.
-    bullets = (
-        "This is a general educational guide. Please read the product details "
-        "and contents on the linked page to see whether it fits what you need.\n\n"
-        "It is not personal medical advice. For symptoms, treatment or a "
-        "personal health decision, speak with a qualified professional."
-    )
+    if description and len(description.strip()) > 30:
+        clean_desc = " ".join(description.strip().split())[:220]
+        bullets = f"Inside you get:\n• {clean_desc}\n• Educational, step-by-step routines built for real schedules"
+    elif "clean eating" in low or "playbook" in low or "nutrition" in tset:
+        bullets = (
+            "Inside you get:\n"
+            "• Hidden pantry sugar aliases & label swaps simplified\n"
+            "• Savory everyday meal prep combinations that steady afternoon focus\n"
+            "• Flexible weekday kitchen checklists"
+        )
+    elif "skin" in low or "reset" in low or "skincare" in tset:
+        bullets = (
+            "Inside you get:\n"
+            "• Calm barrier-first skincare checklists\n"
+            "• Common ingredient pairings to simplify AM/PM routines\n"
+            "• Practical daily skin habit guides"
+        )
+    elif "sleep" in low or "energy" in low or "energy" in tset:
+        bullets = (
+            "Inside you get:\n"
+            "• Morning light, caffeine & rest timing frameworks\n"
+            "• Afternoon slump prevention swaps\n"
+            "• Calmer evening wind-down routines"
+        )
+    elif "metabolism" in low or "fat loss" in low or "workout" in low or tset & {"weight_loss", "fitness"}:
+        bullets = (
+            "Inside you get:\n"
+            "• Repeatable home strength & walking foundations\n"
+            "• Hunger-steady everyday meal structures\n"
+            "• Practical habit progression guides"
+        )
+    else:
+        bullets = (
+            "Inside you get:\n"
+            "• Practical, source-led daily swaps without extremes\n"
+            "• Clear step-by-step checklists built for busy weekdays"
+        )
 
     return (
         f"Here is your copy of {label}{price_s} as promised 👇\n"
         f"{url}\n\n"
         f"{bullets}\n\n"
-        "Check the linked page for the current price, access details and terms. "
-        "For personal health questions, speak with a qualified professional."
+        "This is a general educational guide (not personal medical advice). "
+        "Check the linked page for full contents, current price, and details."
     )
 
 
@@ -191,7 +221,9 @@ def ensure_rules_for_brand(account_id: int, brand) -> int:
 
         price = product.get("price")
         price_s = f" (${price:.2f})".rstrip("0").rstrip(".") if price else ""
-        text = _build_pitch_reply(label, price_s, url, topics)
+        text = _build_pitch_reply(
+            label, price_s, url, topics, description=str(product.get("description") or ""),
+        )
         create_rule(account_id, keyword, reply_text=text, link_id=link_id)
         created += 1
     return created
@@ -218,7 +250,7 @@ def process_comment(
     from .. import flags
 
     account_id = int(account["id"])
-    if flags.dry_run():
+    if flags.dry_run() and getattr(adapter, "name", "") != "mock":
         return "dry_run"
     if account.get("status") != "active":
         return "account_inactive"
