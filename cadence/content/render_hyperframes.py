@@ -49,13 +49,13 @@ CREATIVE_ARCHETYPES = (
 
 _ARCH_FAMILY: dict[str, str] = {
     "story_cinema": "story_cinema",
-    "blueprint_editorial": "story_cinema",
-    "kinetic_hook": "story_cinema",
-    "checklist_card": "story_cinema",
-    "myth_vs_truth": "story_cinema",
-    "data_pulse": "story_cinema",
     "book_spotlight": "story_cinema",
+    "data_pulse": "story_cinema",
+    "kinetic_hook": "story_cinema",
+    "checklist_card": "paper_journal",
+    "blueprint_editorial": "paper_journal",
     "paper_journal": "paper_journal",
+    "myth_vs_truth": "split_story",
     "split_story": "split_story",
 }
 
@@ -89,25 +89,32 @@ def choose_archetype(
     prefer_gif_loop: bool = False,
     seed: int | None = None,
 ) -> str:
-    """Pick a storytelling visual archetype suited to the article & format."""
+    """Rotate genuinely distinct visual worlds (Dark Cinema, Cream Journal, Diptych Split)."""
     if prefer_gif_loop and len(slides) <= 3:
         return "book_spotlight" if any(s.get("type") == "cta" for s in slides) else "kinetic_hook"
 
     kinds = {str(s.get("label", "")).lower() for s in slides}
     stypes = {str(s.get("type", "")).lower() for s in slides}
 
-    if hook_style in ("myth", "contrast") or "myth" in kinds:
-        return "myth_vs_truth"
+    if hook_style in ("myth", "contrast", "false_belief", "pattern_break") or "myth" in kinds:
+        return "myth_vs_truth"  # -> split_story diptych
     if hook_style == "number" or "by the numbers" in kinds or any(
         re.search(r"\b\d+%|\b\d+\s?(?:days?|weeks?|mins?|hours?|pages?)", str(s.get("text", "")), re.I)
         for s in slides
     ):
         return "data_pulse"
-    if "cta" in stypes and any(s.get("product") for s in slides):
-        rng = random.Random(seed)
-        return rng.choice(("book_spotlight", "checklist_card", "blueprint_editorial"))
     if hook_style == "question":
         return "kinetic_hook"
+    if hook_style in ("specificity", "time_anchor"):
+        return "paper_journal"
+
+    # Spread remaining Reels cleanly across all 3 visual worlds (`story_cinema`, `paper_journal`, `split_story`)
+    pool = ("story_cinema", "paper_journal", "split_story", "book_spotlight", "blueprint_editorial")
+    if seed is not None:
+        return pool[int(seed) % len(pool)]
+    if "cta" in stypes and any(s.get("product") for s in slides):
+        rng = random.Random(seed)
+        return rng.choice(("book_spotlight", "checklist_card", "split_story"))
     if len(slides) >= 4:
         return "checklist_card"
     return "story_cinema"
@@ -167,6 +174,9 @@ def local_available() -> bool:
 _DANGLING_TAIL = frozenset({
     "a", "an", "and", "or", "but", "the", "to", "for", "of", "in", "on", "with",
     "when", "where", "while", "before", "after", "that", "which", "as", "by",
+    "if", "your", "my", "our", "their", "its", "his", "her", "this", "these",
+    "those", "is", "are", "was", "were", "can", "will", "could", "should",
+    "would", "from", "into", "about", "so", "than", "unless", "until", "because",
 })
 
 

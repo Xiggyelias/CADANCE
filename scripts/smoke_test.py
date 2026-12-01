@@ -1129,6 +1129,24 @@ check("Reel duration cap & voiceover pacing tightened for retention",
       hf_mod.MAX_REEL_S <= 18.0 and vo_mod.PAUSE_GAP_S <= 0.20 and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
       f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
 
+from cadence.content import story as story_mod   # noqa: E402
+_clipped = story_mod._short_clause("You do not need to force yourself to snack if your body does not ask", max_words=11)
+check("story clause trimmer never ends on dangling determiners like 'if your'",
+      not _clipped.lower().endswith(("if", "your", "the", "a", "my")),
+      _clipped)
+
+_families = {
+    hf_mod._ARCH_FAMILY.get(hf_mod.choose_archetype(
+        [{"type": "cover", "text": "x"}, {"type": "body", "text": "y"}, {"type": "cta", "text": "z"}],
+        hook_style=hs, topic="nutrition", seed=i,
+    ))
+    for i, hs in enumerate(("open_loop", "false_belief", "specificity", "time_anchor", "cost_reveal"))
+}
+check("HyperFrames rotates across all 3 visual worlds (cinema, journal, split)",
+      len(_families) >= 3, str(_families))
+check("whisper music bed stays <= 8% under voiceover",
+      audio_mod._duck(audio_mod.AudioChoice(audio_volume=100), has_voiceover=True).audio_volume <= 8)
+
 vir_pred = vir_mod.predict(
     [{"type": "cover", "text": "Your morning bowl secretly triggers a 3pm crash"},
      {"type": "body", "text": "Most glazed dressings pack 14g hidden sugar into 2 spoons."},

@@ -335,7 +335,7 @@ def _position_score(rank: int) -> float:
 W_VIRAL, W_PERFORMANCE, W_NOVELTY = 0.50, 0.32, 0.18
 
 
-def _topic_fit(row: dict[str, Any], topic: str) -> float:
+def _topic_fit(row: dict[str, Any], topic: str, *, has_voiceover: bool = False) -> float:
     """Measure how well a track's genre tags / title fit the Reel's topic."""
     hints = TOPIC_VIBE_HINTS.get(topic, TOPIC_VIBE_HINTS["general"])
     blob = " ".join((
@@ -346,13 +346,18 @@ def _topic_fit(row: dict[str, Any], topic: str) -> float:
     if not blob.strip():
         return 0.0
     hits = sum(1 for h in hints if h.replace(" ", "_") in blob or h in blob)
-    if hits:
-        return min(1.0, 0.45 + 0.25 * hits)
-    return 0.15 if topic.lower() in blob else 0.0
+    fit = min(1.0, 0.45 + 0.25 * hits) if hits else (0.15 if topic.lower() in blob else 0.0)
+    if has_voiceover and any(k in blob for k in ("instrumental", "beat", "lofi", "chill", "piano", "acoustic", "groove")):
+        fit = min(1.0, fit + 0.25)
+    return fit
 
 
 def score_track(
-    row: dict[str, Any], *, duration_s: float = 0.0, topic: str = "general"
+    row: dict[str, Any],
+    *,
+    duration_s: float = 0.0,
+    topic: str = "general",
+    has_voiceover: bool = False,
 ) -> float:
     """Score one cached track for use on the next Reel.
 
@@ -370,7 +375,7 @@ def score_track(
     )
 
     novelty = 1.0 / (1.0 + float(row.get("used_count") or 0))
-    fit = _topic_fit(row, topic)
+    fit = _topic_fit(row, topic, has_voiceover=has_voiceover)
 
     score = W_VIRAL * viral + W_PERFORMANCE * performance + W_NOVELTY * novelty + 0.16 * fit
 
@@ -388,7 +393,11 @@ def score_track(
 
 
 def pick_instagram_audio(
-    account_id: int, *, topic: str = "general", min_duration_s: float = 0.0
+    account_id: int,
+    *,
+    topic: str = "general",
+    min_duration_s: float = 0.0,
+    prefer_instrumental: bool = False,
 ) -> AudioChoice | None:
     """Choose a cached Instagram track, weighted toward what is actually viral."""
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
@@ -432,7 +441,15 @@ def pick_instagram_audio(
     if not rows:
         return None
 
-    best = max(rows, key=lambda r: score_track(r, duration_s=min_duration_s, topic=topic))
+    best = max(
+        rows,
+        key=lambda r: score_track(
+            r,
+            duration_s=min_duration_s,
+            topic=topic,
+            has_voiceover=prefer_instrumental,
+        ),
+    )
     return AudioChoice(
         source="ig_audio",
         audio_id=best["audio_id"],
@@ -729,16 +746,24 @@ def choose(
             refresh_trending(account, adapter)
         except Exception as exc:
             log_event(f"trending refresh skipped: {exc}", level="warn", scope="audio")
-        choice = pick_instagram_audio(account_id, topic=topic,
-                                      min_duration_s=duration_s)
+        choice = pick_instagram_audio(
+            account_id,
+            topic=topic,
+            min_duration_s=duration_s,
+            prefer_instrumental=has_voiceover,
+        )
         if choice is None:
             for q_term in (*MOOD_QUERIES.get(topic, ())[:2], "afrobeat", "amapiano", "noma"):
                 try:
                     search_viral_zone(account_id, adapter, query=q_term, audio_type="music", limit=8)
                 except Exception:
                     continue
-            choice = pick_instagram_audio(account_id, topic=topic,
-                                          min_duration_s=duration_s)
+            choice = pick_instagram_audio(
+                account_id,
+                topic=topic,
+                min_duration_s=duration_s,
+                prefer_instrumental=has_voiceover,
+            )
         if choice:
             return _duck(choice, has_voiceover)
 
@@ -750,11 +775,10 @@ def choose(
 
 
 def _duck(choice: AudioChoice, has_voiceover: bool) -> AudioChoice:
-    """Set the mix. With a voiceover baked into the video, the music has to sit
-    under it — around 20% is the usual broadcast convention for speech over
-    bed music."""
+    """Whisper-duck IG audio under AI speech (~6%) so Instagram boosts reach
+    via the trending track while the spoken message stays crystal clear."""
     if has_voiceover:
-        choice.audio_volume = min(choice.audio_volume, 22)
+        choice.audio_volume = min(choice.audio_volume, 6)
         choice.video_volume = 100
     return choice
 

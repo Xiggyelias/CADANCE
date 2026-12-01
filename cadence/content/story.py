@@ -172,6 +172,13 @@ _STORY_ARCS: dict[str, list[dict[str, Any]]] = {
 def _short_clause(raw: str, max_words: int = 11) -> str:
     t = re.sub(r"\s+", " ", (raw or "").replace("…", " ")).strip()
     t = _DANGLING_LEAD.sub("", t).strip()
+    # First cut cleanly at a sentence boundary if one exists inside budget
+    for end_sep in (". ", "? ", "! "):
+        if end_sep in t:
+            head = t.split(end_sep, 1)[0].strip()
+            if 4 <= len(head.split()) <= max_words + 2:
+                t = head
+                break
     if len(t.split()) > max_words:
         for sep in (", ", "; ", " — ", " - "):
             if sep in t:
@@ -184,8 +191,8 @@ def _short_clause(raw: str, max_words: int = 11) -> str:
     return out
 
 
-def _pick_concise(items: list[dict[str, Any]], fallback: str, max_words: int = 12) -> str:
-    """Pick the most self-contained vivid clause from extracted article atoms."""
+def _pick_concise(items: list[dict[str, Any]], fallback: str, max_words: int = 11) -> str:
+    """Pick the most self-contained vivid clause without chopping mid-phrase."""
     for item in items:
         raw = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
         if not raw:
@@ -194,7 +201,10 @@ def _pick_concise(items: list[dict[str, Any]], fallback: str, max_words: int = 1
         if 4 <= len(cleaned.split()) <= max_words:
             return re.sub(r"\bi\b", "I", cleaned).rstrip(".")
     if items:
-        return _short_clause(str(items[0].get("text") or fallback), max_words=max_words)
+        cand = _short_clause(str(items[0].get("text") or ""), max_words=max_words)
+        # Never ship a broken prepositional/determiner stub when complete fallback is cleaner
+        if len(cand.split()) >= 4 and not re.search(r"(?i)\b(if|your|my|the|a|an|to|for|with|and|or)\.?$", cand):
+            return cand
     return _short_clause(fallback, max_words=max_words)
 
 
@@ -271,30 +281,29 @@ def _story_beats_from_atoms(
     seed: int,
 ) -> tuple[str, str, str]:
     """Compose gripping illusion-led story beats grounded in real article atoms."""
-    trap_raw = _pick_concise(traps, arc["twist"], max_words=11)
-    tip_raw = _pick_concise(tips, arc["shift"], max_words=11)
+    trap_raw = _pick_concise(traps, arc["twist"], max_words=10)
+    tip_raw = _pick_concise(tips, arc["shift"], max_words=10)
+    trap_cap = (trap_raw[:1].upper() + trap_raw[1:]).rstrip(".")
+    tip_cap = (tip_raw[:1].upper() + tip_raw[1:]).rstrip(".")
 
     openers = (
-        f"You trust {clean_title.lower()} at first glance. [pause] Then one habit undoes all of it.",
-        f"Everyone repeats the same advice on {clean_title.lower()}. [pause] Almost no one sees what breaks.",
-        f"Following every rule by the book? [pause] Watch how {trap_raw.lower()} flips your result.",
-        f"Everything looks healthy from outside {clean_title.lower()}. [pause] Inside, a quiet trap steals your energy.",
-        f"Still waiting for {clean_title.lower()} to feel easier? [pause] One hidden detail causes the drag.",
-        f"Look closely at {clean_title.lower()}. [pause] What slows you down hides in plain sight.",
+        f"You trust {clean_title.lower()} at first glance. [pause] One small habit flips everything.",
+        f"Everyone repeats this advice on {clean_title.lower()}. [pause] Almost no one spots the catch.",
+        f"Everything looks healthy on the surface. [pause] Inside {clean_title.lower()}, progress quietly stalls.",
+        f"Still waiting for {clean_title.lower()} to stick? [pause] Here is what holds you back.",
+        f"Look closely at {clean_title.lower()}. [pause] The real block sits in plain sight.",
     )
     twists = (
-        f"On paper nothing seems wrong. [pause] Hours later, {trap_raw.lower()} drains the day flat.",
-        f"Here is the unseen crack. [pause] {trap_raw.capitalize()} spends discipline without moving the needle.",
-        f"Look one layer deeper. [pause] Every repeat of {trap_raw.lower()} resets progress to zero.",
-        f"Notice the real pattern. [pause] {trap_raw.capitalize()} hits hardest right when focus fades.",
-        f"It feels harmless in the moment. [pause] Hours later, {trap_raw.lower()} collects the bill.",
+        f"On paper nothing seems wrong. [pause] {trap_cap}.",
+        f"Here is the unseen crack. [pause] {trap_cap}.",
+        f"Notice what actually happens. [pause] {trap_cap}.",
+        f"It feels harmless at first. [pause] {trap_cap}.",
     )
     shifts = (
-        f"Skip the extremes. [pause] Swap in {tip_raw.lower()} and watch focus hold.",
-        f"Keep your plan light. [pause] Anchor {tip_raw.lower()} and let momentum return.",
-        f"Take the zero-friction route. [pause] Lead with {tip_raw.lower()} — no strict rules needed.",
-        f"Stop fighting your clock. [pause] Put {tip_raw.lower()} first once, and feel the lift.",
-        f"Relief starts small. [pause] Use {tip_raw.lower()} cleanly and carry steady energy.",
+        f"Skip the extremes. [pause] {tip_cap}.",
+        f"Take the lighter swap. [pause] {tip_cap}.",
+        f"Make one quiet change. [pause] {tip_cap}.",
+        f"Relief starts small. [pause] {tip_cap}.",
     )
     vo_m = openers[seed % len(openers)]
     vo_t = twists[(seed * 3 + 1) % len(twists)]
@@ -418,11 +427,10 @@ def craft_reel_story(
     cta_payoff = arc["payoff"]
     if kw_spoken:
         cta_variants = (
-            f"And that single shift is only where Chapter Two of {prod_label} begins. [pause] Comment {kw_spoken}, and I'll send you the exact pages.",
-            f"The fuller step-by-step map sits inside Chapter Two of {prod_label}. [pause] Drop {kw_spoken} below, and I'll send it straight to you.",
-            f"We laid out all these quiet swaps inside {prod_label}. [pause] Comment {kw_spoken} and check your DMs for the guide.",
-            f"Stop guessing piece by piece — Chapter Two of {prod_label} connects the whole rhythm. [pause] Reply {kw_spoken} and I'll send the link.",
-            f"Want the complete routine cleanly organized on one page? [pause] Comment {kw_spoken} for {prod_label} and I'll send it over.",
+            f"Want all swaps in one place? [pause] Comment {kw_spoken} — I'll send Chapter Two of {prod_label}.",
+            f"Every hidden swap is inside {prod_label}. [pause] Drop {kw_spoken} below and I'll send it.",
+            f"Ready for the full routine? [pause] Comment {kw_spoken} and check your DMs.",
+            f"Stop guessing step by step. [pause] Reply {kw_spoken} for Chapter Two of {prod_label}.",
         )
         payoff_variants = (
             arc["payoff"],
@@ -432,14 +440,14 @@ def craft_reel_story(
         )
         if topic == "nutrition" and not dyn_spec:
             vo_cta = (
-                f"That glaze uses fifty sneaky aliases across ordinary pantry jars. "
-                f"[pause] I exposed every hidden name and simple swap inside Chapter Two — comment {kw_spoken}, and I'll send the page."
+                f"Fifty sugar aliases hide in pantry jars. "
+                f"[pause] Comment {kw_spoken} — I'll send the Chapter Two checklist."
             )
         else:
             vo_cta = cta_variants[h_hash % len(cta_variants)]
             cta_payoff = payoff_variants[h_hash % len(payoff_variants)]
     else:
-        vo_cta = "See the rest of the swaps and full guide on Balance Body Blueprint via the link in bio."
+        vo_cta = "Grab the complete guide on Balance Body Blueprint via the link in bio."
 
     cover_slide: dict[str, Any] = {
         "type": "cover",

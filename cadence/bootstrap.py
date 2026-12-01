@@ -78,7 +78,7 @@ def ensure_from_env(*, run_sync: bool = False) -> dict[str, Any]:
         """INSERT INTO accounts(handle,display_name,adapter,ig_user_id,fb_page_id,
                token_enc,token_expires_at,status,autopilot,timezone,posts_per_day,
                use_trending_audio,trial_rate,brand_json,last_error,created_at)
-           VALUES(?,?,'graph',?,?,?,0,'active',1,?,?,1,0.0,?,'',?)""",
+           VALUES(?,?,'graph',?,?,?,0,'active',1,?,?,1,0.35,?,'',?)""",
         (handle, display, ig_id, page_id, encrypt(token), tz, ppd, jdump(brand.to_json()), ts),
     )
     acct = q1("SELECT * FROM accounts WHERE handle=?", (handle,))
@@ -103,8 +103,10 @@ def ensure_from_env(*, run_sync: bool = False) -> dict[str, Any]:
 
             from . import pipeline
 
+            pipeline.job_measure()
             pipeline.job_audio()
             pipeline.job_plan()
+            pipeline.job_render(limit=3)
             from . import mongo_sync
 
             mongo_sync.push_snapshot(reason="bootstrap", force=True)

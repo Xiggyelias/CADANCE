@@ -14,6 +14,7 @@ Memory discipline:
 """
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 import math
 import pathlib
 import random
@@ -451,6 +452,19 @@ def _layout_of(brand: Brand) -> str:
     return layout if layout in ("editorial", "centered", "framed") else "editorial"
 
 
+def _dark_photo_palette(pal: Palette) -> Palette:
+    """High-contrast editorial palette paired over dark-scrimmed photography."""
+    return _dc_replace(
+        pal,
+        bg=(12, 15, 20),
+        bg_alt=(22, 30, 38),
+        ink=(248, 247, 242),
+        ink_soft=(210, 219, 224),
+        accent=(111, 216, 168),
+        accent_ink=(8, 30, 22),
+    )
+
+
 def render_cover(
     text: str, brand: Brand, topic: str, *, size=FEED, kicker: str = "",
     subtitle: str = "", page: tuple[int, int] | None = None,
@@ -461,14 +475,22 @@ def render_cover(
                                subtitle=subtitle, page=page)
 
     pal = brand.palette_for(topic)
-    img = make_canvas(size, pal, "soft")
-    img = _with_scene_backdrop(img, topic, pal, strength=0.22)
+    photo_bg = scene_backdrop_image(
+        topic, size, index=0, total_slides=(page[1] if page else 4),
+        scrim=(10, 14, 18), scrim_alpha=0.52,
+    )
+    if photo_bg is not None:
+        img = photo_bg
+        draw_pal = _dark_photo_palette(pal)
+    else:
+        img = make_canvas(size, pal, "soft")
+        draw_pal = pal
     draw = ImageDraw.Draw(img)
     w, h = size
     framed = layout == "framed"
     margin = MARGIN + (34 if framed else 0)
     if framed:
-        frame_border(draw, size, pal)
+        frame_border(draw, size, draw_pal)
     inner = w - margin * 2
     top, height = _content_region(size)
     region = (top + 30, height - 60) if framed else (top, height)
@@ -480,7 +502,7 @@ def render_cover(
     head_budget = region[1] - kicker_h - gap_after_kicker - sub_budget - 40
 
     font, lines, lh = fit_text(
-        draw, text, (inner, head_budget), weight="bold", max_size=116, min_size=40
+        draw, text, (inner, head_budget), weight="bold", max_size=114, min_size=40
     )
     head_h = len(lines) * lh
 
@@ -498,23 +520,23 @@ def render_cover(
     group_h = kicker_h + gap_after_kicker + head_h + sub_h
 
     # ── draw ──
-    y = _block_origin(region, group_h)
+    y = _block_origin(region, group_h, bias=0.38 if photo_bg is not None else 0.42)
     if kicker:
-        _, ch = chip(draw, (margin, y), kicker.upper(), pal, filled=True, size=28)
+        _, ch = chip(draw, (margin, y), kicker.upper(), draw_pal, filled=True, size=28)
         y += ch + gap_after_kicker
     else:
-        accent_rule(draw, margin, y + 10, pal)
+        accent_rule(draw, margin, y + 10, draw_pal)
         y += kicker_h + gap_after_kicker - 26
 
-    y = draw_lines(draw, lines, margin, y, font, lh, pal.ink)
+    y = draw_lines(draw, lines, margin, y, font, lh, draw_pal.ink)
 
     if slines and sfont:
         y += 34
-        draw_lines(draw, slines, margin, y, sfont, slh, pal.ink_soft)
+        draw_lines(draw, slines, margin, y, sfont, slh, draw_pal.ink_soft)
 
     if page and page[1] > 1:
-        swipe_cue(draw, size, pal)
-    footer(draw, size, brand.handle, pal, page=page)
+        swipe_cue(draw, size, draw_pal)
+    footer(draw, size, brand.handle, draw_pal, page=page)
     return img
 
 
@@ -524,7 +546,24 @@ def render_body(
 ) -> Image.Image:
     layout = _layout_of(brand)
     pal = brand.palette_for(topic)
-    img = make_canvas(size, pal, "flat")
+    # Give interior Carousel cards visual contrast & depth (dark botanical alternating
+    # editorial cards or photo-tinted backdrop) so swiping feels magazine-grade.
+    use_dark_card = bool(index and index % 2 == 1)
+    if use_dark_card:
+        photo_bg = scene_backdrop_image(
+            topic, size, index=max(1, index), total_slides=(page[1] if page else 5),
+            scrim=(14, 18, 22), scrim_alpha=0.68,
+        )
+        if photo_bg is not None:
+            img = photo_bg
+            draw_pal = _dark_photo_palette(pal)
+        else:
+            img = make_canvas(size, pal, "flat")
+            draw_pal = pal
+    else:
+        img = make_canvas(size, pal, "soft")
+        img = _with_scene_backdrop(img, topic, pal, strength=0.18)
+        draw_pal = pal
     draw = ImageDraw.Draw(img)
     w, h = size
 
@@ -532,7 +571,7 @@ def render_body(
     centred = layout == "centered"
     margin = MARGIN + (34 if framed else 0)
     if framed:
-        frame_border(draw, size, pal)
+        frame_border(draw, size, draw_pal)
     inner = w - margin * 2
     top, height = _content_region(size)
     region = (top + 30, height - 60) if framed else (top, height)
@@ -548,7 +587,7 @@ def render_body(
     sup_budget = 230 if support else 0
     body_budget = region[1] - head_mark_h - gap - sup_budget - 40
     font, lines, lh = fit_text(
-        draw, text, (inner, body_budget), weight="bold", max_size=82, min_size=34
+        draw, text, (inner, body_budget), weight="bold", max_size=84, min_size=34
     )
     body_h = len(lines) * lh
 
@@ -571,32 +610,35 @@ def render_body(
 
     if index:
         bx = (w - 92) // 2 if centred else margin
-        index_badge(draw, (bx, y), index, pal)
+        index_badge(draw, (bx, y), index, draw_pal)
         y += head_mark_h + gap
     elif label:
         cw = text_size(draw, label.upper(), load_font(27, "semibold"))[0] + 52
         lx = (w - cw) // 2 if centred else margin
-        _, ch = chip(draw, (lx, y), label.upper(), pal, filled=False, size=27)
+        _, ch = chip(draw, (lx, y), label.upper(), draw_pal, filled=False, size=27)
         y += ch + gap
     else:
         rx = (w - 96) // 2 if centred else margin
-        accent_rule(draw, rx, y + 8, pal)
+        accent_rule(draw, rx, y + 8, draw_pal)
         y += head_mark_h + gap - 26
 
-    y = draw_lines(draw, lines, margin, y, font, lh, pal.ink,
+    if not centred:
+        draw.rounded_rectangle((margin - 24, y + 6, margin - 16, y + body_h - 6), radius=4, fill=draw_pal.accent)
+
+    y = draw_lines(draw, lines, margin, y, font, lh, draw_pal.ink,
                    align=align, max_w=inner)
 
     if slines and sfont:
         y += 34
         if centred:
-            draw.line(((w - 54) / 2, y, (w + 54) / 2, y), fill=pal.accent, width=4)
+            draw.line(((w - 54) / 2, y, (w + 54) / 2, y), fill=draw_pal.accent, width=4)
         else:
-            draw.line((margin, y, margin + 54, y), fill=pal.accent, width=4)
+            draw.line((margin, y, margin + 54, y), fill=draw_pal.accent, width=4)
         y += 28
-        draw_lines(draw, slines, margin, y, sfont, slh, pal.ink_soft,
+        draw_lines(draw, slines, margin, y, sfont, slh, draw_pal.ink_soft,
                    align=align, max_w=inner)
 
-    footer(draw, size, brand.handle, pal, page=page)
+    footer(draw, size, brand.handle, draw_pal, page=page)
     return img
 
 
@@ -757,11 +799,34 @@ def render_single(text: str, brand: Brand, topic: str, *, support: str = "",
 
 def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = "",
                        support: str = "") -> str:
+    pal = brand.palette_for(topic)
+    bg = scene_backdrop_image(topic, STORY, index=0, total_slides=4, scrim=(10, 14, 18), scrim_alpha=0.54)
+    if bg is None:
+        if keyword:
+            img = render_cta(brand, topic, size=STORY, headline=text, keyword=keyword)
+        else:
+            img = render_cover(text, brand, topic, size=STORY, subtitle=support)
+        return save(img, _out_path("story"))
+
+    draw = ImageDraw.Draw(bg)
+    w, h = STORY
+    margin = MARGIN
+    inner = w - margin * 2
+    draw_pal = _dark_photo_palette(pal)
+    kicker = (topic or "daily tip").replace("_", " ").upper()
+    _, ch = chip(draw, (margin, 250), kicker, draw_pal, filled=True, size=28)
+    y = 250 + ch + 44
+    font, lines, lh = fit_text(draw, text, (inner, 680), weight="bold", max_size=96, min_size=40)
+    y = draw_lines(draw, lines, margin, y, font, lh, draw_pal.ink)
+    if support:
+        y += 32
+        sfont, slines, slh = fit_text(draw, support, (inner, 260), weight="regular", max_size=38, min_size=24)
+        y = draw_lines(draw, slines[:3], margin, y, sfont, slh, draw_pal.ink_soft)
     if keyword:
-        img = render_cta(brand, topic, size=STORY, headline=text, keyword=keyword)
-    else:
-        img = render_cover(text, brand, topic, size=STORY, subtitle=support)
-    return save(img, _out_path("story"))
+        y += 48
+        chip(draw, (margin, min(y, h - 420)), f"COMMENT {keyword.upper()} ↓", draw_pal, filled=True, size=34)
+    footer(draw, STORY, brand.handle, draw_pal)
+    return save(bg, _out_path("story"))
 
 
 def render_reel_frames(

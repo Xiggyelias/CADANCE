@@ -118,6 +118,21 @@ def _startup() -> None:
 
     bootstrap.ensure_from_env()
     scheduler.start()
+
+    # Keep follower metrics & next upcoming Reel pre-rendered right away on startup
+    # without waiting up to 2h for the interval ticks.
+    def _warmup_tick() -> None:
+        try:
+            if q1("SELECT 1 FROM accounts WHERE status='active' LIMIT 1"):
+                if not q1("SELECT 1 FROM account_metrics LIMIT 1"):
+                    pipeline.job_measure()
+                pipeline.job_render(limit=2)
+        except Exception:
+            pass
+
+    import threading as _th
+    _th.Thread(target=_warmup_tick, daemon=True, name="cadence-startup-warmup").start()
+
     gaps = settings().is_production_ready()
     mode = "DRY RUN" if flags.dry_run() else "LIVE"
     log_event(f"Cadence started ({mode}); {len(gaps)} config gap(s)", scope="app")

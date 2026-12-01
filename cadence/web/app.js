@@ -1831,10 +1831,15 @@ const UI = {
             <div class="bv">Enforces &ge; 40m gap, max 4 publishes per 3h burst, overnight 23:00–05:59 blackout &amp; jittered minutes.</div>
           </div>
           <div class="beat" style="margin-bottom:12px">
-            <div class="bh">Audio &amp; Mix</div>
+            <div class="bh">Audio &amp; Mix ${p.archetype ? `<span class="tag idle" style="float:right;font-size:10px">${esc(p.archetype)}</span>` : ''}</div>
             <div class="bt">&#9834; ${esc(audioLine)}</div>
             ${vids.length && !audio.baked_music
-              ? `<div class="bv" style="margin-top:4px;color:var(--sage)">Synced preview music plays alongside voiceover in Screening Room (Instagram attaches the licensed IG track at publish).</div>
+              ? `<div class="bv" style="margin-top:4px;color:var(--sage)">Instagram attaches the licensed IG track at publish (${(audio.audio_volume || 6) <= 10 ? 'whisper 6% bed — zero speech overlap' : `${audio.audio_volume}% bed`}). Choose preview loudness:</div>
+                 <div style="display:flex;gap:6px;margin-top:6px">
+                   <button type="button" class="btn ghost sm" onclick="UI.setPreviewVol(0)">Mute IG (0%)</button>
+                   <button type="button" class="btn ghost sm" onclick="UI.setPreviewVol(0.08)">Whisper Bed (8%)</button>
+                   <button type="button" class="btn ghost sm" onclick="UI.setPreviewVol(0.22)">Groove (22%)</button>
+                 </div>
                  <audio id="sr-music" controls preload="auto" src="/api/posts/${p.id}/music-preview" style="width:100%;height:32px;margin-top:8px"></audio>`
               : (audio.preview_url ? `<audio controls preload="none" src="${esc(safeUrl(audio.preview_url))}" style="width:100%;height:32px;margin-top:8px"></audio>` : '')}
           </div>
@@ -1851,12 +1856,15 @@ const UI = {
     const v = $('#sr-video');
     const m = $('#sr-music');
     if (!v || !m) return;
-    const targetVol = Math.max(0.22, Math.min(0.85, ((Number(audioCfg?.audio_volume) || 22) / 100) + 0.14));
+    const rawVol = Number(audioCfg?.audio_volume ?? 6);
+    const targetVol = rawVol <= 12
+      ? Math.max(0.05, Math.min(0.14, (rawVol / 100) + 0.02))
+      : Math.max(0.08, Math.min(0.65, (rawVol / 100) + 0.04));
     m.volume = targetVol;
     m.loop = true;
     let lastT = 0;
     const startSync = () => {
-      m.volume = targetVol;
+      if (m.dataset.userMuted === '1') return;
       m.muted = v.muted;
       if (Math.abs((m.currentTime || 0) - (v.currentTime || 0)) > 0.35 && m.duration) {
         try { m.currentTime = v.currentTime % m.duration; } catch {}
@@ -1878,6 +1886,22 @@ const UI = {
       lastT = v.currentTime;
     });
     if (!v.paused) startSync();
+  },
+
+  setPreviewVol(vol) {
+    const m = $('#sr-music');
+    if (!m) return;
+    if (vol <= 0) {
+      m.dataset.userMuted = '1';
+      m.volume = 0;
+      m.pause();
+      toast('IG music muted for speech focus');
+    } else {
+      m.dataset.userMuted = '0';
+      m.volume = vol;
+      if (!$('#sr-video')?.paused) m.play().catch(() => {});
+      toast(`Preview bed set to ${Math.round(vol * 100)}%`);
+    }
   },
 
   editPost(id) {

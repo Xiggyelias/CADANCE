@@ -34,7 +34,7 @@ from .instagram.base import AuthError, MediaSpec, PublishError
 from .instagram.ratelimit import check, note_failure, record
 from .memory import headroom_ok, reclaim
 
-RENDER_LEAD_S = 4 * 3600       # render well ahead to sustain 10-15 Reels/day
+RENDER_LEAD_S = 36 * 3600      # pre-render upcoming 36h so studio filmstrip stays ready
 MAX_PUBLISH_ATTEMPTS = 4
 
 
@@ -103,6 +103,12 @@ def job_plan() -> dict[str, Any]:
         except Exception as exc:
             log_event(f"planning failed for @{account['handle']}: {exc}",
                       level="error", scope="pipeline")
+    if report["planned"] > 0:
+        import threading
+
+        threading.Thread(
+            target=job_render, kwargs={"limit": 2}, daemon=True, name="cadence-prerender"
+        ).start()
     return report
 
 
@@ -148,7 +154,7 @@ def render_post(post_id: int) -> bool:
             estimated = sum(render_video.plan_durations(texts)) + render_video.LOOP_TAIL_S
             hook_style = post["hook_style"] or "plain"
             archetype = (post["archetype"] or "").strip() or render_hyperframes.choose_archetype(
-                slides, hook_style=hook_style, topic=topic,
+                slides, hook_style=hook_style, topic=topic, seed=post_id,
             )
 
             # Synthesize compelling neural AI voiceover beats first when enabled so
@@ -211,9 +217,8 @@ def render_post(post_id: int) -> bool:
                     )
                     if use_preview_bed and bed_path:
                         choice.baked_music = True
-                    # `audio_volume` stores 1..100 IG API mix level; map ducked preview
-                    # gain smoothly above normalized -15 LUFS bed so beat breathes under speech.
-                    bed_gain = max(0.28, min(0.42, choice.audio_volume / 100.0 + 0.14))
+                    # Keep preview bed whisper-soft under spoken narration (~8-12%)
+                    bed_gain = max(0.08, min(0.14, choice.audio_volume / 100.0 + 0.04))
                     return render_video.mix_voiceover_and_music(
                         mp4_path,
                         vo_plan.audio_path,
@@ -390,7 +395,9 @@ def job_render(limit: int = 4) -> dict[str, Any]:
     rows = q(
         """SELECT id FROM posts
             WHERE status IN ('planned') AND scheduled_at <= ?
-            ORDER BY scheduled_at ASC LIMIT ?""",
+            ORDER BY CASE WHEN format='reel' THEN 0 WHEN format='carousel' THEN 1 ELSE 2 END ASC,
+                     scheduled_at ASC
+            LIMIT ?""",
         (now() + RENDER_LEAD_S, limit),
     )
     count = 0
@@ -497,7 +504,55 @@ def publish_post(post_id: int) -> bool:
     )
     log_event(f"published post {post_id} → {result.permalink or result.media_id}",
               scope="pipeline", account_id=account_id)
+    if post["format"] == "reel" and (bool(account["autopilot"]) or flags.autopilot()):
+        _queue_reel_story_teaser(dict(account), dict(post))
     return True
+
+
+def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any]) -> None:
+    """Schedule a companion 9:16 Instagram Story 45m after a Reel goes live."""
+    try:
+        account_id = int(account["id"])
+        if not effective_capabilities(account).get("publish_story"):
+            return
+        recent = q1(
+            """SELECT 1 FROM posts
+                WHERE account_id=? AND format='story'
+                  AND status IN ('planned','approved','publishing','published')
+                  AND (published_at > ? OR scheduled_at > ?)
+                LIMIT 1""",
+            (account_id, now() - 8 * 3600, now() - 2 * 3600),
+        )
+        if recent:
+            return
+        brand = brand_for(account)
+        topic = str(reel_post.get("topic") or "general")
+        kw = str(reel_post.get("cta_keyword") or "").strip()
+        headline = str(reel_post.get("title") or "New Reel just dropped").strip()[:110]
+        support = "Watch the new Reel on the profile."
+        frame = render_image.render_story_frame(
+            headline, brand, topic, keyword=kw, support=support,
+        )
+        ex(
+            """INSERT INTO posts(account_id,article_id,format,topic,hook_style,title,
+                   caption,slides_json,media_json,cta_keyword,status,scheduled_at,created_at)
+               VALUES(?,?,'story',?,'story_teaser',?,?,?,?,?,'approved',?,?)""",
+            (
+                account_id,
+                reel_post.get("article_id"),
+                topic,
+                f"Story: {headline}"[:180],
+                "",
+                jdump([{"type": "cover", "text": headline, "support": support, "keyword": kw}]),
+                jdump([frame]),
+                kw,
+                now() + 2700,
+                now(),
+            ),
+        )
+        log_event(f"queued companion IG Story teaser for reel {reel_post['id']}", scope="pipeline", account_id=account_id)
+    except Exception as exc:
+        log_event(f"story teaser skipped: {exc}", level="warn", scope="pipeline")
 
 
 def job_publish(limit: int = 2) -> dict[str, Any]:

@@ -194,15 +194,27 @@ def current_format_mix(account_id: int, lookback: int = 24) -> dict[str, float]:
 
 
 def _effective_format_bands(account_id: int) -> dict[str, tuple[float, float]]:
-    """Prioritize Reels heavily when high-volume cadence (8+ posts/day) is set."""
+    """Prioritize Reels heavily for cold non-follower discovery & follower growth."""
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
     rate = float(acct["posts_per_day"] if acct else 1.5)
+    m = q1(
+        "SELECT followers FROM account_metrics WHERE account_id=? ORDER BY captured_at DESC LIMIT 1",
+        (account_id,),
+    )
+    followers = int(m["followers"] or 0) if m else 0
     if rate >= 8.0:
         return {
-            "reel": (0.80, 0.96),
-            "carousel": (0.04, 0.16),
-            "image": (0.0, 0.06),
-            "story": (0.0, 0.04),
+            "reel": (0.80, 0.94),
+            "carousel": (0.04, 0.14),
+            "story": (0.04, 0.10),
+            "image": (0.0, 0.04),
+        }
+    if followers < 10000 or rate >= 3.5:
+        return {
+            "reel": (0.62, 0.82),
+            "carousel": (0.12, 0.24),
+            "story": (0.06, 0.14),
+            "image": (0.0, 0.05),
         }
     return FORMAT_BANDS
 
@@ -230,14 +242,14 @@ def allowed_formats(account_id: int, *, has_video: bool = True) -> list[str]:
         return ["carousel"]
 
     starved = [
-        (bands[f][0] - mix.get(f, 0.0), f)
+        (bands[f][0] - mix.get(f, 0.0), 1 if f == "reel" else 0, f)
         for f in under_cap
         if mix.get(f, 0.0) < bands[f][0]
     ]
     if starved:
         starved.sort(reverse=True)
-        # Top two, so the bandit keeps some say without derailing the shape.
-        return [f for _deficit, f in starved[:2]]
+        # Prioritize Reels first during cold growth; only mix a single alternate when deficit ties.
+        return [f for _deficit, _prio, f in starved[:2]]
     return under_cap
 
 
@@ -246,6 +258,7 @@ def sample_arm(
 ) -> dict[str, Any]:
     """Thompson sampling: draw from each arm's posterior, take the best draw."""
     best: tuple[float, dict[str, Any]] | None = None
+    # Subtle cold-start lift (+0.08) for Reels when posterior uncertainty is still uniform
     for topic in topics:
         for fmt in formats:
             for hook in HOOK_STYLES:
@@ -253,7 +266,8 @@ def sample_arm(
                 row = q1("SELECT * FROM arms WHERE id=?", (arm_id,))
                 if not row:
                     continue
-                draw = random.betavariate(max(0.05, row["alpha"]), max(0.05, row["beta"]))
+                boost = 0.08 if (fmt == "reel" and int(row["trials"] or 0) < 3) else 0.0
+                draw = random.betavariate(max(0.05, row["alpha"]), max(0.05, row["beta"])) + boost
                 if best is None or draw > best[0]:
                     best = (draw, dict(row))
     if best is None:
@@ -807,7 +821,10 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             # gate, we keep the headline rather than ship something bent.
             cover_text = hook_atom["text"]
             cover_support = _clip(hook_atom.get("support", ""), 160)
-            if hook_style in psych_hooks.styles():
+            kicker_label = actual_topic.replace("_", " ")
+            if series:
+                kicker_label = f"{series['name']} · part {series['episode']}/{series['episodes']}"
+            elif hook_style in psych_hooks.styles() and hook_style not in ("serial", "anticipation", "stakes"):
                 built = psych_hooks.build(
                     hook_style, topic=actual_topic,
                     subject=hook_atom["text"], n_points=max(2, len(body_atoms)),
@@ -820,7 +837,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             slides = [{
                 "type": "cover",
                 "text": cover_text,
-                "kicker": actual_topic.replace("_", " "),
+                "kicker": kicker_label,
                 "support": cover_support,
             }]
             for i, atom in enumerate(body_atoms, start=1):
@@ -1105,22 +1122,31 @@ def _apply_psych_hook(slides: list[dict[str, Any]], hook_style: str,
                       topic: str, n_points: int,
                       avoid: set[str] | None = None,
                       series: dict[str, Any] | None = None) -> None:
-    """Swap a reel's cover line for a psychologically-built one, in place.
+    """Keep the concrete article hook headline crisp while annotating series episodes.
 
-    The line the story writer produced is not discarded — it moves to the
-    support line, so the hook earns the stop and the original still states
-    what the post is about. Left untouched when the style is structural, when
-    the builder declines, or when the result would not survive the gate.
+    Replaces vague boilerplate templates ('The 3pm Fix, part 2. Start here...')
+    from burying real story hooks: series episode numbering belongs in the
+    kicker/chapter badge & caption, keeping the cover headline specific.
     """
-    if not slides or hook_style not in psych_hooks.styles():
+    if not slides:
         return
     cover = slides[0]
     if cover.get("type") != "cover":
         return
 
+    if series:
+        label = str(cover.get("chapter") or cover.get("kicker") or "SERIES").strip()
+        ep_tag = f"{series['name']} · {series['episode']}/{series['episodes']}"
+        cover["chapter"] = ep_tag.upper()
+        cover["kicker"] = ep_tag.upper()
+        return
+
+    if hook_style not in psych_hooks.styles() or hook_style in ("serial", "anticipation", "stakes"):
+        return
+
     built = psych_hooks.build(
         hook_style, topic=topic, subject=str(cover.get("text") or ""),
-        n_points=max(2, n_points), avoid=avoid, series=series,
+        n_points=max(2, n_points), avoid=avoid, series=None,
     )
     if not built or not psych_hooks.first_frame_ok(built)[0]:
         return
@@ -1128,8 +1154,7 @@ def _apply_psych_hook(slides: list[dict[str, Any]], hook_style: str,
     original = str(cover.get("text") or "").strip()
     cover["text"] = built
     if original and original.lower() != built.lower():
-        existing = str(cover.get("support") or "").strip()
-        cover["support"] = _clip(original if not existing else original, 160)
+        cover["support"] = _clip(original, 160)
 
 
 def _clip(text: str, limit: int) -> str:
