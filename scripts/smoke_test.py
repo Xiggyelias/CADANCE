@@ -1180,9 +1180,51 @@ check("continuous Reel scripts pass editorial quality gates cleanly",
 
 from cadence import bootstrap as boot_mod, pipeline as pipe_mod   # noqa: E402
 from cadence.content import render_video as _rv_test  # noqa: E402
+from cadence.instagram.base import MediaSpec as _MS_test, PublishError as _PE_test  # noqa: E402
+from cadence.instagram.graph import GraphAdapter as _GA_test  # noqa: E402
 _cl_src = __import__("inspect").getsource(_rv_test.close_loop)
 check("close_loop uses dual demuxer inputs (no split=2 RAM blowup)",
       "-t" in _cl_src and "split=2" not in _cl_src)
+
+if _rv_test.ffmpeg_available():
+    _cl_mp4 = _tmp / "cl_sample.mp4"
+    __import__("subprocess").run(
+        [
+            settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=navy:s=240x426:r=24:d=3.0",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=3.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(_cl_mp4),
+        ],
+        check=True,
+    )
+    _cl_out = _rv_test.close_loop(str(_cl_mp4), tail_s=0.4)
+    _cl_probe = _rv_test.probe(_cl_out)
+    check("close_loop alpha-overlay produces valid MP4 with matching duration",
+          pathlib.Path(_cl_out).exists() and _cl_probe.get("duration_s", 0.0) >= 2.8,
+          str(_cl_probe))
+
+class _FakeTrialGraph(_GA_test):
+    def __init__(self):
+        super().__init__("1784140000", "tok_test")
+        self.calls: list[dict] = []
+    def _container_reel(self, spec):
+        self.calls.append({"trial": spec.trial, "share": spec.share_to_feed})
+        if spec.trial:
+            raise _PE_test("Graph error 10/2207081: below threshold", retryable=False, code="trial_not_eligible")
+        return "cont_123"
+    def _await_container(self, cid):
+        return None
+    def post(self, path, **params):
+        return {"id": "ig_999"}
+    def get(self, path, **params):
+        return {"permalink": "https://instagram.com/reel/test"}
+
+_ftg = _FakeTrialGraph()
+_ftg_res = _ftg.publish(_MS_test(format="reel", files=["x.mp4"], caption="hi", trial=True))
+check("GraphAdapter falls back from 10/2207081 trial block to regular reel",
+      _ftg_res.media_id == "ig_999" and len(_ftg.calls) == 2 and _ftg.calls[0]["trial"] and not _ftg.calls[1]["trial"],
+      str(_ftg.calls))
 
 # Companion Story teaser still schedules even with >2 Reels in queue
 _old_ppd = float((q1("SELECT posts_per_day FROM accounts WHERE id=1") or {"posts_per_day": 1.5})["posts_per_day"] or 1.5)

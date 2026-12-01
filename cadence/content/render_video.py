@@ -193,23 +193,22 @@ def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
         return mp4_path
 
     tail = min(tail_s, duration * 0.18)
-    offset = max(0.05, duration - tail - 0.03)
-    fps_expr, tb_den = _probe_video_fps(str(src))
+    offset = max(0.05, duration - tail - 0.02)
     out = src.with_name(src.stem + "_loop.mp4")
 
+    fc = (
+        f"[0:v]setpts=PTS-STARTPTS,format=yuv420p[main];"
+        f"[1:v]trim=0:{tail:.3f},setpts=PTS-STARTPTS,format=yuva420p,"
+        f"fade=t=in:st=0:d={tail:.3f}:alpha=1,setpts=PTS+{offset:.3f}/TB[head];"
+        f"[main][head]overlay=shortest=0:eof_action=pass,format=yuv420p[v]"
+    )
     cmd = [
         settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(src),
         "-t", f"{tail + 0.15:.3f}", "-i", str(src),
-        "-filter_complex",
-        f"[0:v]fps={fps_expr},setsar=1,settb=1/{tb_den},format=yuv420p[main];"
-        f"[1:v]trim=0:{tail:.3f},fps={fps_expr},setsar=1,"
-        f"setpts=PTS-STARTPTS,settb=1/{tb_den},format=yuv420p[head];"
-        f"[main][head]xfade=transition=fade:duration={tail:.3f}"
-        f":offset={offset:.3f}[v]",
+        "-filter_complex", fc,
         "-map", "[v]", "-map", "0:a?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
-        "-x264-params", "rc-lookahead=10",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-max_muxing_queue_size", "1024",
         "-c:a", "copy", "-threads", str(max(1, settings().ffmpeg_threads)),
@@ -224,7 +223,8 @@ def close_loop(mp4_path: str, *, tail_s: float = LOOP_TAIL_S,
         return mp4_path
 
     if proc.returncode != 0 or not out.exists() or out.stat().st_size < 1000:
-        err_tail = ((proc.stderr or "").strip().splitlines() or ["no stderr"])[-1][:180]
+        err_lines = (proc.stderr or "").strip().splitlines()
+        err_tail = (" | ".join(err_lines[:3]) if err_lines else "no stderr")[:220]
         out.unlink(missing_ok=True)
         log_event(
             f"loop close failed (rc={proc.returncode}: {err_tail}); keeping the hard-cut Reel",

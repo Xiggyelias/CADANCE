@@ -696,6 +696,11 @@ def publish_post(post_id: int) -> bool:
             elif not (not flags.dry_run() and choice.baked_music):
                 attach_audio_id = choice.audio_id
 
+        latest_m = q1(
+            "SELECT followers FROM account_metrics WHERE account_id=? ORDER BY captured_at DESC LIMIT 1",
+            (account_id,),
+        )
+        known_followers = int((latest_m or {}).get("followers") or 0)
         spec = MediaSpec(
             format=post["format"],
             files=media,
@@ -706,7 +711,11 @@ def publish_post(post_id: int) -> bool:
             audio_id=attach_audio_id,
             audio_volume=choice.audio_volume,
             video_volume=choice.video_volume,
-            trial=bool(post["is_trial"]) and caps.get("trial_reels", False),
+            trial=(
+                bool(post["is_trial"])
+                and caps.get("trial_reels", False)
+                and known_followers >= 1000
+            ),
             # Cadence draws every frame itself, so this is simply true.
             is_ai_generated=True,
         )

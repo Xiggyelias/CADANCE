@@ -22,6 +22,7 @@ Figures that matter, verified against Meta's docs as of Nov 2026:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 import time
@@ -87,6 +88,7 @@ class GraphAdapter(Adapter):
             msg = err.get("message", "unknown Graph error")
             code = err.get("code")
             sub = err.get("error_subcode")
+            err_user = err.get("error_user_msg") or ""
             # 190 = token problem; 10/200-299 = permission problem. Not retryable.
             if code == 190 or code in (102, 463, 467):
                 raise AuthError(f"Instagram token rejected: {msg}")
@@ -94,6 +96,11 @@ class GraphAdapter(Adapter):
                 raise PublishError(f"Rate limited by Meta: {msg}", retryable=True, code="ratelimit")
             if code in (1, 2) or r.status_code >= 500:
                 raise PublishError(f"Transient Graph error: {msg}", retryable=True)
+            if code == 10 and (sub == 2207081 or "trial" in err_user.lower()):
+                raise PublishError(
+                    f"Graph error {code}/{sub}: {err_user or msg}",
+                    retryable=False, code="trial_not_eligible",
+                )
             raise PublishError(f"Graph error {code}/{sub}: {msg}", retryable=False, code=str(code))
 
         return payload
@@ -176,7 +183,17 @@ class GraphAdapter(Adapter):
 
         fmt = spec.format
         if fmt == "reel":
-            container = self._container_reel(spec)
+            try:
+                container = self._container_reel(spec)
+            except PublishError as exc:
+                if spec.trial and exc.code == "trial_not_eligible":
+                    log_event(
+                        "trial reel not eligible on this account; retrying as regular feed reel",
+                        level="warn", scope="graph",
+                    )
+                    container = self._container_reel(replace(spec, trial=False, share_to_feed=True))
+                else:
+                    raise
         elif fmt == "carousel":
             container = self._container_carousel(spec)
         elif fmt == "story":
