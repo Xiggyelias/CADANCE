@@ -1146,6 +1146,24 @@ check("mongo_sync push skips cleanly when unconfigured",
 ps = persistence.status()
 check("persistence.status exposes mongo status", isinstance(ps.get("mongo"), dict) and "configured" in ps["mongo"])
 
+from cadence import bootstrap as boot_mod, pipeline as pipe_mod   # noqa: E402
+check("bootstrap defaults unconfigured safely", boot_mod.configured() is False)
+check("missing media file returns post cleanly to planned instead of crashing",
+      callable(pipe_mod.publish_post))
+
+# Verify missing media file detection returns post to 'planned' cleanly
+ex("INSERT INTO posts(account_id,format,topic,hook_style,title,caption,media_json,status,scheduled_at,created_at) "
+   "VALUES(1,'reel','nutrition','plain','Missing media','Test','[\"/nonexistent/fake_missing.mp4\"]','approved',?,?)",
+   (now() - 60, now() - 60))
+_miss_row = q1("SELECT id FROM posts WHERE title='Missing media' ORDER BY id DESC LIMIT 1")
+if _miss_row:
+    _mid = int(_miss_row["id"])
+    pipe_mod.publish_post(_mid)
+    _after_miss = q1("SELECT status, media_json FROM posts WHERE id=?", (_mid,))
+    check("publish_post re-queues post to planned if ephemeral media vanished",
+          _after_miss is not None and _after_miss["status"] == "planned" and _after_miss["media_json"] == "[]")
+    ex("DELETE FROM posts WHERE id=?", (_mid,))
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

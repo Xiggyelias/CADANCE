@@ -26,7 +26,21 @@ class Settings(BaseSettings):
     secret_key: str = Field("", alias="CADENCE_SECRET_KEY")
     db_path: str = Field("./data/cadence.db", alias="CADENCE_DB_PATH")
     media_dir: str = Field("./data/media", alias="CADENCE_MEDIA_DIR")
-    mongo_url: str = Field("", validation_alias=AliasChoices("CADENCE_MONGO_URL", "MONGO_URL"))
+    mongo_url: str = Field(
+        "",
+        validation_alias=AliasChoices(
+            "CADENCE_MONGO_URL", "MONGO_URL", "MONGODB_URL", "MONGODB_URI",
+            "CADENCE_MONGODB_URL", "MONGO_URI",
+        ),
+    )
+    bootstrap_handle: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_HANDLE", "CADENCE_IG_HANDLE"))
+    bootstrap_display_name: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_NAME", "CADENCE_BRAND_NAME"))
+    bootstrap_blog_url: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_BLOG", "CADENCE_BLOG_URL"))
+    bootstrap_ig_user_id: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_IG_ID", "IG_USER_ID"))
+    bootstrap_fb_page_id: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PAGE_ID", "FB_PAGE_ID"))
+    bootstrap_token: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_TOKEN", "META_ACCESS_TOKEN"))
+    bootstrap_timezone: str = Field("UTC", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_TZ", "CADENCE_TIMEZONE"))
+    bootstrap_posts_per_day: float = Field(4.0, validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PPD", "CADENCE_POSTS_PER_DAY"))
     host: str = Field("127.0.0.1", alias="CADENCE_HOST")
     port: int = Field(8080, alias="CADENCE_PORT")
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")

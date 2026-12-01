@@ -15,6 +15,7 @@ Stage order and timing:
 """
 from __future__ import annotations
 
+import pathlib
 import time
 import traceback
 from typing import Any
@@ -417,8 +418,9 @@ def publish_post(post_id: int) -> bool:
         return False
 
     media = jload(post["media_json"], [])
-    if not media:
-        _fail(post_id, "no rendered media", retryable=True, retry_status="planned")
+    if not media or any(not pathlib.Path(str(m)).exists() for m in media):
+        ex("UPDATE posts SET status='planned', media_json='[]', gif_path='', error='' WHERE id=?", (post_id,))
+        log_event(f"media missing on disk for post {post_id}; queued for re-render", level="warn", scope="pipeline", post_id=post_id)
         return False
 
     ex("UPDATE posts SET status='publishing' WHERE id=?", (post_id,))

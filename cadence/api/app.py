@@ -114,6 +114,9 @@ def _startup() -> None:
             level="warn", scope="persistence",
         )
 
+    from .. import bootstrap
+
+    bootstrap.ensure_from_env()
     scheduler.start()
     gaps = settings().is_production_ready()
     mode = "DRY RUN" if flags.dry_run() else "LIVE"

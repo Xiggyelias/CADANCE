@@ -195,6 +195,32 @@ def _install_sqlite_from_stream(raw_gz_stream, label: str) -> bool:
         for suffix in ("-wal", "-shm"):
             Path(str(target) + suffix).unlink(missing_ok=True)
         staging.replace(target)
+
+        # If the database was restored onto an ephemeral / fresh disk where
+        # previous MP4/slide renders are absent, return those posts to 'planned'
+        # so the scheduler cleanly re-renders them before publish.
+        reopen = sqlite3.connect(target)
+        try:
+            import json as _json
+            rows = reopen.execute(
+                "SELECT id, media_json FROM posts WHERE status IN ('ready','awaiting_approval','approved','rendering','publishing')"
+            ).fetchall()
+            reset_ids = []
+            for pid, mj in rows:
+                try:
+                    files = _json.loads(mj or "[]")
+                except Exception:
+                    files = []
+                if not files or any(not Path(str(f)).exists() for f in files):
+                    reset_ids.append(int(pid))
+            if reset_ids:
+                reopen.executemany(
+                    "UPDATE posts SET status='planned', media_json='[]', gif_path='' WHERE id=?",
+                    [(pid,) for pid in reset_ids],
+                )
+                reopen.commit()
+        finally:
+            reopen.close()
     except Exception as exc:
         staging.unlink(missing_ok=True)
         log_event(f"restore from {label} failed: {exc}",
