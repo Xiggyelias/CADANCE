@@ -234,7 +234,8 @@ def scene_backdrop_image(
 
 
 def _with_scene_backdrop(
-    img: Image.Image, topic: str, pal: Palette, strength: float = 0.22
+    img: Image.Image, topic: str, pal: Palette, strength: float = 0.22,
+    visual_seed: int | str = 0,
 ) -> Image.Image:
     """Subtly blend the topic's editorial studio photo into cover/CTA canvases.
 
@@ -242,9 +243,17 @@ def _with_scene_backdrop(
     while grounding Carousels and Stories in the same visual world as Reels.
     """
     try:
-        from .anim_worlds import SCENE_PHOTOS
+        from .anim_worlds import SCENE_PHOTOS, _TOPIC_POOL
 
-        fname = (SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"])[0]
+        pool = [
+            fn for fn in (_TOPIC_POOL.get(topic) or [])
+            if (settings().assets_path / "scenes" / fn).exists()
+        ]
+        if pool:
+            idx = random.Random(str(visual_seed or topic)).randrange(len(pool))
+            fname = pool[idx]
+        else:
+            fname = (SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"])[0]
         photo_p = settings().assets_path / "scenes" / fname
         if not photo_p.exists():
             return img

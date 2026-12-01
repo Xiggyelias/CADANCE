@@ -307,14 +307,12 @@ def compose_llm(
     if not llm.available():
         return None
 
-    offer = ""
-    if cta_keyword:
-        offer = f'Ask the reader to comment the exact word "{cta_keyword}".'
-    elif product:
-        offer = (
-            f"Point to the bio link for: {product.get('label','the guide')}"
-            + (f" (${product.get('price')})" if product.get("price") else "")
-        )
+    handle = str(getattr(brand, "handle", "") or "").strip().lstrip("@")
+    follow_line = (
+        f" Follow @{handle} for more simple, source-based stories."
+        if handle else " Follow for more simple, source-based stories."
+    )
+    offer = "Read the full article and find the guides through the link in the profile."
 
     prompt = f"""Write one Instagram caption.
 
@@ -331,7 +329,7 @@ Rules:
   line visible before "more". Preserve the exact post headline as the first
   caption line; do not replace it with a generic teaser.
 - Then 2-4 very short lines delivering the payoff. Do not just restate the slides.
-- End with exactly one useful next step: {offer or 'read the full source from the link in bio'}.
+- End with exactly one useful next step: {offer}
 - Keep claims within the supplied points. If support is unclear, use neutral
   wording and let the source review rule hold it for a person.
 - Do not add urgency, a share request, an invented statistic, or a promised result.
@@ -347,7 +345,7 @@ Return JSON: {{"hook": "...", "body": "...", "cta": "..."}}"""
     pieces = [
         str(headline or data.get("hook", "")).strip(), "",
         str(data.get("body", "")).strip(), "",
-        str(data.get("cta", "")).strip(),
+        offer + follow_line,
     ]
     if brand.disclaimer:
         pieces += ["", brand.disclaimer]
