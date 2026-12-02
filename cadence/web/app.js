@@ -631,24 +631,28 @@ V.overview = () => {
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
   const today = Math.max(0, Number(a.published_today) || 0);
   const reelPlays = Math.max(0, Number(a.reel_plays) || 0);
-  const queuedTotal = (counts.planned || 0) + (counts.rendering || 0) + (counts.ready || 0) + (counts.approved || 0);
+  const readyTotal = (counts.ready || 0) + (counts.approved || 0);
+  const reviewTotal = counts.awaiting_approval || 0;
+  const queuedTotal = (counts.planned || 0) + (counts.rendering || 0) + readyTotal + reviewTotal;
+  const queueLimit = perDay * 3;
+  const queueFull = queuedTotal >= queueLimit;
   const blocked = !!((o.config_gaps || []).length || !o.scheduler?.running);
   const queueHint = o.dry_run
     ? 'Preview mode active — posts render locally without uploading.'
     : blocked
       ? 'Publishing blocked — resolve setup alert above.'
-      : `@${a.handle} · ${perDay} Reels/day · ${fmt(queuedTotal)} scheduled · spaced uploads`;
+      : `@${a.handle} · ${perDay} Reels/day · ${fmt(queuedTotal)} queued (${fmt(counts.planned || 0)} planned · ${fmt(counts.rendering || 0)} rendering · ${fmt(readyTotal)} ready · ${fmt(reviewTotal)} needs review) · ${queueFull ? 'queue full; planning resumes as it drains' : 'spaced uploads'}`;
   let html = setupStrip(o);
   if (a.last_error) {
     html += `<div class="banner danger"><div><b>Instagram error</b><br>${esc(a.last_error)}</div></div>`;
   }
   html += `<div class="card batch-card home-batch">
     <div class="batch-copy">
-      <h2>Publishing Queue · ${fmt(counts.approved || 0)} ready</h2>
+      <h2>Publishing Queue · ${fmt(readyTotal)} ready to publish</h2>
       <div class="hint" style="margin-top:4px">${esc(queueHint)}</div>
     </div>
     <div class="home-actions">
-      <button class="btn primary sm" onclick="UI.planReels(${perDay})">Plan ${perDay} Reels</button>
+      <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
       <button class="btn ghost sm" onclick="UI.go('queue')">Manage queue</button>
     </div>
   </div>
@@ -657,7 +661,7 @@ V.overview = () => {
       esc(a.timezone || 'Local time'), 'sage')}
     ${statCard('28d Reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
       a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync')}
-    ${statCard('Reel Plays', a.measured_reels ? fmt(reelPlays) : '—',
+    ${statCard('Reel Views', a.measured_reels ? fmt(reelPlays) : '—',
       a.metrics_updated_at ? `${a.measured_reels || 0} tracked` : 'Pending insights', 'sage')}
     ${statCard('Next Upload', a.next_publish_at ? when(a.next_publish_at) : '—',
       esc(a.timezone || 'Local time'))}
@@ -760,11 +764,16 @@ V.queue = () => {
   const a = account();
   if (!a) return noAccount();
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
+  const queueCounts = S.studio?.pipeline?.counts || {};
+  const queuePending = (queueCounts.planned || 0) + (queueCounts.rendering || 0)
+    + (queueCounts.ready || 0) + (queueCounts.approved || 0)
+    + (queueCounts.awaiting_approval || 0);
+  const queueFull = queuePending >= perDay * 3;
   if (!S.posts.length) {
     return `<div class="empty-state">
       <h3>Nothing queued</h3>
       <p>Queue a batch of ${perDay} Reels or test carousels from your sources.</p>
-      <button class="btn primary" onclick="UI.planReels(${perDay})">Plan ${perDay} Reels</button>
+      <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
       <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Plan 3 carousels</button>
     </div>`;
   }
@@ -779,7 +788,7 @@ V.queue = () => {
   }
 
   let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px">
-    <button class="btn primary sm" onclick="UI.planReels(${perDay})">Plan ${perDay} Reels</button>
+    <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
     <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Plan 3 carousels</button>
   </div>`;
   for (const [name, list] of Object.entries(groups)) {
@@ -825,7 +834,7 @@ function postCard(p) {
 
   const metrics = p.status === 'published' ? `<div class="mx">
       <div><b>${fmt(m.reach || 0)}</b> reach</div>
-      ${p.format === 'reel' ? `<div><b>${fmt(m.plays || 0)}</b> plays</div>` : ''}
+      ${p.format === 'reel' ? `<div><b>${fmt(m.plays || 0)}</b> views</div>` : ''}
       <div><b>${fmt(m.likes || 0)}</b> likes</div>
       <div><b>${fmt(m.saves || 0)}</b> saves</div>
       <div><b>${fmt(m.shares || 0)}</b> sends</div>
@@ -1043,7 +1052,7 @@ V.analytics = () => {
 
   let html = `<div class="grid c4">
     ${statCard('Reach', measured ? fmt(perf.reach) : '—', `${measured} of ${fmt(perf.published_posts || 0)} published posts measured`)}
-    ${statCard('Reel plays', measured ? fmt(perf.plays) : '—', measured ? `Latest data ${when(updated)}` : 'Waiting for Instagram insights', 'sage')}
+    ${statCard('Reel views', measured ? fmt(perf.plays) : '—', measured ? `Latest data ${when(updated)}` : 'Waiting for Instagram insights', 'sage')}
     ${statCard('Saves · shares', measured ? `${fmt(perf.saves)} · ${fmt(perf.shares)}` : '—', measured ? `${fmt(perf.likes)} likes · ${fmt(perf.comments)} comments` : 'No post data received yet')}
     ${statCard('Followers', a.profile_updated_at ? fmt(a.followers) : '—',
       a.profile_updated_at ? (a.followers_delta_7d === null ? `No 7-day baseline · updated ${when(a.profile_updated_at)}` : `${a.followers_delta_7d >= 0 ? '+' : ''}${fmt(a.followers_delta_7d)} in 7d · updated ${when(a.profile_updated_at)}`) : 'Waiting for account insights', 'sage')}
@@ -1053,6 +1062,11 @@ V.analytics = () => {
     ? `Post insights are current through ${new Date(updated * 1000).toLocaleString()}. Totals use the latest available snapshot for each post.`
     : 'No post insights have been synced yet. Published posts appear here after Instagram returns their first measurements.'}
     <span>${fmt(perf.published_posts || 0)} posts published · ${an.days || 30}-day window</span></div>`;
+
+  html += `<div class="grid c2" style="margin:12px 0">
+    ${statCard('Skipped in first 3s', Number(perf.skip_samples) ? pct((Number(perf.skip_rate) || 0) * 100) : '—', Number(perf.skip_samples) ? `${fmt(perf.skip_samples)} Reels measured` : 'Waiting for Reel skip insights')}
+    ${statCard('Average Reel watch time', Number(perf.watch_samples) ? `${Number(perf.avg_watch_s).toFixed(1)}s` : '—', Number(perf.watch_samples) ? `${fmt(perf.watch_samples)} Reels measured` : 'Waiting for Reel watch insights')}
+  </div>`;
 
   html += `<div class="grid c4 analytics-commerce">
     ${statCard('Tracked revenue', money(rev.revenue || 0), `${rev.days || an.days || 30}-day link window`, 'gold')}
@@ -1996,14 +2010,20 @@ const UI = {
       : '';
     if (mode === 'carousel') {
       const approaches = (r.strategies || []).map(strategyName).join(', ');
-      toast(created
-        ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}.${renderNote}`
+      toast(r.queue_full
+        ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
+        : created
+        ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}.${r.limited_by_queue ? ' Limited to the three-day queue.' : ''}${renderNote}`
         : 'No new carousel tests: add fresh source material first.', created ? 'ok' : 'warn');
     } else {
       const auto = !S.overview?.dry_run && !S.overview?.paused
         && (!!S.overview?.autopilot || !!account()?.autopilot);
-      toast(created === count
-        ? `${created} Reels queued at 15/day. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}${renderNote}`
+      toast(r.queue_full
+        ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
+        : r.limited_by_queue
+          ? `Added ${created} Reel${created === 1 ? '' : 's'} to keep a three-day queue (${fmt(r.queued)} total).${renderNote}`
+          : created === count
+        ? `${created} Reels added. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}${renderNote}`
         : `${created} of ${count} Reels are ready to queue. Add fresh source material for more.`,
         created ? 'ok' : 'warn');
     }

@@ -1359,6 +1359,8 @@ def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
                     AVG(m.reach) avg_reach,
                     AVG(m.saves) avg_saves,
                     AVG(m.shares) avg_shares,
+                    AVG(m.skip_rate) avg_skip_rate,
+                    COUNT(m.skip_rate) skip_samples,
                     SUM(m.reach) reach,
                     SUM(m.plays) plays,
                     MAX(m.captured_at) metrics_updated_at
@@ -1381,6 +1383,10 @@ def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
                     COALESCE(SUM(m.comments),0) comments,
                     COALESCE(SUM(m.saves),0) saves,
                     COALESCE(SUM(m.shares),0) shares,
+                    AVG(m.skip_rate) skip_rate,
+                    COUNT(m.skip_rate) skip_samples,
+                    AVG(CASE WHEN p.format='reel' AND m.watch_s>0 THEN m.watch_s END) avg_watch_s,
+                    COUNT(CASE WHEN p.format='reel' AND m.watch_s>0 THEN 1 END) watch_samples,
                     COALESCE(SUM(m.follows),0) follows,
                     COALESCE(SUM(m.profile_taps),0) profile_taps,
                     MAX(m.captured_at) metrics_updated_at

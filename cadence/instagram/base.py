@@ -99,6 +99,7 @@ class Insights:
     shares: int = 0
     plays: int = 0
     watch_s: float = 0.0
+    skip_rate: float | None = None
     follows: int = 0
     profile_taps: int = 0
     replays: int = 0        # a looping Reel earns these, and they are watch time

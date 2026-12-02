@@ -1758,9 +1758,33 @@ def generate_batch(
 ) -> dict[str, Any]:
     """Queue up to `count` unique posts (`reel`, `carousel`, or `mixed`) with zero dupes."""
     span_days = max(1, min(31, int(days)))
-    target = max(1, min(MAX_POSTS_PER_DAY * span_days, int(count)))
+    requested_target = max(1, min(MAX_POSTS_PER_DAY * span_days, int(count)))
     acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
     acct_rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
+    # Keep a rolling three-day buffer, matching plan_ahead(). Explicit batch
+    # requests used to bypass that limit, so repeated clicks could create
+    # months of queued posts and make the system look stuck.
+    queue_limit = max(1, int(acct_rate * 3 + 0.999))
+    pending = q1(
+        """SELECT COUNT(*) n FROM posts
+            WHERE account_id=? AND status NOT IN ('published','failed','skipped')
+              AND scheduled_at > ?""",
+        (account_id, now()),
+    )
+    queued_before = int(pending["n"]) if pending else 0
+    target = min(requested_target, max(0, queue_limit - queued_before))
+    if target <= 0:
+        return {
+            "requested": requested_target,
+            "created": 0,
+            "skipped_dupes": 0,
+            "formats": {},
+            "strategies": [],
+            "post_ids": [],
+            "queue_full": True,
+            "queued": queued_before,
+            "queue_limit": queue_limit,
+        }
     slot_rate = min(MAX_POSTS_PER_DAY, max(float(target) / span_days, acct_rate))
     topics = active_topics(account_id) or ["nutrition"]
     slots = next_slots(account_id, days=max(span_days + 5, 10), per_day=slot_rate)
@@ -1835,10 +1859,14 @@ def generate_batch(
                 strategies_created.append(str(arm["hook_style"]))
 
     return {
-        "requested": target,
+        "requested": requested_target,
         "created": len(post_ids),
         "skipped_dupes": max(0, attempts - len(post_ids)),
         "formats": formats_created,
         "strategies": strategies_created,
         "post_ids": post_ids,
+        "queue_full": False,
+        "limited_by_queue": target < requested_target,
+        "queued": queued_before + len(post_ids),
+        "queue_limit": queue_limit,
     }

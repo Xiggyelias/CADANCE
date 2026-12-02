@@ -325,6 +325,7 @@ def scan_and_fulfil(account: dict[str, Any], lookback_posts: int = 12) -> dict[s
     posts = q(
         """SELECT id, ig_media_id FROM posts
             WHERE account_id=? AND status='published' AND ig_media_id != ''
+              AND format IN ('reel','carousel','image')
             ORDER BY published_at DESC LIMIT ?""",
         (account_id, lookback_posts),
     )

@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS metrics (
     shares       INTEGER DEFAULT 0,
     plays        INTEGER DEFAULT 0,
     watch_s      REAL DEFAULT 0,
+    skip_rate    REAL DEFAULT NULL,
     follows      INTEGER DEFAULT 0,
     profile_taps INTEGER DEFAULT 0
 );
@@ -489,6 +490,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("accounts", "use_trending_audio", "INTEGER NOT NULL DEFAULT 1"),
     ("accounts", "trial_rate", "REAL NOT NULL DEFAULT 0.0"),
     ("metrics", "replays", "INTEGER DEFAULT 0"),
+    ("metrics", "skip_rate", "REAL DEFAULT NULL"),
     # Trending audio decays fast. `trending_rank` is now the CURRENT rank from
     # the latest pull; `last_trending_at` is when the track was last actually
     # seen trending, which is what freshness scoring keys off.

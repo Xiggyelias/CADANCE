@@ -351,13 +351,26 @@ class GraphAdapter(Adapter):
         except PublishError as exc:
             log_event(f"insights (common) failed: {exc}", level="warn", scope="graph")
 
-        for metric, attr in (("plays", "plays"), ("ig_reels_avg_watch_time", "watch_s")):
+        # Meta deprecated media `plays` for all Graph API versions in April
+        # 2025. `views` is its replacement and is available to Reels, feed,
+        # and story media. Keep the internal `plays` field for DB compatibility.
+        for metric, attr in (("views", "plays"),
+                             ("ig_reels_avg_watch_time", "watch_s"),
+                             ("reels_skip_rate", "skip_rate")):
             try:
                 data = self.get(f"{media_id}/insights", metric=metric)
-                vals = (data.get("data") or [{}])[0].get("values") or [{}]
+                points = data.get("data") or []
+                if not points:
+                    continue
+                vals = points[0].get("values") or [{}]
                 raw = float(vals[0].get("value", 0) or 0)
                 # avg_watch_time comes back in milliseconds.
-                setattr(out, attr, raw / 1000.0 if attr == "watch_s" else int(raw))
+                if attr == "watch_s":
+                    out.watch_s = raw / 1000.0
+                elif attr == "skip_rate":
+                    out.skip_rate = min(1.0, max(0.0, raw / 100.0 if raw > 1 else raw))
+                else:
+                    out.plays = int(raw)
             except PublishError:
                 continue
 

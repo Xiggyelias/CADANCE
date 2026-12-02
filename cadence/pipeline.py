@@ -1011,11 +1011,11 @@ def job_measure(limit: int = 25) -> dict[str, Any]:
                 continue
             ex(
                 """INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
-                       comments,saves,shares,plays,watch_s,follows,profile_taps,replays)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       comments,saves,shares,plays,watch_s,follows,profile_taps,replays,skip_rate)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (row["id"], now(), ins.reach, ins.impressions, ins.likes,
                  ins.comments, ins.saves, ins.shares, ins.plays, ins.watch_s,
-                 ins.follows, ins.profile_taps, ins.replays),
+                 ins.follows, ins.profile_taps, ins.replays, ins.skip_rate),
             )
             captured += 1
 
