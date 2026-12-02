@@ -999,17 +999,18 @@ V.funnel = () => {
   const links = l.links || [];
 
   let html = `<div class="card">
-    <h3>Link in bio</h3>
-    <div class="hint">Paste this one URL into Instagram. Every click through it is
-      attributed to the post that produced it, which is what lets the strategy
-      model optimise for sales instead of likes.</div>
+    <h3>Official Books Landing Page &amp; Google Embed</h3>
+    <div class="hint">Share your curated book storefront in your IG bio or embed it straight into <strong>Google Sites</strong> (<em>Insert &rarr; Embed &rarr; Embed code</em>) or <strong>Google Blogger</strong> (<em>Pages &rarr; New Page &rarr; HTML view</em>). Every click &amp; sale tracks back here automatically.</div>
     <div class="copyfield" style="margin-top:12px">
       <code>${esc(l.bio_url || '')}</code>
-      <button class="btn ghost sm" data-copy="${esc(l.bio_url || '')}">Copy</button>
-      <a class="btn ghost sm" href="${esc(safeUrl(l.bio_url))}" target="_blank" rel="noopener">Open</a>
+      <button class="btn ghost sm" data-copy="${esc(l.bio_url || '')}">Copy URL</button>
+      <a class="btn primary sm" href="${esc(safeUrl(l.bio_url))}" target="_blank" rel="noopener">Open Storefront</a>
     </div>
-    <div class="hint" style="margin-top:14px">Conversion webhook — point your storefront here
-      so sales attach to the post that caused them:</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+      <button class="btn sm" onclick="UI.copyLandingHtml()">Copy Google Sites / Blogger HTML</button>
+      <button class="btn ghost sm" onclick="UI.downloadLandingHtml()">Download landing.html</button>
+    </div>
+    <div class="hint" style="margin-top:14px">Conversion webhook — point Selar / Gumroad here so purchases credit the exact post or DM:</div>
     <div class="copyfield" style="margin-top:6px">
       <code>${esc(l.conversion_webhook || '')}</code>
       <button class="btn ghost sm" data-copy="${esc(l.conversion_webhook || '')}">Copy</button>
@@ -1037,13 +1038,13 @@ V.funnel = () => {
       </tbody></table></div>`;
 
   const rules = f.rules || [];
-  html += `<div class="section-hd"><h2>Comment-to-DM</h2>
-    <span class="note">${f.dms_sent || 0} DMs sent in ${f.days || 30} days</span></div>
+  html += `<div class="section-hd"><h2>Comment-to-DM &amp; Inbox Books Funnel</h2>
+    <div style="display:flex;gap:10px;align-items:center">
+      <span class="note">${f.dms_sent || 0} DMs sent in ${f.days || 30} days</span>
+      <button class="btn ghost sm" onclick="UI.syncFunnel()">Sync Book Replies</button>
+    </div></div>
     <div class="card">
-      <div class="hint" style="margin-bottom:14px">When someone comments one of these
-        words on any post, Cadence DMs them automatically and replies publicly so the
-        offer is visible to everyone else scrolling. This runs on Instagram's official
-        Private Replies feature — one DM per comment, and only to people who asked.</div>
+      <div class="hint" style="margin-bottom:14px">Replies automatically when someone comments a keyword or asks for <em>price / book / link</em> on any post, OR sends a direct message to your IG inbox — delivering direct checkout links + your landing page.</div>
       ${rules.map((r) => `<div style="display:flex;gap:12px;align-items:flex-start;
           padding:12px 0;border-top:1px solid var(--line)">
         <span class="tag violet" style="font-size:12px">${esc(r.keyword)}</span>
@@ -2045,6 +2046,31 @@ const UI = {
 
   async planReels(count = 15) {
     return UI.planBatch('reel', count);
+  },
+
+  async copyLandingHtml() {
+    const res = await act(() => API.get(`/api/accounts/${S.accountId}/landing-html`));
+    if (!res?.html) return;
+    await navigator.clipboard.writeText(res.html);
+    toast('Copied standalone Google Sites / Blogger landing page HTML', 'ok');
+  },
+
+  async downloadLandingHtml() {
+    const res = await act(() => API.get(`/api/accounts/${S.accountId}/landing-html`));
+    if (!res?.html) return;
+    const blob = new Blob([res.html], { type: 'text/html' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(account()?.handle || 'cadence')}-books-landing.html`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast('Downloaded landing page HTML', 'ok');
+  },
+
+  async syncFunnel() {
+    await act(() => API.post(`/api/accounts/${S.accountId}/funnel/sync`, {}));
+    await UI.loadView();
+    toast('Synced book DM replies & storefront links', 'ok');
   },
 
   async planBatch(mode = 'reel', count = 15) {

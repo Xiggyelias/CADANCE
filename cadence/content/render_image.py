@@ -239,24 +239,49 @@ def scene_backdrop_image(
         return None
 
 
+def _apply_directional_scrim(
+    cropped: Image.Image, *, top_alpha: float = 0.80, mid_alpha: float = 0.56, bot_alpha: float = 0.72,
+    scrim: tuple[int, int, int] = (9, 12, 16),
+) -> Image.Image:
+    """Apply a smooth top-to-bottom dark vignette so Carousel typography pops cleanly."""
+    w, h = cropped.size
+    grad = Image.new("L", (1, h), 0)
+    px = grad.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        if t < 0.45:
+            a = top_alpha + (mid_alpha - top_alpha) * (t / 0.45)
+        elif t < 0.75:
+            a = mid_alpha * (1.0 - (t - 0.45) / 0.30 * 0.45)
+        else:
+            a = mid_alpha * 0.55 + (bot_alpha - mid_alpha * 0.55) * ((t - 0.75) / 0.25)
+        px[0, y] = max(0, min(240, int(round(a * 255))))
+    alpha_mask = grad.resize((w, h), Image.BILINEAR)
+    grad.close()
+    veil = Image.new("RGBA", (w, h), (*scrim, 255))
+    veil.putalpha(alpha_mask)
+    alpha_mask.close()
+    out = Image.alpha_composite(cropped.convert("RGBA"), veil).convert("RGB")
+    cropped.close()
+    veil.close()
+    return out
+
+
 def _with_scene_backdrop(
     img: Image.Image, topic: str, pal: Palette, strength: float = 0.22,
-    visual_seed: int | str = 0,
+    visual_seed: int | str = 0, slide_index: int = 0,
 ) -> Image.Image:
-    """Subtly blend the topic's editorial studio photo into cover/CTA canvases.
-
-    Keeps typography crisp (>7:1 contrast) and preserves palette hue identity
-    while grounding Carousels and Stories in the same visual world as Reels.
-    """
+    """Subtly blend distinct topic studio photography into cover/interior/CTA canvases."""
     try:
         from .anim_worlds import SCENE_PHOTOS, _TOPIC_POOL, _visual_rotation_index
 
-        pool = [
+        pool = list(dict.fromkeys(
             fn for fn in (_TOPIC_POOL.get(topic) or [])
-            if (settings().assets_path / "scenes" / fn).exists()
-        ]
+            if not str(fn).startswith("derived/")
+            and (settings().assets_path / "scenes" / fn).exists()
+        ))
         if pool:
-            idx = _visual_rotation_index(visual_seed or topic, len(pool))
+            idx = (_visual_rotation_index(visual_seed or topic, len(pool)) + max(0, int(slide_index))) % len(pool)
             fname = pool[idx]
         else:
             fname = (SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"])[0]
@@ -278,7 +303,6 @@ def _with_scene_backdrop(
         blended = Image.blend(img, cropped, max(0.05, min(0.32, strength)))
         cropped.close()
         img.close()
-        # Subtle scrim wash toward pal.bg ensures text stays effortlessly legible.
         wash = Image.new("RGB", (w, h), pal.bg)
         out = Image.blend(blended, wash, 0.35)
         blended.close()
@@ -357,20 +381,20 @@ def footer(
 
 
 def swipe_cue(draw: ImageDraw.ImageDraw, size: tuple[int, int], pal: Palette) -> None:
-    """A small arrow on the cover. Measurably lifts carousel completion, which
-    is what the ranking cares about."""
+    """A crisp pill swipe badge on Carousel covers to lift slide completion."""
     w, h = size
-    font = load_font(26, "semibold")
-    label = "swipe"
+    font = load_font(25, "bold")
+    label = "SWIPE  →"
     tw, th = text_size(draw, label, font)
-    x = w - MARGIN - tw - 46
-    y = h - MARGIN - 112
-    draw.text((x, y), label, font=font, fill=pal.ink_soft)
-    ax = x + tw + 14
-    ay = y + th // 2
-    draw.line((ax, ay, ax + 22, ay), fill=pal.accent, width=4)
-    draw.line((ax + 14, ay - 8, ax + 23, ay), fill=pal.accent, width=4)
-    draw.line((ax + 14, ay + 8, ax + 23, ay), fill=pal.accent, width=4)
+    pad_x, pad_y = 18, 9
+    bw, bh = tw + pad_x * 2, th + pad_y * 2
+    bx = w - MARGIN - bw
+    by = (h - MARGIN - 118) if h < 1600 else (h - MARGIN - 134)
+    draw.rounded_rectangle(
+        (bx, by, bx + bw, by + bh), radius=bh // 2,
+        fill=pal.bg_alt, outline=pal.accent, width=2,
+    )
+    draw.text((bx + pad_x, by + pad_y - 2), label, font=font, fill=pal.accent)
 
 
 # ── slide renderers ─────────────────────────────────────────────────────────
@@ -505,11 +529,11 @@ def render_cover(
     pal = brand.palette_for(topic)
     photo_bg = scene_backdrop_image(
         topic, size, index=0, total_slides=(page[1] if page else 4),
-        scrim=(10, 14, 18), scrim_alpha=0.52,
+        scrim=(10, 14, 18), scrim_alpha=0.0,
         visual_seed=visual_seed,
     )
     if photo_bg is not None:
-        img = photo_bg
+        img = _apply_directional_scrim(photo_bg, top_alpha=0.80, mid_alpha=0.58, bot_alpha=0.72)
         draw_pal = _dark_photo_palette(pal)
     else:
         img = make_canvas(size, pal, "soft")
@@ -579,21 +603,23 @@ def render_body(
     # Give interior Carousel cards visual contrast & depth (dark botanical alternating
     # editorial cards or photo-tinted backdrop) so swiping feels magazine-grade.
     use_dark_card = bool(index and index % 2 == 1)
-    if use_dark_card:
-        photo_bg = scene_backdrop_image(
-            topic, size, index=max(1, index), total_slides=(page[1] if page else 5),
-            scrim=(14, 18, 22), scrim_alpha=0.68,
-            visual_seed=visual_seed,
-        )
-        if photo_bg is not None:
-            img = photo_bg
+    photo_bg = scene_backdrop_image(
+        topic, size, index=max(1, index), total_slides=(page[1] if page else 5),
+        scrim=(11, 15, 20), scrim_alpha=0.0, visual_seed=visual_seed,
+    )
+    if photo_bg is not None:
+        if use_dark_card:
+            img = _apply_directional_scrim(photo_bg, top_alpha=0.78, mid_alpha=0.66, bot_alpha=0.76, scrim=(10, 14, 18))
             draw_pal = _dark_photo_palette(pal)
         else:
-            img = make_canvas(size, pal, "flat")
-            draw_pal = pal
+            # Alternating deep evergreen-slate contrast card on even slides (never washed-out fog or duplicate slide 0 photo)
+            img = _apply_directional_scrim(photo_bg, top_alpha=0.84, mid_alpha=0.72, bot_alpha=0.82, scrim=(15, 24, 21))
+            draw_pal = _dark_photo_palette(pal)
+    elif use_dark_card:
+        img = make_canvas(size, pal, "flat")
+        draw_pal = pal
     else:
         img = make_canvas(size, pal, "soft")
-        img = _with_scene_backdrop(img, topic, pal, strength=0.18, visual_seed=visual_seed)
         draw_pal = pal
     draw = ImageDraw.Draw(img)
     w, h = size
@@ -720,59 +746,79 @@ def render_cta(
     page: tuple[int, int] | None = None, visual_seed: int | str = 0,
     instruction: str = "", keyword_label: str = "",
 ) -> Image.Image:
-    """The last slide. Its only job is to convert attention into a click or a
-    comment, so it carries exactly one instruction."""
+    """The last slide. Converts carousel saves & readers directly into DM/bio buyers."""
     pal = brand.palette_for(topic)
-    img = make_canvas(size, pal, "soft")
-    img = _with_scene_backdrop(
-        img, topic, pal, strength=0.22, visual_seed=visual_seed,
+    slide_idx = (page[1] - 1) if page and page[1] > 1 else 4
+    photo_bg = scene_backdrop_image(
+        topic, size, index=slide_idx, total_slides=(page[1] if page else 5),
+        scrim=(10, 14, 18), scrim_alpha=0.0, visual_seed=visual_seed,
     )
+    if photo_bg is not None:
+        img = _apply_directional_scrim(photo_bg, top_alpha=0.82, mid_alpha=0.72, bot_alpha=0.84)
+        draw_pal = _dark_photo_palette(pal)
+    else:
+        img = make_canvas(size, pal, "soft")
+        img = _with_scene_backdrop(
+            img, topic, pal, strength=0.22, visual_seed=visual_seed, slide_index=slide_idx,
+        )
+        draw_pal = pal
     draw = ImageDraw.Draw(img)
     w, h = size
     inner = w - MARGIN * 2
     region = _content_region(size)
 
     if _layout_of(brand) == "framed":
-        frame_border(draw, size, pal)
+        frame_border(draw, size, draw_pal)
 
-    head = headline or "Want the full routine?"
+    head = headline or (product.get("label") if product else "") or "Want the full step-by-step guide?"
+    price_val = float(product.get("price") or 0) if product else 0.0
+    price_str = f"${price_val:.2f}".rstrip("0").rstrip(".") if price_val > 0 else ""
     if instruction:
         instruction = instruction.strip()
+    elif keyword and product:
+        p_note = f" ({price_str})" if price_str else ""
+        instruction = f"Comment “{keyword}” and I'll DM you {product.get('label') or 'the guide'}{p_note} immediately — or tap the link in bio."
     elif keyword:
-        instruction = f"Comment “{keyword}” and I'll send it to you."
+        instruction = f"Comment “{keyword}” below and I'll send the direct link to your DMs right away."
     elif product:
-        price = product.get("price")
-        price_s = f" · ${price:.2f}".rstrip("0").rstrip(".") if price else ""
-        instruction = f"{product.get('label') or 'The full guide'}{price_s} — link in bio."
+        p_note = f" · {price_str}" if price_str else ""
+        instruction = f"{product.get('label') or 'The full guide'}{p_note} — tap link in bio."
     else:
-        instruction = "Read the full article and find the guides through the link in my profile."
+        instruction = "Tap the link in bio for the full digital guides."
 
     # ── measure ──
-    rule_h, gap = 9, 60
-    chip_h = 92 if keyword else 0
+    tag_h = 56 if (product or keyword) else 0
+    rule_h, gap = 9, 44
+    chip_h = 84 if keyword else 0
     font, lines, lh = fit_text(
-        draw, head, (inner, region[1] * 0.42), weight="bold", max_size=90, min_size=40
+        draw, head, (inner, region[1] * 0.42), weight="bold", max_size=78, min_size=36
     )
     ifont, ilines, ilh = fit_text(
-        draw, instruction, (inner, 250), weight="semibold", max_size=50, min_size=27
+        draw, instruction, (inner, 250), weight="semibold", max_size=44, min_size=26
     )
-    group_h = (rule_h + gap + len(lines) * lh + 50
-               + len(ilines) * ilh + (chip_h + 48 if keyword else 0))
+    group_h = ((tag_h + 24 if tag_h else rule_h + gap) + len(lines) * lh + 42
+               + len(ilines) * ilh + (chip_h + 46 if keyword else 0))
 
     # ── draw ──
     y = _block_origin(region, group_h, bias=0.40)
-    accent_rule(draw, MARGIN, y, pal, w=72)
-    y += gap
+    if tag_h:
+        top_lbl = f"COMPLETE GUIDE  •  {price_str}" if price_str else "GET THE GUIDE"
+        _, ch = chip(draw, (MARGIN, y), top_lbl, draw_pal, filled=False, size=26)
+        y += ch + 28
+    else:
+        accent_rule(draw, MARGIN, y, draw_pal, w=72)
+        y += gap
 
-    y = draw_lines(draw, lines, MARGIN, y, font, lh, pal.ink)
-    y += 50
-    y = draw_lines(draw, ilines, MARGIN, y, ifont, ilh, pal.ink_soft)
+    y = draw_lines(draw, lines, MARGIN, y, font, lh, draw_pal.ink)
+    y += 42
+    y = draw_lines(draw, ilines, MARGIN, y, ifont, ilh, draw_pal.ink_soft)
 
     if keyword:
-        y += 48
-        chip(draw, (MARGIN, y), keyword_label or keyword.upper(), pal, filled=True, size=46)
+        y += 46
+        btn_txt = keyword_label or f"COMMENT {keyword.upper()} FOR LINK ↓"
+        chip(draw, (MARGIN, y), btn_txt, draw_pal, filled=True, size=36)
 
-    footer(draw, size, brand.handle, pal, page=page, note=brand.disclaimer)
+    footer(draw, size, brand.handle, draw_pal, page=page, note=brand.disclaimer)
     return img
 
 

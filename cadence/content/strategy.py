@@ -1277,9 +1277,16 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                               "faq_answer": "the answer"}.get(atom["kind"], ""),
                 })
             if fmt == "carousel":
+                cta_head = (
+                    f"Get {product['label']}"
+                    if product and product.get("label")
+                    else "Get the step-by-step guide"
+                )
                 slides.append({
                     "type": "cta",
-                    "text": "Read the full article and find the guides through the link in the profile.",
+                    "text": cta_head[:90],
+                    "keyword": keyword,
+                    "product": product,
                     "creative_strategy": hook_style,
                 })
 
@@ -1831,20 +1838,25 @@ def generate_batch(
         (account_id, now()),
     )
     queued_before = int(pending["n"]) if pending else 0
-    target = min(requested_target, max(0, queue_limit - queued_before))
-    if target <= 0:
-        return {
-            "requested": requested_target,
-            "created": 0,
-            "skipped_dupes": 0,
-            "formats": {},
-            "strategies": [],
-            "post_ids": [],
-            "queue_full": True,
-            "queued": queued_before,
-            "queue_limit": queue_limit,
-        }
-    slot_rate = min(MAX_POSTS_PER_DAY, max(float(target) / span_days, acct_rate))
+    if mode == "carousel":
+        # Allow queuing dedicated Carousels cleanly even when Reels fill the 3-day buffer
+        target = max(1, min(MAX_POSTS_PER_DAY, requested_target))
+        slot_rate = MAX_POSTS_PER_DAY
+    else:
+        target = min(requested_target, max(0, queue_limit - queued_before))
+        if target <= 0:
+            return {
+                "requested": requested_target,
+                "created": 0,
+                "skipped_dupes": 0,
+                "formats": {},
+                "strategies": [],
+                "post_ids": [],
+                "queue_full": True,
+                "queued": queued_before,
+                "queue_limit": queue_limit,
+            }
+        slot_rate = min(MAX_POSTS_PER_DAY, max(float(target) / span_days, acct_rate))
     topics = active_topics(account_id) or ["nutrition"]
     slots = next_slots(account_id, days=max(span_days + 5, 10), per_day=slot_rate)
     if until_ts:

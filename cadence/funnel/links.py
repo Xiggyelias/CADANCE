@@ -349,3 +349,244 @@ def ensure_default_links(account_id: int, brand) -> int:
         )
         created += 1
     return created
+
+
+def _book_meta(label: str) -> tuple[str, list[str]]:
+    """Return a clean category badge and two concrete reader outcomes per guide."""
+    low = (label or "").lower()
+    if any(w in low for w in ("lifetime", "access", "bundle", "vault", "all")):
+        return "COMPLETE COLLECTION", [
+            "Unlock the core frameworks in one instant digital package",
+            "Built for busy schedules — practical PDF checklists you keep forever",
+        ]
+    if any(w in low for w in ("skin", "acne", "reset")):
+        return "SKINCARE", [
+            "Calm barrier-first AM & PM routines without harsh 10-step clutter",
+            "Ingredient pairing & trigger checklists for sensitive, acne-prone skin",
+        ]
+    if any(w in low for w in ("fat loss", "workout", "blueprint")):
+        return "FAT LOSS & FITNESS", [
+            "Structured 30-day home workout & step plan with zero guesswork",
+            "Sustainable calorie-smart meal framework without crash dieting",
+        ]
+    if any(w in low for w in ("sleep", "energy architecture", "habit mastery")):
+        return "SLEEP & ENERGY", [
+            "Morning light, caffeine timing & nervous-system reset habits",
+            "Eliminate the 3 PM focus slump with simple daily recovery rules",
+        ]
+    if any(w in low for w in ("metabolism", "balance")):
+        return "METABOLISM", [
+            "Practical metabolic habits for steadier energy and body composition",
+            "Simple movement, protein & recovery targets that actually stick",
+        ]
+    if any(w in low for w in ("clean eating", "meal prep", "playbook")):
+        return "NUTRITION & PREP", [
+            "15-minute weekday meal prep templates for busy professionals",
+            "Label-reading & hidden sugar swaps made simple at the grocery store",
+        ]
+    return "DIGITAL GUIDE", [
+        "Clear, step-by-step daily checklists grounded in practical routines",
+        "Instant digital PDF access — keep forever on phone, tablet, or desktop",
+    ]
+
+
+def build_landing_page_html(
+    account_id: int,
+    brand,
+    handle: str,
+    *,
+    standalone: bool = False,
+) -> str:
+    """Build a conversion-first digital bookstore landing page.
+
+    Works both live at `/b/<handle>` / `/books` and as self-contained embeddable
+    HTML for Google Sites (Insert -> Embed -> Embed code) or Google Blogger pages.
+    """
+    from html import escape as _esc
+
+    items = bio_links(account_id)
+    base_url = settings().public_url.rstrip("/")
+    source_tag = "google_landing" if standalone else "bio"
+
+    rules_rows = q(
+        "SELECT link_id, keyword FROM dm_rules WHERE account_id=? AND active=1 AND link_id IS NOT NULL",
+        (account_id,),
+    )
+    kw_by_link = {int(r["link_id"]): str(r["keyword"] or "").upper() for r in rules_rows}
+
+    def _href(item: dict[str, Any]) -> str:
+        slug = str(item.get("slug") or "")
+        return f"{base_url}/l/{slug}?s={source_tag}" if standalone else f"/l/{slug}?s={source_tag}"
+
+    cards_html: list[str] = []
+    # Float "Lifetime Access" or flagship guides near the top visually while keeping all guides clear
+    ordered = sorted(
+        items,
+        key=lambda x: (
+            0 if any(w in str(x.get("product") or x.get("label") or "").lower()
+                     for w in ("lifetime", "blueprint", "playbook")) else 1,
+            int(x.get("bio_order") or 0),
+            int(x.get("id") or 0),
+        ),
+    )
+
+    for idx, item in enumerate(ordered):
+        title = str(item.get("label") or item.get("product") or "Digital Guide").strip()
+        price = float(item.get("price") or 0.0)
+        price_str = f"${price:.2f}".rstrip("0").rstrip(".") if price > 0 else "View Guide"
+        cat, bullets = _book_meta(title)
+        kw = kw_by_link.get(int(item.get("id") or 0), "")
+        featured = idx == 0
+        kw_pill = f'<span class="dm-pill">or DM "{_esc(kw)}"</span>' if kw else ""
+        b_html = "".join(f"<li>{_esc(b)}</li>" for b in bullets)
+        cards_html.append(f"""
+        <article class="book-card{' featured' if featured else ''}">
+          <div class="book-top">
+            <span class="cat">{_esc(cat)}</span>
+            <span class="price-pill">{_esc(price_str)}</span>
+          </div>
+          <h2>{_esc(title)}</h2>
+          <ul class="benefits">{b_html}</ul>
+          <div class="book-foot">
+            <a class="buy-btn" href="{_esc(_href(item))}" target="_blank" rel="noopener">
+              Get Instant Access &rarr;
+            </a>
+            {kw_pill}
+          </div>
+        </article>""")
+
+    blog_section = ""
+    blog_url = str(getattr(brand, "blog_url", "") or "").strip()
+    if blog_url:
+        if not blog_url.startswith(("http://", "https://")):
+            blog_url = "https://" + blog_url
+        tagged_blog = with_utm(blog_url, campaign="landing", content="articles")
+        blog_section = (
+            f'<div class="blog-strip">'
+            f'<span>Prefer free weekly wellness articles first?</span>'
+            f'<a href="{_esc(tagged_blog)}" target="_blank" rel="noopener">Read the Balance Body Blog &rarr;</a>'
+            f'</div>'
+        )
+
+    clean_handle = handle.lstrip("@")
+    brand_title = str(getattr(brand, "name", "") or "Balance Body Blueprint").strip()
+    niche_desc = str(
+        getattr(brand, "niche", "")
+        or "Evidence-led practical guides for fat loss, energy, clean eating, and calm skin."
+    ).strip()
+    disclaimer = str(
+        getattr(brand, "disclaimer", "")
+        or "Educational digital guides only — not personalized medical advice."
+    ).strip()
+
+    books_grid = "\n".join(cards_html) or '<p class="empty">Guides coming soon.</p>'
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{_esc(brand_title)} — Official Digital Guides</title>
+<meta name="description" content="{_esc(niche_desc)}">
+<style>
+  :root {{
+    --bg: #080A0E; --surface: #11151B; --surface-2: #171D26;
+    --line: rgba(255,255,255,0.09); --text: #F2F4F8; --muted: #9BA3B0;
+    --sage: #58DF9D; --sage-dark: #072617; --gold: #F5C96B;
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background:
+      radial-gradient(ellipse 65% 42% at 15% 0%, rgba(88,223,157,0.12), transparent 68%),
+      radial-gradient(ellipse 55% 38% at 90% 4%, rgba(245,201,107,0.09), transparent 70%),
+      var(--bg);
+    color: var(--text);
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: 40px 18px 64px; min-height: 100vh; -webkit-font-smoothing: antialiased;
+  }}
+  .wrap {{ max-width: 720px; margin: 0 auto; }}
+  .hero {{ text-align: center; margin-bottom: 34px; }}
+  .handle-pill {{
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 14px; border-radius: 999px; margin-bottom: 14px;
+    background: rgba(88,223,157,0.12); border: 1px solid rgba(88,223,157,0.34);
+    color: var(--sage); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  }}
+  h1 {{
+    font-size: clamp(28px, 5vw, 40px); line-height: 1.12; letter-spacing: -0.025em;
+    font-weight: 800; margin-bottom: 12px;
+  }}
+  .sub {{ color: var(--muted); font-size: 16px; max-width: 560px; margin: 0 auto 20px; }}
+  .trust {{
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 18px;
+    font-size: 12.5px; color: #CDD4DF;
+  }}
+  .trust span::before {{ content: "✓ "; color: var(--sage); font-weight: 800; }}
+  .shelf {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }}
+  .book-card {{
+    background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0)), var(--surface);
+    border: 1px solid var(--line); border-radius: 18px; padding: 22px;
+    display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 14px 32px rgba(0,0,0,0.34);
+    transition: transform 160ms ease, border-color 160ms ease;
+  }}
+  .book-card:hover {{ transform: translateY(-3px); border-color: rgba(88,223,157,0.45); }}
+  .book-card.featured {{
+    grid-column: 1 / -1;
+    border-color: rgba(245,201,107,0.42);
+    background: linear-gradient(135deg, rgba(245,201,107,0.10), rgba(88,223,157,0.06) 55%, var(--surface));
+  }}
+  .book-top {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; }}
+  .cat {{
+    font-size: 11px; font-weight: 800; letter-spacing: 0.12em; color: var(--gold);
+    background: rgba(245,201,107,0.12); padding: 4px 10px; border-radius: 999px;
+  }}
+  .price-pill {{
+    font-size: 15px; font-weight: 800; color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }}
+  .book-card h2 {{ font-size: 19px; line-height: 1.25; font-weight: 750; letter-spacing: -0.015em; }}
+  .benefits {{ list-style: none; display: flex; flex-direction: column; gap: 6px; margin-bottom: 4px; }}
+  .benefits li {{ color: var(--muted); font-size: 13.5px; padding-left: 16px; position: relative; }}
+  .benefits li::before {{ content: "•"; color: var(--sage); position: absolute; left: 0; font-weight: 800; }}
+  .book-foot {{ margin-top: auto; padding-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .buy-btn {{
+    flex: 1 1 180px; text-align: center; text-decoration: none;
+    background: var(--sage); color: var(--sage-dark); font-weight: 800; font-size: 14px;
+    padding: 12px 18px; border-radius: 11px; transition: filter 140ms ease;
+  }}
+  .buy-btn:hover {{ filter: brightness(1.08); }}
+  .dm-pill {{
+    font-size: 11.5px; font-weight: 700; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 999px; padding: 6px 11px; white-space: nowrap;
+  }}
+  .blog-strip {{
+    margin-top: 26px; padding: 16px 20px; border-radius: 14px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    font-size: 13.5px; color: var(--muted);
+  }}
+  .blog-strip a {{ color: var(--sage); font-weight: 700; text-decoration: none; }}
+  .blog-strip a:hover {{ text-decoration: underline; }}
+  footer {{ margin-top: 32px; text-align: center; font-size: 12px; color: var(--muted); opacity: 0.78; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div class="handle-pill">@{_esc(clean_handle)} &middot; Official Guide Library</div>
+      <h1>{_esc(brand_title)}</h1>
+      <p class="sub">{_esc(niche_desc)}</p>
+      <div class="trust">
+        <span>Instant Digital Download</span>
+        <span>One-Time Purchase</span>
+        <span>Mobile &amp; Printable Guides</span>
+      </div>
+    </header>
+    <main class="shelf">
+      {books_grid}
+    </main>
+    {blog_section}
+    <footer>{_esc(disclaimer)}</footer>
+  </div>
+</body>
+</html>"""

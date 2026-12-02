@@ -1425,6 +1425,74 @@ finally:
     ex("UPDATE accounts SET status=?, adapter='mock', ig_user_id='', token_enc='' WHERE id=1", (_orig_acct_st,))
     pipe_mod.invalidate_ig_sync_cache(1)
 
+section("Landing Page, Direct DM Sales & Carousels")
+
+from cadence.funnel import links as _fl_test  # noqa: E402
+from cadence.content.brand import Brand as _Brand_test  # noqa: E402
+_lp_html = _fl_test.build_landing_page_html(1, _Brand_test(handle="healt_h1000"), "healt_h1000", standalone=True)
+check("build_landing_page_html generates Google-embeddable bookstore HTML",
+      "Official Guide Library" in _lp_html and "/l/" in _lp_html and "Get Instant Access" in _lp_html)
+
+class _FakeSalesDM:
+    name = "mock"
+    def __init__(self):
+        self.private_calls = []
+        self.dm_calls = []
+    def private_reply(self, cid, txt):
+        self.private_calls.append((cid, txt))
+        return True
+    def send_dm(self, uid, txt):
+        self.dm_calls.append((uid, txt))
+        return True
+    def reply_to_comment(self, cid, txt):
+        return True
+
+_dm_sales_ad = _FakeSalesDM()
+_orig_acct_dm = dict(q1("SELECT * FROM accounts WHERE id=1"))
+ex("UPDATE accounts SET status='active', handle='healt_h1000' WHERE id=1")
+_dm_link = _fl_test.create_link(1, "https://selar.com/k3393t3b07", label="30-Day Fat Loss Blueprint", product="30-Day Fat Loss Blueprint", price=15.99, in_bio=True)
+_dm_rule_id = __import__("cadence.growth.dm", fromlist=["create_rule"]).create_rule(1, "BLUEPRINT", reply_text="Get Blueprint here: " + _dm_link["url"], link_id=_dm_link["id"])
+from cadence.growth import dm as _dm_test_mod  # noqa: E402
+_r_cmt = _dm_test_mod.process_comment(
+    dict(q1("SELECT * FROM accounts WHERE id=1")),
+    {"ig_comment": "cmt_intent_1", "text": "How much for this book? send link please", "from_user": "buyer1", "post_topic": "weight_loss"},
+    _dm_sales_ad,
+)
+ex("DELETE FROM actions WHERE account_id=1 AND kind IN ('dm','comment_reply')")
+_r_dm = _dm_test_mod.process_direct_dm(
+    dict(q1("SELECT * FROM accounts WHERE id=1")),
+    {"sender_id": "ig_sender_7", "message_id": "mid_book_1", "text": "Hi I want your books"},
+    _dm_sales_ad,
+)
+_r_dm_dup = _dm_test_mod.process_direct_dm(
+    dict(q1("SELECT * FROM accounts WHERE id=1")),
+    {"sender_id": "ig_sender_7", "message_id": "mid_book_1", "text": "Hi I want your books"},
+    _dm_sales_ad,
+)
+check("comment buying intent & direct inbox DM deliver book links without dupes",
+      _r_cmt == "sent" and _r_dm == "sent" and _r_dm_dup == "skipped_dupe"
+      and len(_dm_sales_ad.private_calls) == 1 and len(_dm_sales_ad.dm_calls) == 1
+      and "/l/" in _dm_sales_ad.dm_calls[0][1],
+      f"cmt={_r_cmt} dm={_r_dm} dup={_r_dm_dup}")
+ex("DELETE FROM actions WHERE account_id=1 AND kind IN ('dm','comment_reply')")
+ex("DELETE FROM dm_log WHERE comment_id IN ('cmt_intent_1','dm:mid_book_1')")
+ex("DELETE FROM dm_rules WHERE id=?", (_dm_rule_id,))
+ex("DELETE FROM links WHERE id=?", (_dm_link["id"],))
+ex("UPDATE accounts SET status=?, handle=? WHERE id=1", (_orig_acct_dm["status"], _orig_acct_dm["handle"]))
+
+_car_slides = [
+    {"type": "cover", "text": "How to hit daily protein without heavy meal prep", "kicker": "NUTRITION"},
+    {"type": "body", "index": 1, "text": "Start breakfast with 30 grams before noon."},
+    {"type": "body", "index": 2, "text": "Keep boiled eggs and Greek yogurt visible on eye level."},
+    {"type": "cta", "text": "Get The Clean Eating Playbook", "keyword": "PLAYBOOK",
+     "product": {"label": "Clean Eating Playbook", "price": 16.99}},
+]
+_car_imgs = _ri_test.render_carousel(_car_slides, _Brand_test(handle="healt_h1000"), "nutrition", visual_seed=88)
+check("render_carousel writes crisp 4-slide deck including book CTA",
+      len(_car_imgs) == 4 and all(pathlib.Path(p).exists() for p in _car_imgs))
+for _cp in _car_imgs:
+    pathlib.Path(_cp).unlink(missing_ok=True)
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

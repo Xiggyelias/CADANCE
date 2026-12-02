@@ -259,67 +259,25 @@ def follow_link(
 
 # ── hosted link-in-bio ──────────────────────────────────────────────────────
 @app.get("/b/{handle}", response_class=HTMLResponse)
+@app.get("/books/{handle}", response_class=HTMLResponse)
 def bio_page(handle: str) -> Any:
     account = q1("SELECT * FROM accounts WHERE handle=?", (handle.lstrip("@"),))
     if not account:
         raise HTTPException(404, "not found")
     brand = brand_for(dict(account))
-    items = flinks.bio_links(int(account["id"]))
-    pal = brand.palette_for("general")
+    return HTMLResponse(flinks.build_landing_page_html(int(account["id"]), brand, handle))
 
-    def rgb(c):
-        return f"rgb({c[0]},{c[1]},{c[2]})"
 
-    cards = "\n".join(
-        f"""<a class="card" href="/l/{i['slug']}?s=bio">
-              <span class="label">{_esc(i['label'] or i['product'] or 'Open')}</span>
-              {f'<span class="price">${i["price"]:.2f}</span>'.replace('.00','') if i['price'] else ''}
-            </a>"""
-        for i in items
+@app.get("/books", response_class=HTMLResponse)
+@app.get("/store", response_class=HTMLResponse)
+def default_books_page() -> Any:
+    account = q1("SELECT * FROM accounts WHERE status='active' ORDER BY id LIMIT 1") or q1(
+        "SELECT * FROM accounts ORDER BY id LIMIT 1"
     )
-    if brand.blog_url:
-        blog_url = str(brand.blog_url).strip()
-        if not blog_url.startswith(("http://", "https://")):
-            blog_url = "https://" + blog_url
-        blog_url = flinks.with_utm(blog_url, campaign="profile", content="blog")
-        blog_card = (
-            f'<a class="card" href="{_esc(blog_url)}">'
-            '<span class="label">Read the blog</span>'
-            '<span class="price">Articles</span></a>'
-        )
-        cards = "\n".join(part for part in (blog_card, cards) if part)
-    if not cards:
-        cards = '<p class="empty">No links yet.</p>'
-
-    html = f"""<!doctype html><html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{_esc(brand.name)}</title>
-<meta name="description" content="{_esc(brand.niche)}">
-<style>
-*{{box-sizing:border-box;margin:0;padding:0}}
-body{{background:{rgb(pal.bg)};color:{rgb(pal.ink)};
- font:16px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
- min-height:100vh;display:flex;justify-content:center;padding:56px 20px}}
-.wrap{{width:100%;max-width:440px}}
-h1{{font-size:26px;letter-spacing:-.02em;margin-bottom:6px}}
-.sub{{color:{rgb(pal.ink_soft)};font-size:15px;margin-bottom:34px}}
-.card{{display:flex;justify-content:space-between;align-items:center;gap:12px;
- background:{rgb(pal.bg_alt)};color:inherit;text-decoration:none;
- padding:18px 20px;border-radius:14px;margin-bottom:12px;
- border:1px solid rgba(0,0,0,.06);transition:transform .15s,box-shadow .15s}}
-.card:hover{{transform:translateY(-2px);box-shadow:0 8px 24px rgba(0,0,0,.09)}}
-.label{{font-weight:600}}
-.price{{background:{rgb(pal.accent)};color:{rgb(pal.accent_ink)};
- font-size:13px;font-weight:700;padding:4px 10px;border-radius:99px;white-space:nowrap}}
-.empty{{color:{rgb(pal.ink_soft)}}}
-footer{{margin-top:36px;font-size:12px;color:{rgb(pal.ink_soft)};text-align:center}}
-</style></head><body><div class="wrap">
-<h1>{_esc(brand.name)}</h1>
-<p class="sub">{_esc(brand.niche)}</p>
-{cards}
-<footer>{_esc(brand.disclaimer)}</footer>
-</div></body></html>"""
-    return HTMLResponse(html)
+    if not account:
+        raise HTTPException(404, "no active storefront")
+    brand = brand_for(dict(account))
+    return HTMLResponse(flinks.build_landing_page_html(int(account["id"]), brand, str(account["handle"])))
 
 
 def _esc(s: str) -> str:
@@ -426,7 +384,7 @@ async def instagram_webhook(request: Request) -> Any:
                 continue
 
             post = q1(
-                "SELECT id FROM posts WHERE account_id=? AND ig_media_id=?",
+                "SELECT id, topic FROM posts WHERE account_id=? AND ig_media_id=?",
                 (account["id"], media_id),
             )
             ex(
@@ -443,7 +401,8 @@ async def instagram_webhook(request: Request) -> Any:
                 adapter = for_account(account)
                 status = dm.process_comment(
                     account,
-                    {"ig_comment": comment_id, "text": text, "from_user": user},
+                    {"ig_comment": comment_id, "text": text, "from_user": user,
+                     "post_topic": str((post or {}).get("topic") or "") if isinstance(post, dict) else str(post["topic"] or "") if post else ""},
                     adapter,
                 )
                 if status == "sent":
@@ -452,6 +411,30 @@ async def instagram_webhook(request: Request) -> Any:
                     handled += 1
             except Exception as exc:
                 log_event(f"webhook funnel failed: {exc}", level="error", scope="webhook")
+
+        # Handle direct Instagram inbox DMs (`entry[].messaging[]`)
+        for ev in entry.get("messaging", []):
+            msg_obj = ev.get("message") or {}
+            if msg_obj.get("is_echo"):
+                continue
+            sender_id = str((ev.get("sender") or {}).get("id") or "")
+            msg_id = str(msg_obj.get("mid") or "")
+            text = str(msg_obj.get("text") or "").strip()
+            if not sender_id or sender_id == ig_id or not msg_id or not text:
+                continue
+            if flags.dry_run():
+                continue
+            try:
+                adapter = for_account(account)
+                st = dm.process_direct_dm(
+                    account,
+                    {"sender_id": sender_id, "message_id": msg_id, "text": text},
+                    adapter,
+                )
+                if st == "sent":
+                    handled += 1
+            except Exception as exc:
+                log_event(f"webhook direct DM failed: {exc}", level="error", scope="webhook")
 
     return {"ok": True, "handled": handled}
 
@@ -1231,14 +1214,43 @@ def api_plan(account_id: int, payload: dict = Body(default={}), _: bool = Auth) 
 # ── links, funnel, analytics ────────────────────────────────────────────────
 @app.get("/api/accounts/{account_id}/links")
 def api_links(account_id: int, _: bool = Auth) -> Any:
+    acct = q1("SELECT handle FROM accounts WHERE id=?", (account_id,))
+    handle = str(acct["handle"]) if acct else ""
+    base_url = settings().public_url.rstrip("/")
     return {
         "links": flinks.link_stats(account_id),
-        "bio_url": flinks.bio_url(
-            q1("SELECT handle FROM accounts WHERE id=?", (account_id,))["handle"]  # type: ignore[index]
-        ),
-        "conversion_webhook": f"{settings().public_url.rstrip('/')}/c/"
-                              f"{flinks.conversion_token(account_id)}",
+        "bio_url": flinks.bio_url(handle),
+        "books_url": f"{base_url}/books/{handle.lstrip('@')}" if handle else f"{base_url}/books",
+        "conversion_webhook": f"{base_url}/c/{flinks.conversion_token(account_id)}",
     }
+
+
+@app.get("/api/accounts/{account_id}/landing-html")
+def api_landing_html(account_id: int, _: bool = Auth) -> Any:
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+    brand = brand_for(dict(account))
+    handle = str(account["handle"])
+    base_url = settings().public_url.rstrip("/")
+    html = flinks.build_landing_page_html(account_id, brand, handle, standalone=True)
+    return {
+        "html": html,
+        "live_url": flinks.bio_url(handle),
+        "books_url": f"{base_url}/books/{handle.lstrip('@')}",
+    }
+
+
+@app.post("/api/accounts/{account_id}/funnel/sync")
+def api_sync_funnel(account_id: int, _: bool = Auth) -> Any:
+    account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account:
+        raise HTTPException(404, "no such account")
+    brand = brand_for(dict(account))
+    dm.reconcile_book_rules(account_id, brand)
+    from .. import mongo_sync
+    mongo_sync.push_async("funnel_sync")
+    return {"ok": True, **dm.funnel_stats(account_id)}
 
 
 @app.post("/api/accounts/{account_id}/links")

@@ -118,21 +118,28 @@ def keyword_from_label(label: str) -> str:
     return candidates[-1].upper()
 
 
+_BOOK_INTENT_RE = re.compile(
+    r"(?i)\b(book|books|ebook|ebooks|guide|guides|blueprint|playbook|masterclass|"
+    r"buy|purchase|price|cost|how much|link|links|send|store|shop|bundle|selar|"
+    r"gumroad|interested|want this|need this|send me|get it|checkout)\b"
+)
+
+
 def _build_pitch_reply(
-    label: str, price_s: str, url: str, topics: list[str], *, description: str = ""
+    label: str, price_s: str, url: str, topics: list[str], *, description: str = "",
+    store_url: str = "",
 ) -> str:
-    """Draft an honest, value-led guide pitch delivered via Instagram Private Replies."""
+    """Draft an honest, value-led guide pitch delivered via Instagram Comment DM or Inbox."""
     low = (label or "").lower()
     tset = set(topics)
     if description and len(description.strip()) > 30:
         clean_desc = " ".join(description.strip().split())[:220]
         bullets = f"Inside you get:\n• {clean_desc}\n• Educational, step-by-step routines built for real schedules"
-    elif "clean eating" in low or "playbook" in low or "nutrition" in tset:
+    elif "lifetime" in low or "access" in low or "bundle" in low:
         bullets = (
             "Inside you get:\n"
-            "• Hidden pantry sugar aliases & label swaps simplified\n"
-            "• Savory everyday meal prep combinations that steady afternoon focus\n"
-            "• Flexible weekday kitchen checklists"
+            "• Full instant digital access — no recurring subscription\n"
+            "• Step-by-step wellness, nutrition, energy & habit checklists"
         )
     elif "skin" in low or "reset" in low or "skincare" in tset:
         bullets = (
@@ -141,19 +148,32 @@ def _build_pitch_reply(
             "• Common ingredient pairings to simplify AM/PM routines\n"
             "• Practical daily skin habit guides"
         )
-    elif "sleep" in low or "energy" in low or "energy" in tset:
+    elif "sleep" in low or "energy architecture" in low or ("energy" in tset and "metabolism" not in low):
         bullets = (
             "Inside you get:\n"
             "• Morning light, caffeine & rest timing frameworks\n"
             "• Afternoon slump prevention swaps\n"
             "• Calmer evening wind-down routines"
         )
-    elif "metabolism" in low or "fat loss" in low or "workout" in low or tset & {"weight_loss", "fitness"}:
+    elif "fat loss" in low or "workout" in low or "blueprint" in low or tset & {"weight_loss", "fitness"}:
         bullets = (
             "Inside you get:\n"
-            "• Repeatable home strength & walking foundations\n"
-            "• Hunger-steady everyday meal structures\n"
+            "• Repeatable 30-day home strength & walking foundations\n"
+            "• Hunger-steady everyday meal structures without crash diets\n"
             "• Practical habit progression guides"
+        )
+    elif "metabolism" in low:
+        bullets = (
+            "Inside you get:\n"
+            "• Daily movement, recovery & metabolic habit frameworks\n"
+            "• Steady afternoon energy strategies without stimulants"
+        )
+    elif "clean eating" in low or "meal prep" in low or "playbook" in low or "nutrition" in tset:
+        bullets = (
+            "Inside you get:\n"
+            "• Hidden pantry sugar aliases & label swaps simplified\n"
+            "• 15-minute weekday meal prep & savory bowl frameworks\n"
+            "• Steady energy checklists for busy schedules"
         )
     else:
         bullets = (
@@ -162,32 +182,91 @@ def _build_pitch_reply(
             "• Clear step-by-step checklists built for busy weekdays"
         )
 
+    store_line = f"\n\nBrowse all guides here:\n{store_url}" if store_url else ""
     return (
-        f"Here is your copy of {label}{price_s} as promised 👇\n"
+        f"Here is your copy of {label}{price_s} 👇\n"
         f"{url}\n\n"
-        f"{bullets}\n\n"
-        "This is a general educational guide (not personal medical advice). "
-        "Check the linked page for full contents, current price, and details."
+        f"{bullets}"
+        f"{store_line}\n\n"
+        "One-time purchase with instant digital access (general educational guide, not medical advice)."
     )
 
 
-def ensure_rules_for_brand(account_id: int, brand) -> int:
-    """Create a rule per product so every keyword CTA has something behind it.
+def build_book_catalog_dm(account: dict[str, Any], incoming_text: str = "", *, post_topic: str = "") -> tuple[str, dict[str, Any] | None]:
+    """Select either the matched guide pitch or the complete digital bookstore shelf DM."""
+    account_id = int(account["id"])
+    handle = str(account.get("handle") or "").strip().lstrip("@")
+    store_url = flinks.bio_url(handle) if handle else ""
+    rules = [dict(r) for r in q("SELECT * FROM dm_rules WHERE account_id=? AND active=1 ORDER BY id ASC", (account_id,))]
+    text = str(incoming_text or "").strip()
 
-    Keywords must be unique per account — two products sharing one trigger
-    means whichever rule matches first answers both, and half your buyers get
-    the wrong link.
-    """
+    # 1. Exact keyword rule match
+    for r in rules:
+        if _matches(str(r.get("keyword") or ""), text):
+            body = str(r.get("reply_text") or "")
+            if store_url and store_url not in body:
+                body = f"{body}\n\nAll guides: {store_url}"
+            return body, r
+
+    # 2. Match by topic clues in message or post_topic
+    low = text.lower()
+    hint_topic = post_topic.lower()
+    for t, words in (
+        ("skincare", ("skin", "acne", "glow", "cleanser", "serum", "barrier")),
+        ("weight_loss", ("fat", "weight", "workout", "gym", "steps", "lose")),
+        ("energy", ("sleep", "nap", "fatigue", "tired", "energy", "focus")),
+        ("nutrition", ("eat", "food", "meal", "sugar", "label", "prep", "diet")),
+    ):
+        if any(w in low for w in words):
+            hint_topic = t
+            break
+
+    topic_kw = TOPIC_KEYWORD.get(hint_topic, "")
+    if topic_kw:
+        matched_rule = next((r for r in rules if str(r.get("keyword") or "").upper() == topic_kw), None)
+        if matched_rule:
+            body = str(matched_rule.get("reply_text") or "")
+            if store_url and store_url not in body:
+                body = f"{body}\n\nBrowse all guides: {store_url}"
+            return body, matched_rule
+
+    # 3. Full Digital Library DM (shows every book + direct checkout links + storefront page)
+    bio = flinks.bio_links(account_id)
+    if bio:
+        lines = ["Here is our complete official digital guide library 👇\n"]
+        for b in bio[:6]:
+            title = str(b.get("label") or b.get("product") or "Guide").strip()
+            p = float(b.get("price") or 0)
+            ps = f" (${p:.2f})".rstrip("0").rstrip(".") if p > 0 else ""
+            lines.append(f"• {title}{ps}\n  {b['short_url']}")
+        if store_url:
+            lines.append(f"\nOr view all guides in one place:\n{store_url}")
+        return "\n".join(lines)[:1900], (rules[0] if rules else None)
+
+    return "", None
+
+
+def reconcile_book_rules(account_id: int, brand) -> int:
+    """Refresh auto-generated book pitches & links cleanly without breaking custom keywords."""
+    flinks.ensure_default_links(account_id, brand)
+    ensure_rules_for_brand(account_id, brand, update_existing=True)
+    return 1
+
+
+def ensure_rules_for_brand(account_id: int, brand, *, update_existing: bool = False) -> int:
+    """Create (and optionally refresh) a DM rule per book so every trigger links accurately."""
     created = 0
     bio = {l["product"]: l for l in flinks.bio_links(account_id)}
+    acct_row = q1("SELECT handle FROM accounts WHERE id=?", (account_id,))
+    store_url = flinks.bio_url(acct_row["handle"]) if acct_row and acct_row["handle"] else ""
     taken = {
         r["keyword"] for r in q("SELECT keyword FROM dm_rules WHERE account_id=?",
                                 (account_id,))
     }
 
     by_link = {
-        int(r["link_id"]): str(r["keyword"])
-        for r in q("SELECT link_id, keyword FROM dm_rules WHERE account_id=? AND link_id IS NOT NULL", (account_id,))
+        int(r["link_id"]): dict(r)
+        for r in q("SELECT id, link_id, keyword, reply_text FROM dm_rules WHERE account_id=? AND link_id IS NOT NULL", (account_id,))
     }
 
     for product in (getattr(brand, "products", []) or []):
@@ -199,10 +278,11 @@ def ensure_rules_for_brand(account_id: int, brand) -> int:
         url = link["short_url"] if link else product.get("url", "")
 
         if link_id and link_id in by_link:
-            keyword = by_link[link_id]
+            existing_rule = by_link[link_id]
+            keyword = str(existing_rule["keyword"])
+            if not update_existing:
+                continue
         else:
-            # Try, in order: the product's own name, its topic's default, the
-            # brand's fallbacks, then a numbered variant.
             options = [
                 keyword_from_label(label),
                 *(TOPIC_KEYWORD[t] for t in topics if t in TOPIC_KEYWORD),
@@ -216,13 +296,13 @@ def ensure_rules_for_brand(account_id: int, brand) -> int:
                     n += 1
                 keyword = f"{base}{n}"
             taken.add(keyword)
-            if link_id:
-                by_link[link_id] = keyword
 
         price = product.get("price")
         price_s = f" (${price:.2f})".rstrip("0").rstrip(".") if price else ""
         text = _build_pitch_reply(
-            label, price_s, url, topics, description=str(product.get("description") or ""),
+            label, price_s, url, topics,
+            description=str(product.get("description") or ""),
+            store_url=store_url,
         )
         create_rule(account_id, keyword, reply_text=text, link_id=link_id)
         created += 1
@@ -266,10 +346,37 @@ def process_comment(
         "SELECT * FROM dm_rules WHERE account_id=? AND active=1", (account_id,)
     )
     rule = next((dict(r) for r in rules if _matches(r["keyword"], text)), None)
-    if not rule:
+    body = ""
+    public_reply = ""
+    kw_label = ""
+    if rule:
+        body = str(rule["reply_text"])
+        if rule.get("link_id"):
+            link = q1("SELECT slug FROM links WHERE id=?", (rule["link_id"],))
+            if link and flinks.short_url(link["slug"]) not in body:
+                body += f"\n{flinks.short_url(link['slug'])}"
+        public_reply = str(rule.get("public_reply") or "")
+        kw_label = str(rule.get("keyword") or "")
+    elif _BOOK_INTENT_RE.search(text):
+        # Never auto-answer potential medical questions via the general intent matcher
+        try:
+            from . import engage as _eng
+            if _eng.classify_comment(text) == "medical":
+                return "no_match"
+        except Exception:
+            pass
+        body, matched_rule = build_book_catalog_dm(
+            account, text, post_topic=str(comment.get("post_topic") or ""),
+        )
+        if not body:
+            return "no_match"
+        rule = matched_rule or {"id": None, "keyword": "CATALOG", "cap_per_day": 150, "public_reply": DEFAULT_PUBLIC_REPLY}
+        public_reply = DEFAULT_PUBLIC_REPLY
+        kw_label = str(rule.get("keyword") or "CATALOG")
+    else:
         return "no_match"
 
-    if sent_today(int(rule["id"])) >= int(rule["cap_per_day"]):
+    if rule.get("id") and sent_today(int(rule["id"])) >= int(rule["cap_per_day"]):
         ex(
             """INSERT OR IGNORE INTO dm_log(account_id,rule_id,comment_id,ig_user,
                    status,detail,ts) VALUES(?,?,?,?,'capped','daily cap',?)""",
@@ -281,49 +388,94 @@ def process_comment(
     if not ok:
         return f"ratelimited: {reason}"
 
-    body = rule["reply_text"]
-    if rule.get("link_id"):
-        link = q1("SELECT slug FROM links WHERE id=?", (rule["link_id"],))
-        if link and flinks.short_url(link["slug"]) not in body:
-            body += f"\n{flinks.short_url(link['slug'])}"
-
     sent = adapter.private_reply(comment_id, body)
     if sent:
-        record(account_id, "dm", ok=True, detail=rule["keyword"])
+        record(account_id, "dm", ok=True, detail=kw_label)
     else:
-        note_failure(account_id, "dm", detail=f"DM reply failed on {rule['keyword']}")
+        note_failure(account_id, "dm", detail=f"DM reply failed on {kw_label}")
 
     ex(
         """INSERT OR IGNORE INTO dm_log(account_id,rule_id,comment_id,ig_user,
                status,detail,ts) VALUES(?,?,?,?,?,?,?)""",
-        (account_id, rule["id"], comment_id, comment.get("from_user", ""),
-         "sent" if sent else "failed", rule["keyword"], now()),
+        (account_id, rule.get("id"), comment_id, comment.get("from_user", ""),
+         "sent" if sent else "failed", kw_label, now()),
     )
 
     if sent:
-        ex("UPDATE dm_rules SET sent_count = sent_count + 1 WHERE id=?", (rule["id"],))
-        if rule.get("public_reply"):
+        if rule.get("id"):
+            ex("UPDATE dm_rules SET sent_count = sent_count + 1 WHERE id=?", (rule["id"],))
+        if public_reply:
             okc, _ = check(account_id, "comment_reply")
             if okc:
                 human_delay(2.2, 0.8)
-                if adapter.reply_to_comment(comment_id, _pick_public_reply(rule["public_reply"])):
+                if adapter.reply_to_comment(comment_id, _pick_public_reply(public_reply)):
                     record(account_id, "comment_reply", detail="funnel ack")
         log_event(
-            f"DM funnel fired on “{rule['keyword']}” for @{comment.get('from_user','?')}",
+            f"DM funnel fired on “{kw_label}” for @{comment.get('from_user','?')}",
             scope="dm", account_id=account_id,
         )
         return "sent"
     return "failed"
 
 
+def process_direct_dm(account: dict[str, Any], msg: dict[str, Any], adapter) -> str:
+    """Respond to someone who directly messaged the Instagram inbox with book links."""
+    from .. import flags
+
+    account_id = int(account["id"])
+    if flags.dry_run() and getattr(adapter, "name", "") != "mock":
+        return "dry_run"
+    if account.get("status") != "active":
+        return "account_inactive"
+    sender_id = str(msg.get("sender_id") or "").strip()
+    message_id = str(msg.get("message_id") or "").strip()
+    text = str(msg.get("text") or "").strip()
+    if not sender_id or not message_id or not text:
+        return "no_id"
+
+    dedupe_key = f"dm:{message_id}"
+    if q1("SELECT 1 FROM dm_log WHERE comment_id=?", (dedupe_key,)):
+        return "skipped_dupe"
+
+    body, rule = build_book_catalog_dm(account, text)
+    if not body:
+        return "no_catalog"
+
+    ok, reason = check(account_id, "dm")
+    if not ok:
+        return f"ratelimited: {reason}"
+
+    sent = adapter.send_dm(sender_id, body)
+    kw = str((rule or {}).get("keyword") or "INBOX")
+    if sent:
+        record(account_id, "dm", ok=True, detail=f"dm:{kw}")
+        log_event(
+            f"answered direct DM from @{msg.get('from_user') or sender_id} with book guide ({kw})",
+            scope="dm", account_id=account_id,
+        )
+    else:
+        note_failure(account_id, "dm", detail=f"Direct DM reply failed ({kw})")
+
+    ex(
+        """INSERT OR IGNORE INTO dm_log(account_id,rule_id,comment_id,ig_user,
+               status,detail,ts) VALUES(?,?,?,?,?,?,?)""",
+        (account_id, (rule or {}).get("id"), dedupe_key,
+         str(msg.get("from_user") or sender_id),
+         "sent" if sent else "failed", kw, now()),
+    )
+    if sent and (rule or {}).get("id"):
+        ex("UPDATE dm_rules SET sent_count = sent_count + 1 WHERE id=?", (rule["id"],))
+    return "sent" if sent else "failed"
+
+
 def scan_and_fulfil(account: dict[str, Any], lookback_posts: int = 12) -> dict[str, int]:
-    """Pull recent comments and run the funnel over them."""
+    """Pull recent comments & direct DMs and deliver tailored book guides."""
     account_id = int(account["id"])
     adapter = for_account(account)
-    stats = {"seen": 0, "sent": 0, "skipped": 0, "failed": 0}
+    stats = {"seen": 0, "sent": 0, "skipped": 0, "failed": 0, "inbox_sent": 0}
 
     posts = q(
-        """SELECT id, ig_media_id FROM posts
+        """SELECT id, ig_media_id, topic FROM posts
             WHERE account_id=? AND status='published' AND ig_media_id != ''
               AND format IN ('reel','carousel','image')
             ORDER BY published_at DESC LIMIT ?""",
@@ -353,7 +505,8 @@ def scan_and_fulfil(account: dict[str, Any], lookback_posts: int = 12) -> dict[s
 
             result = process_comment(
                 account,
-                {"ig_comment": c.comment_id, "text": c.text, "from_user": c.from_user},
+                {"ig_comment": c.comment_id, "text": c.text, "from_user": c.from_user,
+                 "post_topic": str(post["topic"] or "")},
                 adapter,
             )
             if result == "sent":
@@ -365,6 +518,21 @@ def scan_and_fulfil(account: dict[str, Any], lookback_posts: int = 12) -> dict[s
                 stats["failed"] += 1
             else:
                 stats["skipped"] += 1
+
+    fetch_inbox = getattr(adapter, "fetch_dm_messages", None)
+    if callable(fetch_inbox) and not flags.dry_run():
+        try:
+            for dm_msg in (fetch_inbox(limit=15) or []):
+                stats["seen"] += 1
+                res = process_direct_dm(account, dm_msg, adapter)
+                if res == "sent":
+                    stats["sent"] += 1
+                    stats["inbox_sent"] += 1
+                    human_delay(2.0)
+                elif res == "failed":
+                    stats["failed"] += 1
+        except Exception as exc:
+            log_event(f"inbox DM scan skipped: {exc}", level="debug", scope="dm")
 
     return stats
 

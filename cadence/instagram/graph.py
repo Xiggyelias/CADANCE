@@ -481,6 +481,47 @@ class GraphAdapter(Adapter):
             log_event(f"dm failed: {exc}", level="warn", scope="graph")
             return False
 
+    def fetch_dm_messages(self, limit: int = 15) -> list[dict[str, Any]]:
+        """Poll recent incoming direct Instagram DMs (requires instagram_manage_messages)."""
+        try:
+            data = self.get(
+                f"{self.ig_user_id}/conversations",
+                platform="instagram",
+                fields="id,updated_time,messages.limit(6){id,message,from,created_time}",
+                limit=max(1, min(25, int(limit))),
+            )
+        except PublishError as exc:
+            msg = str(exc)
+            if "permission" in msg.lower() or "capability" in msg.lower() or "100" in msg:
+                return []
+            log_event(f"DM inbox fetch skipped: {msg[:180]}", level="debug", scope="graph")
+            return []
+
+        inbox: list[dict[str, Any]] = []
+        for conv in data.get("data") or []:
+            msgs = (conv.get("messages") or {}).get("data") or []
+            if not msgs:
+                continue
+            # Inspect the latest message only so we respond once to the open thread turn
+            latest = msgs[0]
+            sender = latest.get("from") or {}
+            sender_id = str(sender.get("id") or "")
+            if not sender_id or sender_id == str(self.ig_user_id):
+                continue
+            text = str(latest.get("message") or "").strip()
+            msg_id = str(latest.get("id") or "").strip()
+            if not msg_id or not text:
+                continue
+            inbox.append({
+                "message_id": msg_id,
+                "conversation_id": str(conv.get("id") or ""),
+                "sender_id": sender_id,
+                "from_user": str(sender.get("username") or sender_id),
+                "text": text,
+                "ts": _parse_ts(str(latest.get("created_time") or "")),
+            })
+        return inbox
+
     def update_bio_link(self, url: str) -> bool:
         # Instagram exposes no write access to profile fields. The link-in-bio
         # router exists precisely so you only ever paste one URL by hand.
