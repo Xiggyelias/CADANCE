@@ -103,6 +103,35 @@ function when(ts) {
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
          d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
+function scheduledAt(ts, timezone) {
+  if (!ts) return '—';
+  const date = new Date(Number(ts) * 1000);
+  const options = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+  try {
+    return new Intl.DateTimeFormat(undefined, { ...options, timeZone: timezone || undefined }).format(date);
+  } catch (_) {
+    return new Intl.DateTimeFormat(undefined, options).format(date);
+  }
+}
+function nextUploadLabel(account) {
+  const ts = Number(account?.next_publish_at) || 0;
+  if (!ts) return '—';
+  const whenAt = scheduledAt(ts, account.timezone);
+  return ts <= Date.now() / 1000 ? `Overdue · ${whenAt}` : whenAt;
+}
+function nextUploadValue(account) {
+  const ts = Number(account?.next_publish_at) || 0;
+  if (!ts) return '—';
+  return ts <= Date.now() / 1000 ? 'Overdue' : scheduledAt(ts, account.timezone);
+}
+function nextUploadDetail(account) {
+  const ts = Number(account?.next_publish_at) || 0;
+  if (!ts) return 'No upload scheduled';
+  const timezone = account.timezone || 'Local time';
+  return ts <= Date.now() / 1000
+    ? `Scheduled ${scheduledAt(ts, account.timezone)} · ${timezone}`
+    : timezone;
+}
 const clock = (ts) => ts
   ? new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
   : '';
@@ -414,7 +443,7 @@ function pipelineStrip(st, a, o) {
   const ringCls = !o?.scheduler?.running ? 'off' : shStatus === 'cooldown' ? 'warn' : '';
   const nextIso = st?.pipeline?.next_runs?.publish || st?.pipeline?.next_runs?.render;
   const nextTick = nextIso ? when(Math.floor(Date.parse(nextIso) / 1000)) : 'active';
-  const nextPost = a?.next_publish_at ? when(a.next_publish_at) : 'none queued';
+  const nextPost = a?.next_publish_at ? nextUploadLabel(a) : 'none queued';
 
   return `<div class="studio-strip">
     <div class="studio-pulse">
@@ -663,8 +692,7 @@ V.overview = () => {
       a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync')}
     ${statCard('Reel Views', a.measured_reels ? fmt(reelPlays) : '—',
       a.metrics_updated_at ? `${a.measured_reels || 0} tracked` : 'Pending insights', 'sage')}
-    ${statCard('Next Upload', a.next_publish_at ? when(a.next_publish_at) : '—',
-      esc(a.timezone || 'Local time'))}
+    ${statCard('Next Upload', nextUploadValue(a), nextUploadDetail(a))}
   </div>`;
 
   const workflow = [
