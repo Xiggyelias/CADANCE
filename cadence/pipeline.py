@@ -28,7 +28,7 @@ from .content import (atomizer, audio, ingest, render_hyperframes,
 from .content.brand import Brand
 from .content.strategy import plan_ahead, learn as learn_arms, recycle_winners
 from .db import (ex, jdump, jload, log_event, now, q, q1, rows_to_dicts,
-                 story_content_fingerprint)
+                 story_content_fingerprint, tx)
 from .funnel import links as flinks
 from .growth import dm, engage
 from .instagram import effective_capabilities, for_account
@@ -71,12 +71,26 @@ def _fail(post_id: int, message: str, *, retryable: bool, retry_status: str) -> 
     if retryable and attempts < MAX_PUBLISH_ATTEMPTS:
         status = retry_status
     ex(
-        "UPDATE posts SET status=?, error=?, attempts=?, render_started_at=0 WHERE id=?",
+        "UPDATE posts SET status=?, error=?, attempts=?, render_started_at=0, publish_started_at=0 WHERE id=?",
         (status, message[:400], attempts, post_id),
     )
     log_event(
         f"post {post_id} failed ({attempts}/{MAX_PUBLISH_ATTEMPTS}): {message}",
         level="error", scope="pipeline",
+    )
+
+
+def _mark_publish_uncertain(post_id: int, message: str) -> None:
+    """Hold an ambiguous publish so a retry cannot create a second IG post."""
+    note = "PUBLISH_UNCERTAIN: " + message[:350]
+    ex(
+        """UPDATE posts SET status='failed', error=?, review_note=?,
+                  publish_started_at=0 WHERE id=?""",
+        (note[:400], note[:400], post_id),
+    )
+    log_event(
+        f"post {post_id} publish outcome is uncertain; check Instagram before retrying",
+        level="error", scope="pipeline", post_id=post_id,
     )
 
 
@@ -677,7 +691,19 @@ def publish_post(post_id: int) -> bool:
         log_event(f"publish held for post {post_id}: {reason}", scope="pipeline")
         return False
 
-    ex("UPDATE posts SET status='publishing' WHERE id=?", (post_id,))
+    with tx() as conn:
+        claimed = conn.execute(
+            """UPDATE posts SET status='publishing', publish_started_at=?
+                 WHERE id=? AND status IN ('approved','ready','awaiting_approval')""",
+            (now(), post_id),
+        )
+        claim_ok = claimed.rowcount == 1
+    if not claim_ok:
+        log_event(
+            f"publish skipped for post {post_id}; another worker already claimed it",
+            level="debug", scope="pipeline", post_id=post_id,
+        )
+        return False
 
     try:
         adapter = for_account(dict(account))
@@ -742,6 +768,9 @@ def publish_post(post_id: int) -> bool:
         _fail(post_id, str(exc), retryable=False, retry_status="approved")
         return False
     except PublishError as exc:
+        if exc.code == "publish_uncertain":
+            _mark_publish_uncertain(post_id, str(exc))
+            return False
         _fail(post_id, str(exc), retryable=exc.retryable, retry_status="approved")
         note_failure(account_id, "publish", str(exc)[:120], code=exc.code)
         return False
@@ -755,7 +784,7 @@ def publish_post(post_id: int) -> bool:
         audio.mark_track_used(account_id, spec.audio_id)
     ex(
         """UPDATE posts SET status='published', published_at=?, ig_media_id=?,
-               permalink=?, error='' WHERE id=?""",
+               permalink=?, error='', review_note='', publish_started_at=0 WHERE id=?""",
         (now(), result.media_id, result.permalink, post_id),
     )
     log_event(f"published post {post_id} → {result.permalink or result.media_id}",
@@ -935,10 +964,13 @@ def job_watchdog() -> dict[str, Any]:
                           re-slotted rather than left in the past
       stuck rendering   → released back to 'planned' (a crash mid-render
                           leaves this status with no job polling it)
+      stuck publishing  → held for Instagram confirmation; auto-retry could
+                          duplicate a post that reached Instagram before a crash
     """
     from .content.strategy import next_slots
 
-    report = {"reslotted": 0, "released": 0, "stranded": 0, "repaired": 0}
+    report = {"reslotted": 0, "released": 0, "stranded": 0, "repaired": 0,
+              "publish_uncertain": 0}
     cutoff = now() - OVERDUE_GRACE_S
 
     for account in active_accounts():
@@ -960,21 +992,45 @@ def job_watchdog() -> dict[str, Any]:
         # A render that died leaves 'rendering' behind, which no job polls.
         released = q(
             """SELECT id FROM posts
-                WHERE account_id=? AND (
-                    (status='rendering' AND (
-                        (render_started_at>0 AND render_started_at < ?)
-                        OR (render_started_at=0 AND
-                            (created_at < ? OR scheduled_at < ?))
-                    ))
-                    OR (status='publishing' AND scheduled_at < ?)
+                WHERE account_id=? AND status='rendering' AND (
+                    (render_started_at>0 AND render_started_at < ?)
+                    OR (render_started_at=0 AND
+                        (created_at < ? OR scheduled_at < ?))
                 )""",
             (account_id, now() - OVERDUE_GRACE_S,
-             now() - OVERDUE_GRACE_S, cutoff, cutoff),
+             now() - OVERDUE_GRACE_S, cutoff),
         )
         for row in released:
             ex("UPDATE posts SET status='planned', media_json='[]', render_started_at=0 WHERE id=?",
                (int(row["id"]),))
             report["released"] += 1
+
+        uncertain = q(
+            """SELECT id FROM posts
+                WHERE account_id=? AND status='publishing'
+                  AND ((publish_started_at>0 AND publish_started_at < ?)
+                       OR (publish_started_at=0 AND scheduled_at < ?))""",
+            (account_id, now() - OVERDUE_GRACE_S, cutoff),
+        )
+        for row in uncertain:
+            post_id = int(row["id"])
+            message = (
+                "PUBLISH_UNCERTAIN: The worker stopped during publish. Check Instagram; "
+                "retry only after confirming this post is absent."
+            )
+            with tx() as conn:
+                changed = conn.execute(
+                    """UPDATE posts SET status='failed', error=?, review_note=?,
+                              publish_started_at=0 WHERE id=? AND status='publishing'""",
+                    (message, message, post_id),
+                ).rowcount
+            if not changed:
+                continue
+            report["publish_uncertain"] += 1
+            log_event(
+                f"post {post_id} stopped during publish; held for an Instagram check before retry",
+                level="error", scope="watchdog", account_id=account_id, post_id=post_id,
+            )
 
         overdue = q(
             """SELECT id, status FROM posts

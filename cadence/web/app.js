@@ -848,7 +848,9 @@ function audioTag(a) {
 }
 
 function postCard(p) {
-  const [cls, label] = STATUS[p.status] || ['idle', p.status];
+  const publishUncertain = String(p.error || '').startsWith('PUBLISH_UNCERTAIN:');
+  const [cls, statusLabel] = STATUS[p.status] || ['idle', p.status];
+  const label = publishUncertain ? 'Check Instagram' : statusLabel;
   const m = p.metrics || {};
   const open = S.expanded.has(p.id);
   const vidSrc = (p.media || []).find(isVideoUrl);
@@ -879,8 +881,11 @@ function postCard(p) {
         <button class="btn ghost sm" onclick="UI.publishNow(${p.id})">Publish now</button>
         <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
   } else if (p.status === 'failed') {
-    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Re-render</button>
-      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+    acts = publishUncertain
+      ? `<button class="btn sm" onclick="UI.retryUncertain(${p.id})">Retry after checking Instagram</button>
+        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`
+      : `<button class="btn sm" onclick="UI.rerender(${p.id})">Re-render</button>
+        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
   } else if (p.status === 'planned') {
     acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Render now</button>
       <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
@@ -891,7 +896,7 @@ function postCard(p) {
     acts = `<a class="btn ghost sm" href="${esc(safeUrl(p.permalink))}" target="_blank" rel="noopener">View</a>`;
   }
   acts = `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Screen</button>` + acts;
-  acts += `<button class="btn ghost sm" onclick="UI.editPost(${p.id})">Edit</button>`;
+  if (!publishUncertain) acts += `<button class="btn ghost sm" onclick="UI.editPost(${p.id})">Edit</button>`;
 
   return `<article class="post">
     ${thumb}
@@ -905,8 +910,8 @@ function postCard(p) {
         <span class="hint" style="margin-left:auto">${when(p.published_at || p.scheduled_at)}</span>
       </div>
       <div class="ttl">${esc(p.title)}</div>
-      ${p.review_note ? `<div class="review-note"><b>Source check needed</b><br>${esc(p.review_note)}
-        ${p.source_url ? `<br>Source: <a href="${esc(safeUrl(p.source_url))}" target="_blank" rel="noopener">${esc(p.source_title || 'Open article')}</a>` : '<br>Source link unavailable; check the account library.'}</div>` : ''}
+      ${p.review_note ? `<div class="review-note"><b>${publishUncertain ? 'Check Instagram before retrying' : 'Source check needed'}</b><br>${esc(p.review_note)}
+        ${publishUncertain ? '' : (p.source_url ? `<br>Source: <a href="${esc(safeUrl(p.source_url))}" target="_blank" rel="noopener">${esc(p.source_title || 'Open article')}</a>` : '<br>Source link unavailable; check the account library.')}</div>` : ''}
       <div class="cap ${open ? 'open' : ''}" onclick="UI.toggle(${p.id})"
            title="${esc(open ? 'Collapse' : 'Click to read the whole caption')}"
         >${esc(p.caption)}</div>
@@ -1774,6 +1779,17 @@ const UI = {
     UI.loadView();
   },
   async skip(id)    { await act(() => API.post(`/api/posts/${id}/skip`), 'Skipped'); UI.loadView(); },
+  async retryUncertain(id) {
+    const confirmed = window.confirm(
+      'First check Instagram for this Reel. Retry only if you confirmed it is not already published. Continue?'
+    );
+    if (!confirmed) return;
+    const r = await act(
+      () => API.post(`/api/posts/${id}/retry-uncertain`, { confirmed_not_published: true })
+    );
+    toast(r.ok ? 'Published' : `Not published: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
+    await UI.loadView();
+  },
   async publishNow(id) {
     toast('Publishing…');
     const r = await act(() => API.post(`/api/posts/${id}/publish`));
@@ -1877,7 +1893,10 @@ const UI = {
       : '<div class="hint">Single-frame caption post.</div>';
 
     let actionBtns = `<button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.editPost(${p.id})">Edit</button>`;
-    if (p.status === 'planned' || p.status === 'failed') {
+    const publishUncertain = String(p.error || '').startsWith('PUBLISH_UNCERTAIN:');
+    if (p.status === 'failed' && publishUncertain) {
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.retryUncertain(${p.id})">Retry only if absent on Instagram</button>`;
+    } else if (p.status === 'planned' || p.status === 'failed') {
       actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.rerender(${p.id})">Render MP4 now</button>` + actionBtns;
     } else if (p.status === 'awaiting_approval') {
       const approveLabel = p.review_note ? 'I checked the source — approve' : 'Approve';
@@ -1902,9 +1921,9 @@ const UI = {
       </div>
       <div class="screen-room">
         <div>
-          ${p.review_note ? `<div class="review-note"><b>Source check needed before approval</b><br>${esc(p.review_note)}
-            ${p.source_url ? `<br>Source: <a href="${esc(safeUrl(p.source_url))}" target="_blank" rel="noopener">${esc(p.source_title || 'Open article')}</a>` : '<br>Source link unavailable; check the account library.'}
-            <br>Check the source material and edit any unsupported wording before approving.</div>` : ''}
+          ${p.review_note ? `<div class="review-note"><b>${publishUncertain ? 'Check Instagram before retrying' : 'Source check needed before approval'}</b><br>${esc(p.review_note)}
+            ${publishUncertain ? '' : (p.source_url ? `<br>Source: <a href="${esc(safeUrl(p.source_url))}" target="_blank" rel="noopener">${esc(p.source_title || 'Open article')}</a>` : '<br>Source link unavailable; check the account library.')}
+            ${publishUncertain ? '' : '<br>Check the source material and edit any unsupported wording before approving.'}</div>` : ''}
           ${stageHtml}
           ${pager}
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;justify-content:center">${actionBtns}</div>

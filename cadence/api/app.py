@@ -35,7 +35,7 @@ from ..config import MAX_POSTS_PER_DAY, encrypt, settings
 from ..content import atomizer, audio, captions, hashtags, ingest, strategy
 from ..content.brand import PALETTES, Brand
 from ..db import (
-    ex, init_db, jdump, jload, log_event, now, q, q1, row_to_dict, rows_to_dicts,
+    ex, init_db, jdump, jload, log_event, now, q, q1, row_to_dict, rows_to_dicts, tx,
 )
 from ..funnel import links as flinks
 from ..growth import dm, engage
@@ -996,15 +996,47 @@ def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth
 
 @app.post("/api/posts/{post_id}/approve")
 def api_approve(post_id: int, payload: dict = Body(default={}), _: bool = Auth) -> Any:
-    post = q1("SELECT status,review_note FROM posts WHERE id=?", (post_id,))
+    post = q1("SELECT status,review_note,error FROM posts WHERE id=?", (post_id,))
     if not post:
         raise HTTPException(404, "no such post")
+    if str(post["error"] or "").startswith("PUBLISH_UNCERTAIN:"):
+        raise HTTPException(409, "Check Instagram first; use the confirmed retry action only if this post is absent.")
     if post["review_note"] and not payload.get("source_reviewed"):
         raise HTTPException(409, "Review the source and confirm before approving this post.")
     if post["status"] not in ("awaiting_approval", "ready", "failed"):
         raise HTTPException(409, "This post is not waiting for approval.")
-    ex("UPDATE posts SET status='approved', error='' WHERE id=?", (post_id,))
+    with tx() as conn:
+        changed = conn.execute(
+            """UPDATE posts SET status='approved', error=''
+                 WHERE id=? AND status IN ('awaiting_approval','ready','failed')""",
+            (post_id,),
+        ).rowcount
+    if changed != 1:
+        raise HTTPException(409, "This post changed while you were reviewing it.")
     return {"ok": True}
+
+
+@app.post("/api/posts/{post_id}/retry-uncertain")
+def api_retry_uncertain(post_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
+    if not payload.get("confirmed_not_published"):
+        raise HTTPException(400, "Confirm that you checked Instagram and this post is not live.")
+    post = q1("SELECT status,error FROM posts WHERE id=?", (post_id,))
+    if not post:
+        raise HTTPException(404, "no such post")
+    if post["status"] != "failed" or not str(post["error"] or "").startswith("PUBLISH_UNCERTAIN:"):
+        raise HTTPException(409, "This post is not waiting on a publish-outcome check.")
+    with tx() as conn:
+        claimed = conn.execute(
+            """UPDATE posts SET status='approved', scheduled_at=?, attempts=0,
+                      error='', review_note='', publish_started_at=0
+                 WHERE id=? AND status='failed' AND error GLOB 'PUBLISH_UNCERTAIN:*'""",
+            (now(), post_id),
+        )
+        if claimed.rowcount != 1:
+            raise HTTPException(409, "This post changed while you were reviewing it.")
+    ok = publish_post(post_id)
+    current = row_to_dict(q1("SELECT status,error,permalink FROM posts WHERE id=?", (post_id,)))
+    return {"ok": ok, **current}
 
 
 @app.post("/api/posts/{post_id}/skip")
@@ -1032,7 +1064,11 @@ def api_publish_now(post_id: int, _: bool = Auth) -> Any:
     account = q1("SELECT status FROM accounts WHERE id=?", (post["account_id"],))
     if not account or account["status"] != "active":
         raise HTTPException(409, "Activate this account before publishing.")
-    ex("UPDATE posts SET status='approved', scheduled_at=? WHERE id=?", (now(), post_id))
+    ex(
+        """UPDATE posts SET scheduled_at=? WHERE id=?
+             AND status IN ('approved','ready','awaiting_approval')""",
+        (now(), post_id),
+    )
     ok = publish_post(post_id)
     post = row_to_dict(q1("SELECT status,error,permalink FROM posts WHERE id=?", (post_id,)))
     return {"ok": ok, **post}
@@ -1040,9 +1076,11 @@ def api_publish_now(post_id: int, _: bool = Auth) -> Any:
 
 @app.post("/api/posts/{post_id}/render")
 def api_render(post_id: int, background: int = Query(default=0), _: bool = Auth) -> Any:
-    row = q1("SELECT format FROM posts WHERE id=?", (post_id,))
+    row = q1("SELECT format,status,error FROM posts WHERE id=?", (post_id,))
     if not row:
         raise HTTPException(404, "no such post")
+    if str(row["error"] or "").startswith("PUBLISH_UNCERTAIN:"):
+        raise HTTPException(409, "Check Instagram first; re-rendering could create a duplicate post.")
     ex("UPDATE posts SET status='planned', error='' WHERE id=?", (post_id,))
     if background:
         import threading
@@ -1062,6 +1100,8 @@ def api_edit_post(post_id: int, payload: dict = Body(...), _: bool = Auth) -> An
         raise HTTPException(404, "no such post")
     if post["status"] in ("published", "skipped", "rendering", "publishing"):
         raise HTTPException(409, "This post can no longer be edited in the queue.")
+    if str(post["error"] or "").startswith("PUBLISH_UNCERTAIN:"):
+        raise HTTPException(409, "Check Instagram and resolve the uncertain publish before editing this post.")
     sets, params = [], []
     caption = str(payload.get("caption", post["caption"]))[:2200]
     slides = payload.get("slides", jload(post["slides_json"], []))

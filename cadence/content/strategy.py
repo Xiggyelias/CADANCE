@@ -975,9 +975,9 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], l
 
 
 def recent_duplicate_of(account_id: int, post_id: int) -> dict[str, Any] | None:
-    """Find a recent live or earlier-scheduled post that repeats this story."""
+    """Find an exact historical or recent near-duplicate before publishing."""
     candidate = q1(
-        "SELECT id,title,slides_json,atom_ids_json,scheduled_at FROM posts WHERE id=? AND account_id=?",
+        "SELECT id,title,slides_json,atom_ids_json,scheduled_at,story_fp,format FROM posts WHERE id=? AND account_id=?",
         (post_id, account_id),
     )
     if not candidate:
@@ -985,27 +985,50 @@ def recent_duplicate_of(account_id: int, post_id: int) -> dict[str, Any] | None:
     title = str(candidate["title"] or "")
     norm_title = re.sub(r"\W+", " ", title.lower()).strip()
     slides = jload(candidate["slides_json"], [])
+    fp = str(candidate["story_fp"] or "")
     try:
         atom_ids = {int(value) for value in jload(candidate["atom_ids_json"], [])}
     except (TypeError, ValueError):
         atom_ids = set()
     shingles = _text_shingles(slides if isinstance(slides, list) else [], title)
+
+    # Exact title/fingerprint checks use the account's full retained history.
+    # The old 45-day/240-row bound let a scheduled duplicate slip through when
+    # a large backlog pushed its original copy outside the scan window.
+    exact_rows = q(
+        """SELECT id,title,story_fp FROM posts
+            WHERE account_id=? AND id<>? AND status NOT IN ('failed','skipped')
+              AND (status='published' OR scheduled_at<?
+                   OR (scheduled_at=? AND id<?))""",
+        (account_id, post_id,
+         int(candidate["scheduled_at"] or now()),
+         int(candidate["scheduled_at"] or now()), post_id),
+    )
+    for row in exact_rows:
+        prev_title = str(row["title"] or "")
+        prev_norm = re.sub(r"\W+", " ", prev_title.lower()).strip()
+        if norm_title and len(norm_title) >= 20 and norm_title == prev_norm:
+            return dict(row)
+        if fp and str(row["story_fp"] or "") == fp:
+            return dict(row)
+
     cutoff = now() - 45 * 86400
     rows = q(
         """SELECT id,status,title,slides_json,atom_ids_json,scheduled_at,published_at
              FROM posts
             WHERE account_id=? AND id<>? AND created_at>=?
               AND status NOT IN ('failed','skipped')
-              AND (status='published' OR scheduled_at<=?)
+              AND (status='published' OR scheduled_at<?
+                   OR (scheduled_at=? AND id<?))
             ORDER BY CASE WHEN status='published' THEN 0 ELSE 1 END,
                      scheduled_at ASC,id ASC LIMIT 240""",
-        (account_id, post_id, cutoff, int(candidate["scheduled_at"] or now())),
+        (account_id, post_id, cutoff,
+         int(candidate["scheduled_at"] or now()),
+         int(candidate["scheduled_at"] or now()), post_id),
     )
     for row in rows:
         prev_title = str(row["title"] or "")
         prev_norm = re.sub(r"\W+", " ", prev_title.lower()).strip()
-        if norm_title and len(norm_title) >= 20 and norm_title == prev_norm:
-            return dict(row)
         prev_slides = jload(row["slides_json"], [])
         prev_shingles = _text_shingles(
             prev_slides if isinstance(prev_slides, list) else [], prev_title
@@ -1676,16 +1699,40 @@ def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
     else:
         review_note = ""
 
-    post_id = ex(
-        """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
-               title,caption,hashtags_json,slides_json,media_json,atom_ids_json,
-               cta_keyword,status,scheduled_at,created_at,recycled_from)
-           VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'planned',?,?,?)""",
-        (account_id, arm_id, original.get("article_id"), new_fmt, topic, new_hook,
-         hook_atom["text"][:180], copy["caption"], jdump(copy["hashtags"]),
-         jdump(slides), jdump(atom_ids), keyword, scheduled_at, now(),
-         int(original["id"])),
+    recycle_title = hook_atom["text"][:180]
+    recycle_fp = _story_fingerprint(slides, recycle_title, topic, fmt=new_fmt)
+    prior_same_format = q(
+        """SELECT id,title,story_fp FROM posts
+            WHERE account_id=? AND format=? AND status NOT IN ('failed','skipped')""",
+        (account_id, new_fmt),
     )
+    recycle_norm = re.sub(r"\W+", " ", recycle_title.lower()).strip()
+    for prior in prior_same_format:
+        prior_norm = re.sub(r"\W+", " ", str(prior["title"] or "").lower()).strip()
+        if (recycle_norm and recycle_norm == prior_norm) or str(prior["story_fp"] or "") == recycle_fp:
+            log_event(
+                f"skipped recycled {new_fmt}: it repeats post {prior['id']} ({recycle_title[:50]})",
+                level="warn", scope="strategy", account_id=account_id,
+            )
+            return None
+
+    try:
+        post_id = ex(
+            """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
+                   title,caption,hashtags_json,slides_json,media_json,atom_ids_json,
+                   cta_keyword,status,scheduled_at,created_at,recycled_from,story_fp)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'planned',?,?,?,?)""",
+            (account_id, arm_id, original.get("article_id"), new_fmt, topic, new_hook,
+             recycle_title, copy["caption"], jdump(copy["hashtags"]),
+             jdump(slides), jdump(atom_ids), keyword, scheduled_at, now(),
+             int(original["id"]), recycle_fp),
+        )
+    except sqlite3.IntegrityError:
+        log_event(
+            f"skipped a recycled duplicate ({recycle_fp[:12]}…) — the database refused it",
+            level="warn", scope="strategy", account_id=account_id,
+        )
+        return None
     if review_note:
         ex("UPDATE posts SET review_note=? WHERE id=?", (review_note, post_id))
 

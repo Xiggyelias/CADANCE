@@ -206,10 +206,29 @@ class GraphAdapter(Adapter):
         self._await_container(container)
         human_delay(1.5)
 
-        published = self.post(f"{self.ig_user_id}/media_publish", creation_id=container)
+        try:
+            published = self.post(f"{self.ig_user_id}/media_publish", creation_id=container)
+        except httpx.RequestError as exc:
+            # The request may have reached Instagram even though the response
+            # did not reach us. Retrying with a fresh container could publish
+            # the same Reel twice, so leave reconciliation to the operator.
+            raise PublishError(
+                f"Instagram publish response was lost; container {container} may already be live.",
+                retryable=False, code="publish_uncertain",
+            ) from exc
+        except PublishError as exc:
+            if exc.retryable:
+                raise PublishError(
+                    f"Instagram did not confirm the publish; container {container} may already be live.",
+                    retryable=False, code="publish_uncertain",
+                ) from exc
+            raise
         media_id = published.get("id", "")
         if not media_id:
-            raise PublishError("media_publish returned no id", retryable=True)
+            raise PublishError(
+                f"media_publish returned no id; container {container} may already be live.",
+                retryable=False, code="publish_uncertain",
+            )
 
         permalink = ""
         try:

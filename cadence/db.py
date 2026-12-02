@@ -23,7 +23,7 @@ from .config import settings
 
 _local = threading.local()
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -488,6 +488,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("posts", "archetype", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "story_fp", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "source_post_id", "INTEGER DEFAULT NULL"),
+    ("posts", "publish_started_at", "INTEGER NOT NULL DEFAULT 0"),
     ("posts", "review_note", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "render_started_at", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "use_trending_audio", "INTEGER NOT NULL DEFAULT 1"),
