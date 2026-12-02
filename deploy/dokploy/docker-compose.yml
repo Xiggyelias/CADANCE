@@ -56,14 +56,14 @@ services:
       CADENCE_MAX_RSS_MB: "${CADENCE_MAX_RSS_MB:-380}"
       CADENCE_FFMPEG_THREADS: "${CADENCE_FFMPEG_THREADS:-1}"
 
-      # Lightweight source-first renderer by default; HyperFrames is opt-in.
-      CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-builtin}"
-      CADENCE_HYPERFRAMES_MODE: "${CADENCE_HYPERFRAMES_MODE:-off}"
+      # Prefer HyperFrames cinema composition when sidecar is available, else builtin.
+      CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-auto}"
+      CADENCE_HYPERFRAMES_MODE: "${CADENCE_HYPERFRAMES_MODE:-auto}"
       CADENCE_HYPERFRAMES_URL: "${CADENCE_HYPERFRAMES_URL:-http://hyperframes:8787}"
       CADENCE_GENERATE_GIF: "${CADENCE_GENERATE_GIF:-true}"
 
-      # Neural narration requires explicit AI opt-in and is off by default.
-      CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-false}"
+      # Neural storyteller narration (`edge-tts` / optional OpenAI TTS)
+      CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-true}"
       CADENCE_VOICEOVER_PROVIDER: "${CADENCE_VOICEOVER_PROVIDER:-auto}"
       CADENCE_VOICEOVER_VOICE: "${CADENCE_VOICEOVER_VOICE:-}"
 

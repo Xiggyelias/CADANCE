@@ -92,11 +92,11 @@ class Settings(BaseSettings):
     # auto = prefer HyperFrames when sidecar/local CLI+Chrome is available, else builtin.
     # builtin = Pillow + ffmpeg (~300 MB peak, no browser).
     # hyperframes = force HTML/motion compositions (sidecar HTTP or local CLI).
-    render_backend: str = Field("builtin", alias="CADENCE_RENDER_BACKEND")
+    render_backend: str = Field("auto", alias="CADENCE_RENDER_BACKEND")
     hyperframes_url: str = Field(
         "", validation_alias=AliasChoices("CADENCE_HYPERFRAMES_URL", "HYPERFRAMES_URL")
     )
-    hyperframes_mode: str = Field("off", alias="CADENCE_HYPERFRAMES_MODE")
+    hyperframes_mode: str = Field("auto", alias="CADENCE_HYPERFRAMES_MODE")
     hyperframes_browser_path: str = Field(
         "",
         validation_alias=AliasChoices(
@@ -104,7 +104,7 @@ class Settings(BaseSettings):
         ),
     )
     generate_gif: bool = Field(True, alias="CADENCE_GENERATE_GIF")
-    voiceover_enabled: bool = Field(False, alias="CADENCE_VOICEOVER_ENABLED")
+    voiceover_enabled: bool = Field(True, alias="CADENCE_VOICEOVER_ENABLED")
     voiceover_provider: str = Field("auto", alias="CADENCE_VOICEOVER_PROVIDER")
     voiceover_voice: str = Field("", alias="CADENCE_VOICEOVER_VOICE")
 

@@ -75,12 +75,12 @@ def enabled() -> bool:
     if mode == "off":
         return False
     rb = cfg.render_backend.lower()
-    # The source-first built-in renderer is the default. HyperFrames contains
-    # editorial worlds that are intentionally opt-in until explicitly selected.
-    if rb != "hyperframes":
+    if rb == "builtin":
         return False
     if rb == "hyperframes":
         return True
+    if rb == "auto":
+        return bool(cfg.hyperframes_url.strip()) or local_available()
     return False
 
 
