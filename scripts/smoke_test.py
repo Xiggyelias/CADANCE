@@ -1337,6 +1337,94 @@ if _miss_row:
           _after_miss is not None and _after_miss["status"] == "planned" and _after_miss["media_json"] == "[]")
     ex("DELETE FROM posts WHERE id=?", (_mid,))
 
+section("Deduplication, Stories & Live IG Sync")
+
+check("no derived crops remain in _TOPIC_POOL and all pool assets exist",
+      all(not f.startswith("derived/") and (settings().assets_path / "scenes" / f).exists()
+          for lst in _aw_test._TOPIC_POOL.values() for f in lst))
+
+check("Story seed rotates away from companion Reel cover photo",
+      _aw_test._visual_rotation_index("story-402-energy", 8) != _aw_test._visual_rotation_index("reel402", 8))
+
+from cadence.content import render_image as _ri_test, story as _st_test  # noqa: E402
+_s_path_1 = _ri_test.render_story_frame(
+    "Short daytime naps restore focus",
+    _aw_test.Brand(handle="healt_h1000") if hasattr(_aw_test, "Brand") else __import__("cadence.content.brand", fromlist=["Brand"]).Brand(handle="healt_h1000"),
+    "energy", keyword="ENERGY", support="Tap our latest Reel.", visual_seed="story-101-energy",
+    exclude_photos=("energy_desk.jpg",),
+)
+_s_path_2 = _ri_test.render_story_frame(
+    "Evening recovery starts earlier",
+    __import__("cadence.content.brand", fromlist=["Brand"]).Brand(handle="healt_h1000"),
+    "energy", keyword="SLEEP", support="Tap our latest Reel.", visual_seed="story-102-energy",
+)
+check("render_story_frame writes unique varied Story JPEGs",
+      pathlib.Path(_s_path_1).exists() and pathlib.Path(_s_path_2).exists() and _s_path_1 != _s_path_2)
+pathlib.Path(_s_path_1).unlink(missing_ok=True)
+pathlib.Path(_s_path_2).unlink(missing_ok=True)
+
+check("editorial_issues & story filter reject chopped fragments",
+      bool(vir_mod.editorial_issues([
+          {"type": "cover", "text": "It is built on the foundation of consistent."},
+          {"type": "body", "text": "Build steady daily steps that fit your schedule cleanly."},
+      ]))
+      and bool(vir_mod.editorial_issues([
+          {"type": "cover", "text": "If you experience sharp pain."},
+          {"type": "body", "text": "Stop the movement right away and recover gently."},
+      ]))
+      and bool(_st_test._FRAGMENT_START.search("If you experience sharp pain.")))
+
+# Verify live Instagram reconciliation marks already-live Reel published, skips 2nd copy, & preserves today count
+class _FakeLiveGraph:
+    def recent_media(self, limit=50):
+        return [
+            {
+                "id": "ig_live_402",
+                "caption": "How do I stay healthy during stressful exam periods?\n\nEducational notes.",
+                "media_type": "VIDEO",
+                "media_product_type": "REELS",
+                "permalink": "https://instagram.com/reel/C402/",
+                "timestamp": now() - 120,
+            },
+            {
+                "id": "ig_live_extra",
+                "caption": "Morning light sets your circadian clock early\n\nTwo minutes helps.",
+                "media_type": "VIDEO",
+                "media_product_type": "REELS",
+                "permalink": "https://instagram.com/reel/C999/",
+                "timestamp": now() - 60,
+            },
+        ]
+
+ex("UPDATE accounts SET status='active', adapter='graph', ig_user_id='178414', token_enc='tok' WHERE id=1")
+for _di in range(2):
+    ex(
+        "INSERT INTO posts(account_id,format,topic,hook_style,title,caption,slides_json,status,scheduled_at,created_at,story_fp) "
+        "VALUES(1,'reel','energy','question','How do I stay healthy during stressful exam periods?','Cap',?,'approved',?,?,?)",
+        ('[{"type":"cover","text":"How do I stay healthy during stressful exam periods?"}]', now() + _di * 60, now(), f"__sync_dup_{_di}"),
+    )
+_orig_dry_fn = _flags.dry_run
+_orig_for_acct = pipe_mod.for_account
+try:
+    _flags.dry_run = lambda: False
+    pipe_mod.for_account = lambda _a: _FakeLiveGraph()
+    pipe_mod.invalidate_ig_sync_cache(1)
+    _sync_res = pipe_mod.reconcile_instagram_state(dict(q1("SELECT * FROM accounts WHERE id=1")), force=True)
+    _sync_rows = [dict(r) for r in q("SELECT status, ig_media_id FROM posts WHERE story_fp LIKE '__sync_dup_%' ORDER BY id ASC")]
+    check("reconcile_instagram_state recovers live publish, skips dup, & tracks IG today count",
+          _sync_res.get("ig_today_feed") == 2
+          and len(_sync_rows) == 2
+          and _sync_rows[0]["status"] == "published"
+          and _sync_rows[0]["ig_media_id"] == "ig_live_402"
+          and _sync_rows[1]["status"] == "skipped",
+          f"res={_sync_res} rows={_sync_rows}")
+finally:
+    _flags.dry_run = _orig_dry_fn
+    pipe_mod.for_account = _orig_for_acct
+    ex("DELETE FROM posts WHERE story_fp LIKE '__sync_dup_%'")
+    ex("UPDATE accounts SET status=?, adapter='mock', ig_user_id='', token_enc='' WHERE id=1", (_orig_acct_st,))
+    pipe_mod.invalidate_ig_sync_cache(1)
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

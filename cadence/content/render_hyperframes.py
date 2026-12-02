@@ -709,7 +709,7 @@ def build_composition(
 
   .scrim-film {{
     position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(8,9,12,0.78) 0%, rgba(8,9,12,0.16) 28%, rgba(8,9,12,0.06) 64%, rgba(8,9,12,0.82) 100%);
+    background: linear-gradient(180deg, rgba(7,9,12,0.88) 0%, rgba(7,9,12,0.72) 34%, rgba(7,9,12,0.46) 56%, rgba(7,9,12,0.22) 74%, rgba(7,9,12,0.88) 100%);
   }}
   .scrim-desk {{
     position: absolute; inset: 0;
@@ -743,9 +743,28 @@ def build_composition(
     position: absolute; left: 72px; right: 72px; top: 430px;
     display: flex; flex-direction: column; gap: 4px;
   }}
-  /* Keep Scene 0 cover headline cleanly inside both 9:16 Reels safe zone & 1:1/3:4 IG grid crops */
-  #scene-0 .fb-hdr {{ top: 492px; }}
-  #scene-0 .fb-title-lock {{ top: 552px; }}
+  /* Keep Scene 0 cover headline bold, crisp & grid-safe across 1:1 / 3:4 / 9:16 crops */
+  #scene-0 .fb-hdr {{ top: 448px; }}
+  #scene-0 .fb-kicker-pill {{
+    padding: 7px 18px; font-size: 17px;
+    background: rgba(10,13,18,0.84); border: 1.5px solid rgba(255,214,102,0.52);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }}
+  #scene-0 .fb-title-lock {{
+    top: 512px; gap: 6px;
+    padding: 26px 28px 34px;
+    margin-left: -28px; margin-right: -28px;
+    border-radius: 36px;
+    background: radial-gradient(closest-side, rgba(7,9,13,0.68) 0%, rgba(7,9,13,0.34) 58%, rgba(7,9,13,0.0) 100%);
+  }}
+  #scene-0 .fb-sans {{
+    font-size: 62px; line-height: 1.04; color: #FFFFFF;
+    text-shadow: 0 4px 22px rgba(0,0,0,0.94), 0 1px 4px rgba(0,0,0,0.96);
+  }}
+  #scene-0 .fb-serif {{
+    font-size: 68px; line-height: 1.06; color: #FFD666;
+    text-shadow: 0 4px 22px rgba(0,0,0,0.94), 0 1px 4px rgba(0,0,0,0.96);
+  }}
   .cin-hero-sub {{ position: absolute; left: 72px; top: 690px; }}
   .cin-step-rail {{
     position: absolute; left: 72px; right: 72px; top: 760px;

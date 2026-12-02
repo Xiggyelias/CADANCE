@@ -21,7 +21,7 @@ import time
 import traceback
 from typing import Any
 
-from . import flags
+from . import flags, mongo_sync
 from .config import decrypt, settings
 from .content import (atomizer, audio, ingest, render_hyperframes,
                       render_image, render_video, voiceover)
@@ -58,6 +58,194 @@ def brand_for(account: dict[str, Any]) -> Brand:
     return brand
 
 
+def _sync_mongo(reason: str, *, wait: bool = False) -> None:
+    """Persist SQLite changes to MongoDB immediately after durable state transitions."""
+    try:
+        if wait:
+            mongo_sync.push_snapshot(reason=reason)
+        else:
+            mongo_sync.push_async(reason)
+    except Exception:
+        pass
+
+
+_IG_SYNC_LOCK = threading.Lock()
+_IG_SYNC_CACHE: dict[int, dict[str, Any]] = {}
+
+
+def _norm_ig_hook(text: str) -> str:
+    """Normalize the opening hook line of an IG caption or post title for matching."""
+    import re
+    first_line = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
+    cleaned = re.sub(r"https?://\S+|#\w+", "", first_line)
+    cleaned = re.sub(r"\W+", " ", cleaned.lower()).strip()
+    return " ".join(cleaned.split()[:12])
+
+
+def _account_day_start(timezone_name: str) -> int:
+    import datetime as _dt
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(str(timezone_name or "UTC"))
+    except Exception:
+        tz = _dt.timezone.utc
+    return int(_dt.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+def reconcile_instagram_state(
+    account: dict[str, Any],
+    *,
+    force: bool = False,
+    max_age_s: int = 45,
+) -> dict[str, Any]:
+    """Reconcile SQLite queue & today's publish count against live Instagram media.
+
+    Prevents container redeploys with slightly older SQLite/Mongo snapshots from
+    losing today's 'published' tally or re-uploading Reels already live on IG.
+    """
+    account_id = int(account.get("id") or 0)
+    empty = {"ig_today_feed": 0, "hooks": set(), "reconciled": 0, "skipped_dups": 0, "live": False}
+    if account_id <= 0 or flags.dry_run() or (account.get("adapter") or "graph") != "graph":
+        return empty
+    if not account.get("ig_user_id") or not account.get("token_enc"):
+        return empty
+
+    now_ts = now()
+    with _IG_SYNC_LOCK:
+        cached = _IG_SYNC_CACHE.get(account_id)
+        if not force and cached and (now_ts - int(cached.get("synced_at") or 0)) < max_age_s:
+            return dict(cached)
+
+    try:
+        adapter = for_account(dict(account))
+        recent_fn = getattr(adapter, "recent_media", None)
+        if not callable(recent_fn):
+            return empty
+        items = list(recent_fn(limit=50) or [])
+    except Exception:
+        return empty
+
+    day_start = _account_day_start(str(account.get("timezone") or "UTC"))
+    ig_today_feed = 0
+    seen_ids: set[str] = set()
+    recent_hooks: set[str] = set()
+    by_hook: dict[str, dict[str, Any]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+
+    for item in items:
+        ig_id = str(item.get("id") or "").strip()
+        if not ig_id or ig_id in seen_ids:
+            continue
+        seen_ids.add(ig_id)
+        by_id[ig_id] = item
+        prod = str(item.get("media_product_type") or "").upper()
+        ts = int(item.get("timestamp") or 0)
+        if prod != "STORY" and ts >= day_start:
+            ig_today_feed += 1
+        hk = _norm_ig_hook(str(item.get("caption") or ""))
+        if len(hk) >= 18:
+            recent_hooks.add(hk)
+            by_hook.setdefault(hk, item)
+
+    published_ids = {
+        str(r["ig_media_id"]).strip()
+        for r in q("SELECT ig_media_id FROM posts WHERE account_id=? AND status='published' AND COALESCE(ig_media_id,'')!=''", (account_id,))
+    }
+    published_hooks = {
+        _norm_ig_hook(str(r["title"] or ""))
+        for r in q("SELECT title FROM posts WHERE account_id=? AND status='published' AND format!='story'", (account_id,))
+        if len(_norm_ig_hook(str(r["title"] or ""))) >= 18
+    }
+
+    queued_rows = rows_to_dicts(
+        q(
+            """SELECT id, title, slides_json, ig_media_id
+                 FROM posts
+                WHERE account_id=? AND format!='story'
+                  AND status IN ('planned','rendering','ready','awaiting_approval','approved','publishing','failed')
+                ORDER BY scheduled_at ASC, id ASC""",
+            (account_id,),
+        )
+    )
+    reconciled = 0
+    skipped_dups = 0
+    for row in queued_rows:
+        pid = int(row["id"])
+        row_ig = str(row.get("ig_media_id") or "").strip()
+        row_slides = jload(row.get("slides_json"), [])
+        s0_text = str(row_slides[0].get("text") or "") if isinstance(row_slides, list) and row_slides else ""
+        hk_title = _norm_ig_hook(str(row.get("title") or ""))
+        hk_slide = _norm_ig_hook(s0_text)
+
+        matched = by_id.get(row_ig) if row_ig else None
+        matched_hook = ""
+        for hk in (hk_title, hk_slide):
+            if hk and hk in by_hook:
+                matched = matched or by_hook[hk]
+                matched_hook = hk
+                break
+
+        if not matched:
+            if (hk_title and hk_title in published_hooks) or (hk_slide and hk_slide in published_hooks):
+                reason = "Duplicate of a post already published on Instagram."
+                ex("UPDATE posts SET status='skipped',review_note=?,error=?,publish_started_at=0 WHERE id=?",
+                   (reason, reason, pid))
+                skipped_dups += 1
+            continue
+
+        ig_id = str(matched.get("id") or "")
+        already_recorded = (ig_id in published_ids) or (matched_hook and matched_hook in published_hooks)
+        if not already_recorded:
+            ex(
+                """UPDATE posts SET status='published', published_at=?, ig_media_id=?,
+                       permalink=?, error='', review_note='', publish_started_at=0 WHERE id=?""",
+                (int(matched.get("timestamp") or now_ts), ig_id,
+                 str(matched.get("permalink") or ""), pid),
+            )
+            if ig_id:
+                published_ids.add(ig_id)
+            if matched_hook:
+                published_hooks.add(matched_hook)
+            reconciled += 1
+        else:
+            reason = "Already live on Instagram; duplicate prevented."
+            ex("UPDATE posts SET status='skipped',review_note=?,error=?,publish_started_at=0 WHERE id=?",
+               (reason, reason, pid))
+            skipped_dups += 1
+
+    if reconciled or skipped_dups:
+        log_event(
+            f"reconciled live IG state: {reconciled} marked published, {skipped_dups} duplicate(s) skipped",
+            scope="pipeline", account_id=account_id,
+        )
+        _sync_mongo("ig_reconcile", wait=False)
+
+    res = {
+        "ig_today_feed": ig_today_feed,
+        "hooks": recent_hooks | published_hooks,
+        "reconciled": reconciled,
+        "skipped_dups": skipped_dups,
+        "live": True,
+        "synced_at": now_ts,
+    }
+    with _IG_SYNC_LOCK:
+        _IG_SYNC_CACHE[account_id] = res
+    return dict(res)
+
+
+def invalidate_ig_sync_cache(account_id: int) -> None:
+    with _IG_SYNC_LOCK:
+        _IG_SYNC_CACHE.pop(int(account_id), None)
+
+
+def reconcile_all_accounts(*, force: bool = False) -> int:
+    count = 0
+    for acct in active_accounts():
+        res = reconcile_instagram_state(acct, force=force)
+        count += int(res.get("reconciled") or 0) + int(res.get("skipped_dups") or 0)
+    return count
+
+
 def _fail(post_id: int, message: str, *, retryable: bool, retry_status: str) -> None:
     """Record a failure.
 
@@ -74,6 +262,7 @@ def _fail(post_id: int, message: str, *, retryable: bool, retry_status: str) -> 
         "UPDATE posts SET status=?, error=?, attempts=?, render_started_at=0, publish_started_at=0 WHERE id=?",
         (status, message[:400], attempts, post_id),
     )
+    _sync_mongo("post_fail")
     log_event(
         f"post {post_id} failed ({attempts}/{MAX_PUBLISH_ATTEMPTS}): {message}",
         level="error", scope="pipeline",
@@ -88,6 +277,7 @@ def _mark_publish_uncertain(post_id: int, message: str) -> None:
                   publish_started_at=0 WHERE id=?""",
         (note[:400], note[:400], post_id),
     )
+    _sync_mongo("publish_uncertain", wait=True)
     log_event(
         f"post {post_id} publish outcome is uncertain; check Instagram before retrying",
         level="error", scope="pipeline", post_id=post_id,
@@ -265,6 +455,7 @@ def _repair_or_skip_reel(post: dict[str, Any], account: dict[str, Any]) -> str:
                     (st, new_title, new_cap, jdump(new_copy.get("hashtags") or []),
                      jdump(new_slides), fp, post_id),
                 )
+                _sync_mongo("repair_reel")
                 log_event(
                     f"auto-repaired Reel {post_id} into source-grounded 4-beat story ({st})",
                     scope="pipeline", post_id=post_id, account_id=account_id,
@@ -272,6 +463,7 @@ def _repair_or_skip_reel(post: dict[str, Any], account: dict[str, Any]) -> str:
                 return "ok"
 
     ex("UPDATE posts SET status='skipped', error='' WHERE id=?", (post_id,))
+    _sync_mongo("skip_unrepairable")
     log_event(
         f"retired stale unrepairable Reel {post_id} so planner can slot a fresh story",
         level="warn", scope="pipeline", post_id=post_id, account_id=account_id,
@@ -626,8 +818,29 @@ def publish_post(post_id: int) -> bool:
         reason = f"Held as a repeat of post {duplicate_id}; revise the story or skip this copy."
         ex("UPDATE posts SET status='skipped',review_note=?,error=? WHERE id=?",
            (reason, reason, post_id))
+        _sync_mongo("skip_duplicate")
         log_event(reason, level="warn", scope="review", account_id=account_id, post_id=post_id)
         return False
+
+    if not flags.dry_run() and post["format"] != "story":
+        ig_sync = reconcile_instagram_state(account, force=False, max_age_s=30)
+        hk_title = _norm_ig_hook(str(post["title"] or ""))
+        hk_slide = _norm_ig_hook(
+            str(slides[0].get("text") or "") if isinstance(slides, list) and slides else ""
+        )
+        known_hooks = ig_sync.get("hooks") or set()
+        if (hk_title and len(hk_title) >= 18 and hk_title in known_hooks) or (
+            hk_slide and len(hk_slide) >= 18 and hk_slide in known_hooks
+        ):
+            refreshed = q1("SELECT status FROM posts WHERE id=?", (post_id,))
+            if not refreshed or refreshed["status"] in ("published", "skipped"):
+                return False
+            reason = "Already published on Instagram recently; duplicate prevented."
+            ex("UPDATE posts SET status='skipped',review_note=?,error=?,publish_started_at=0 WHERE id=?",
+               (reason, reason, post_id))
+            _sync_mongo("skip_live_duplicate", wait=True)
+            log_event(reason, level="warn", scope="pipeline", account_id=account_id, post_id=post_id)
+            return False
     claim_flags = captions.content_review_flags(_visible_copy_text(slides, caption))
     review_note = str(post["review_note"] or "")
     source_claim_reviewed = (
@@ -787,6 +1000,8 @@ def publish_post(post_id: int) -> bool:
                permalink=?, error='', review_note='', publish_started_at=0 WHERE id=?""",
         (now(), result.media_id, result.permalink, post_id),
     )
+    invalidate_ig_sync_cache(account_id)
+    _sync_mongo("publish", wait=True)
     log_event(f"published post {post_id} → {result.permalink or result.media_id}",
               scope="pipeline", account_id=account_id)
     if post["format"] == "reel" and (bool(account["autopilot"]) or flags.autopilot()):
@@ -850,9 +1065,16 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
                 scope="pipeline", account_id=account_id,
             )
             return
+        from .content import anim_worlds
+        reel_slides = jload(reel_post.get("slides_json"), [])
+        reel_open = anim_worlds.scene_broll_files(
+            topic, reel_slides if isinstance(reel_slides, list) else [],
+            seed_key=f"reel{reel_id}",
+        )[:1]
         frame = render_image.render_story_frame(
             headline, brand, topic, keyword=kw, support=support,
-            visual_seed=reel_id,
+            visual_seed=f"story-{reel_id}-{topic}",
+            exclude_photos=reel_open,
         )
         ex(
             """INSERT INTO posts(account_id,article_id,format,topic,hook_style,title,
@@ -874,6 +1096,7 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
                 reel_id,
             ),
         )
+        _sync_mongo("queue_story")
         log_event(f"queued companion IG Story teaser for Reel {reel_id}", scope="pipeline", account_id=account_id)
     except Exception as exc:
         log_event(f"story teaser skipped: {exc}", level="warn", scope="pipeline")

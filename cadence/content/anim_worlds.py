@@ -32,20 +32,23 @@ SCENE_PHOTOS: dict[str, tuple[str, str]] = {
 # same still or end on identical Scene 3 rooms.
 _TOPIC_POOL: dict[str, list[str]] = {
     "fitness": [
+        "fitness_kettlebell.jpg",
         "fitness_trail.jpg",
         "fitness_mat.jpg",
         "fitness_home.jpg",
         "fitness_heavy.jpg",
-        "derived/fitness_shift.jpg",
+        "fatloss_shift.jpg",
         "energy_light.jpg",
     ],
     "energy": [
+        "energy_desk.jpg",
         "energy_light.jpg",
         "energy_sunrise.jpg",
         "wellbeing_tea.jpg",
         "energy_dark.jpg",
         "fitness_trail.jpg",
-        "derived/energy_turn.jpg",
+        "nutrition_yogurt.jpg",
+        "wellbeing_twilight.jpg",
     ],
     "nutrition": [
         "nutrition_yogurt.jpg",
@@ -54,37 +57,44 @@ _TOPIC_POOL: dict[str, list[str]] = {
         "nutrition_plate.jpg",
         "nutrition_label_scan.jpg",
         "nutrition_slump.jpg",
+        "energy_desk.jpg",
     ],
     "skincare": [
+        "skincare_amber.jpg",
+        "skincare_mist.jpg",
         "skincare_stone.jpg",
         "skincare_calm.jpg",
         "skincare_chaos.jpg",
-        "derived/skincare_shift.jpg",
-        "derived/skincare_detail.jpg",
+        "wellbeing_twilight.jpg",
     ],
     "weight_loss": [
         "nutrition_prep_clean.jpg",
         "fatloss_shift.jpg",
+        "fitness_kettlebell.jpg",
         "fitness_trail.jpg",
         "nutrition_yogurt.jpg",
         "fatloss_burnout.jpg",
         "fitness_mat.jpg",
     ],
     "wellbeing": [
+        "wellbeing_twilight.jpg",
         "wellbeing_tea.jpg",
+        "energy_desk.jpg",
         "wellbeing_table.jpg",
         "energy_light.jpg",
+        "skincare_mist.jpg",
         "wellbeing_overwhelm.jpg",
-        "derived/wellbeing_shift.jpg",
         "fitness_trail.jpg",
     ],
     "general": [
         "wellbeing_tea.jpg",
-        "energy_light.jpg",
-        "wellbeing_table.jpg",
-        "fitness_trail.jpg",
+        "energy_desk.jpg",
+        "skincare_amber.jpg",
+        "fitness_kettlebell.jpg",
         "nutrition_yogurt.jpg",
-        "wellbeing_overwhelm.jpg",
+        "wellbeing_twilight.jpg",
+        "energy_light.jpg",
+        "fitness_trail.jpg",
     ],
 }
 
@@ -308,10 +318,11 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     # The built-in renderer passes an integer ID. HyperFrames passes its file
     # name (for example ``reel372``); treating that as an opaque hash brought
     # back random collisions and repeated opening photos. Normalize both forms.
-    match = re.fullmatch(r"(?:reel)?(\d+)", str(seed or "").strip(), re.IGNORECASE)
+    match = re.fullmatch(r"(?:reel|story[-_]?)?(\d+)(?:-[a-z0-9_]+)?", str(seed or "").strip(), re.IGNORECASE)
     post_id = int(match.group(1)) if match else 0
     if post_id > 0:
-        return (post_id - 1) % pool_size
+        is_story = str(seed or "").strip().lower().startswith("story")
+        return (post_id - 1 + (3 if is_story else 0)) % pool_size
     key = str(seed or "")
     if not key:
         return 0

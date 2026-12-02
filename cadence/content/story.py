@@ -27,7 +27,8 @@ _SERIES_MARKER = re.compile(
     r"(?:^|[:–—-])\s*\d+\s*(?:of|/)\s*\d+\b)"
 )
 _FRAGMENT_START = re.compile(
-    r"(?i)^(?:activities|examples|options|things|foods|items)\s+like\b"
+    r"(?i)(?:^(?:activities|examples|options|things|foods|items)\s+like\b|"
+    r"^(?:if|unless|although|though)\b[^,]+[.!?]?$)"
 )
 _FINITE_VERB = re.compile(
     r"(?i)\b(is|are|was|were|be|been|being|do|does|did|can|could|will|would|"
@@ -60,7 +61,10 @@ _DANGLING_TAIL = frozenset({
     "next", "first", "last", "same", "every", "other", "more", "less", "only",
     "even", "just", "real", "most", "daily", "own", "simple", "easy", "clean",
     "steady", "full", "triggers", "keeps", "makes", "causes", "stops", "builds",
-    "turns", "helps", "feels",
+    "turns", "helps", "feels", "consistent", "healthy", "essential", "effective",
+    "proper", "specific", "excess", "chronic", "processed", "sudden", "gradual",
+    "sharp", "mild", "severe", "moderate", "intense", "mental", "physical",
+    "emotional", "overall", "adequate", "sufficient", "optimal",
 })
 
 _TOPIC_NOUN = {

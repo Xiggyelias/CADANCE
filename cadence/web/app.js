@@ -327,10 +327,11 @@ function setupStrip(o) {
   </div>`;
 }
 
-const statCard = (k, v, d, cls = '') => `
+const statCard = (k, v, d, cls = '', extra = '') => `
   <div class="card stat">
     <div class="k">${esc(k)}</div>
     <div class="v ${cls}">${v}</div>
+    ${extra}
     ${d ? `<div class="d ${d.startsWith('+') ? 'up' : d.startsWith('-') ? 'down' : ''}">${esc(d)}</div>` : ''}
   </div>`;
 
@@ -585,7 +586,7 @@ function filmstripCard(p) {
   let stage;
   if (vid) {
     const coverVid = `${vid}${String(vid).includes('#') ? '' : '#t=0.05'}`;
-    stage = `<video src="${esc(coverVid)}"${p.gif_url ? ` poster="${esc(p.gif_url)}"` : ''} muted loop playsinline preload="metadata"
+    stage = `<video src="${esc(coverVid)}" muted loop playsinline preload="metadata"
       onmouseenter="this.play().catch(()=>{})" onmouseleave="this.pause();try{this.currentTime=0.05}catch{}"></video>
       <span class="stage-play">&#9654; Preview</span>`;
   } else if (img) {
@@ -684,10 +685,15 @@ V.overview = () => {
       <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
       <button class="btn ghost sm" onclick="UI.go('queue')">Manage queue</button>
     </div>
-  </div>
-  <div class="grid c4 home-stats">
-    ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`,
-      esc(a.timezone || 'Local time'), 'sage')}
+  </div>`;
+  const quotaSlots = Math.min(14, perDay);
+  const quotaDone = Math.min(quotaSlots, Math.round((today / Math.max(1, perDay)) * quotaSlots));
+  const quotaBar = `<div class="quota-pips" aria-hidden="true">${
+    Array.from({ length: quotaSlots }, (_, i) => `<span class="quota-pip${i < quotaDone ? ' done' : ''}"></span>`).join('')
+  }</div>`;
+  const todaySub = `${a.ig_synced_today ? '● IG Live Synced · ' : ''}${a.timezone || 'Local time'}`;
+  html += `<div class="grid c4 home-stats">
+    ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`, todaySub, 'sage', quotaBar)}
     ${statCard('28d Reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
       a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync')}
     ${statCard('Reel Views', a.measured_reels ? fmt(reelPlays) : '—',

@@ -579,6 +579,45 @@ class GraphAdapter(Adapter):
         return {"tag": tag, "found": True, "hashtag_id": hid,
                 "top_median_likes": avg, "sampled": len(media)}
 
+    def recent_media(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List recent feed/Reel posts published on the connected IG profile."""
+        data = self.get(
+            f"{self.ig_user_id}/media",
+            fields="id,caption,media_type,media_product_type,permalink,timestamp,thumbnail_url,media_url",
+            limit=max(1, min(100, int(limit))),
+        )
+        return [
+            {
+                "id": str(raw.get("id") or ""),
+                "caption": str(raw.get("caption") or "").strip(),
+                "media_type": str(raw.get("media_type") or ""),
+                "media_product_type": str(raw.get("media_product_type") or ""),
+                "permalink": str(raw.get("permalink") or ""),
+                "timestamp": _parse_ts(str(raw.get("timestamp") or "")),
+            }
+            for raw in (data.get("data") or [])
+        ]
+
+    def recent_stories(self, limit: int = 25) -> list[dict[str, Any]]:
+        """List currently active IG Stories (up to 24h) on the connected profile."""
+        try:
+            data = self.get(
+                f"{self.ig_user_id}/stories",
+                fields="id,media_type,timestamp,permalink",
+                limit=max(1, min(50, int(limit))),
+            )
+        except PublishError:
+            return []
+        return [
+            {
+                "id": str(raw.get("id") or ""),
+                "media_type": str(raw.get("media_type") or ""),
+                "permalink": str(raw.get("permalink") or ""),
+                "timestamp": _parse_ts(str(raw.get("timestamp") or "")),
+            }
+            for raw in (data.get("data") or [])
+        ]
+
 
 def _parse_ts(iso: str) -> int:
     """Graph timestamps look like 2026-11-27T09:15:00+0000."""

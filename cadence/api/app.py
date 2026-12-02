@@ -496,10 +496,15 @@ def api_overview(_: bool = Auth) -> Any:
         local_day_start = int(dt.datetime.now(account_tz).replace(
             hour=0, minute=0, second=0, microsecond=0
         ).timestamp())
+        from .. import pipeline as _pipe
+        ig_sync = _pipe.reconcile_instagram_state(dict(a), force=False, max_age_s=60)
         published_today = q1(
-            "SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='published' AND published_at>=?",
+            """SELECT COUNT(*) n FROM posts
+                WHERE account_id=? AND status='published' AND format!='story' AND published_at>=?""",
             (aid, local_day_start),
         )
+        db_today_n = int(published_today["n"]) if published_today else 0
+        effective_today = max(db_today_n, int(ig_sync.get("ig_today_feed") or 0))
         reel_plays = q1(
             """SELECT COALESCE(SUM((SELECT m.plays FROM metrics m
                                      WHERE m.post_id=p.id
@@ -546,7 +551,8 @@ def api_overview(_: bool = Auth) -> Any:
             "queued": int(queued["n"]) if queued else 0,
             "awaiting_approval": int(pending["n"]) if pending else 0,
             "published_7d": int(published_7d["n"]) if published_7d else 0,
-            "published_today": int(published_today["n"]) if published_today else 0,
+            "published_today": effective_today,
+            "ig_synced_today": bool(ig_sync.get("live")),
             "reel_plays": int(reel_plays["n"]) if reel_plays else 0,
             "metrics_updated_at": int(metrics_state["updated_at"] or 0) if metrics_state else 0,
             "measured_posts": int(metrics_state["measured_posts"] or 0) if metrics_state else 0,
@@ -1013,6 +1019,8 @@ def api_approve(post_id: int, payload: dict = Body(default={}), _: bool = Auth) 
         ).rowcount
     if changed != 1:
         raise HTTPException(409, "This post changed while you were reviewing it.")
+    from .. import mongo_sync
+    mongo_sync.push_async("post_approve")
     return {"ok": True}
 
 
@@ -1042,6 +1050,8 @@ def api_retry_uncertain(post_id: int, payload: dict = Body(...), _: bool = Auth)
 @app.post("/api/posts/{post_id}/skip")
 def api_skip(post_id: int, _: bool = Auth) -> Any:
     ex("UPDATE posts SET status='skipped' WHERE id=?", (post_id,))
+    from .. import mongo_sync
+    mongo_sync.push_async("post_skip")
     return {"ok": True}
 
 

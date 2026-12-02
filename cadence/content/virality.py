@@ -79,6 +79,10 @@ _PROMO_ONLY = re.compile(
     r"(?i)\b(link in bio|fuller? blueprint|full guide|chapter\s+(?:one|two|three|\d+)|"
     r"follow for (?:the )?(?:next )?(?:part|episode)|buy now|shop now)\b"
 )
+_INCOMPLETE_CLAUSE = re.compile(
+    r"(?i)(?:^(?:if|unless|although|though)\b[^,]+[.!?]?$|"
+    r"\b(?:of|with|for|to|and|or|but|consistent|regular|healthy|daily|sharp|proper|essential|effective)\.?$)"
+)
 
 
 def editorial_issues(slides: list[dict[str, Any]], caption: str = "") -> list[str]:
@@ -96,6 +100,8 @@ def editorial_issues(slides: list[dict[str, Any]], caption: str = "") -> list[st
         issues.append("The post uses a serial tease or engagement bait instead of delivering a complete idea now.")
     if _META_HOOK.search(hook):
         issues.append("The opening talks about the source instead of giving viewers a reason to watch.")
+    if _INCOMPLETE_CLAUSE.search(hook):
+        issues.append("The opening line ends mid-thought or lacks its main clause.")
     try:
         from .hooks import first_frame_ok
         ok, reason = first_frame_ok(hook)

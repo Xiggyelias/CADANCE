@@ -126,6 +126,14 @@ def start() -> BackgroundScheduler:
 
     mode = "DRY RUN" if flags.dry_run() else "LIVE"
     log_event(f"scheduler started in {mode} with {len(JOBS)} jobs", scope="scheduler")
+    if not flags.dry_run():
+        import threading
+        threading.Thread(
+            target=pipeline.reconcile_all_accounts,
+            kwargs={"force": True},
+            daemon=True,
+            name="cadence-ig-reconcile",
+        ).start()
     return sched
 
 

@@ -182,7 +182,7 @@ _SCENE_ARCS: dict[str, tuple[str, ...]] = {
 def scene_backdrop_image(
     topic: str, size: tuple[int, int], index: int = 0, *,
     total_slides: int = 4, scrim: tuple[int, int, int] = (11, 14, 18), scrim_alpha: float = 0.58,
-    visual_seed: int | str = 0,
+    visual_seed: int | str = 0, exclude: tuple[str, ...] = (),
 ) -> Image.Image | None:
     """Load an editorial scene photo progressing from tension to resolution across slides."""
     try:
@@ -190,19 +190,23 @@ def scene_backdrop_image(
 
         pair = SCENE_PHOTOS.get(topic) or SCENE_PHOTOS["general"]
         arc = _SCENE_ARCS.get(topic)
-        pool = list(_TOPIC_POOL.get(topic) or SCENE_BROLL.get(topic) or []) or list(
+        raw_pool = list(_TOPIC_POOL.get(topic) or SCENE_BROLL.get(topic) or []) or list(
             arc or (pair[0], "wellbeing_overwhelm.jpg", "energy_sunrise.jpg", pair[-1])
         )
         pool = list(dict.fromkeys(
-            fn for fn in pool if (settings().assets_path / "scenes" / fn).exists()
+            fn for fn in raw_pool
+            if not str(fn).startswith("derived/")
+            and (settings().assets_path / "scenes" / fn).exists()
         ))
+        if exclude:
+            filtered = [fn for fn in pool if fn not in set(exclude)]
+            if filtered:
+                pool = filtered
         if not pool and (settings().assets_path / "scenes" / pair[-1]).exists():
             pool = [pair[-1]]
         if not pool:
             return None
-        # Use topic-specific stills and reserve the brand's calm-resolution
-        # image for the last beat when it exists in the pool.
-        close = pair[-1] if (settings().assets_path / "scenes" / pair[-1]).exists() else pool[-1]
+        close = pair[-1] if (settings().assets_path / "scenes" / pair[-1]).exists() and pair[-1] in pool else pool[-1]
         open_pool = [fname for fname in pool if fname != close] or pool
         offset = _visual_rotation_index(visual_seed, len(open_pool))
         if total_slides > 1 and index >= total_slides - 1:
@@ -224,8 +228,10 @@ def scene_backdrop_image(
         y0 = (nh - h) // 2
         cropped = resized.crop((x0, y0, x0 + w, y0 + h))
         resized.close()
+        if scrim_alpha <= 0:
+            return cropped
         veil = Image.new("RGB", (w, h), scrim)
-        out = Image.blend(cropped, veil, max(0.25, min(0.85, scrim_alpha)))
+        out = Image.blend(cropped, veil, max(0.08, min(0.85, scrim_alpha)))
         cropped.close()
         veil.close()
         return out
@@ -831,11 +837,22 @@ def render_single(text: str, brand: Brand, topic: str, *, support: str = "",
 
 
 def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = "",
-                       support: str = "", visual_seed: int | str = 0) -> str:
+                       support: str = "", visual_seed: int | str = 0,
+                       exclude_photos: tuple[str, ...] = ()) -> str:
+    """Render an Instagram Story teaser frame with rotating editorial layouts & unique imagery."""
+    import re as _re
+    from .anim_worlds import _visual_rotation_index
+
     pal = brand.palette_for(topic)
+    m_seed = _re.search(r"(\d+)", str(visual_seed or ""))
+    if m_seed:
+        style_idx = int(m_seed.group(1)) % 4
+    else:
+        style_idx = _visual_rotation_index(f"{visual_seed}-{topic}", 4)
+    scrim_alpha = 0.16 if style_idx == 1 else (0.58 if style_idx == 2 else 0.54)
     bg = scene_backdrop_image(
-        topic, STORY, index=0, total_slides=4, scrim=(10, 14, 18),
-        scrim_alpha=0.54, visual_seed=visual_seed,
+        topic, STORY, index=0, total_slides=4, scrim=(9, 12, 16),
+        scrim_alpha=scrim_alpha, visual_seed=visual_seed, exclude=exclude_photos,
     )
     if bg is None:
         if keyword:
@@ -850,12 +867,95 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
                                visual_seed=visual_seed)
         return save(img, _out_path("story"))
 
-    draw = ImageDraw.Draw(bg)
     w, h = STORY
     margin = MARGIN
     inner = w - margin * 2
     draw_pal = _dark_photo_palette(pal)
     kicker = (topic or "daily tip").replace("_", " ").upper()
+
+    if style_idx == 1:
+        # Architectural split postcard: clean pure photo window above a snug bottom slate card
+        probe = ImageDraw.Draw(bg)
+        font, lines, lh = fit_text(probe, text, (inner - 16, 420), weight="bold", max_size=74, min_size=36)
+        sfont, slines, slh = fit_text(probe, support, (inner - 16, 170), weight="regular", max_size=34, min_size=22) if support else (None, [], 0)
+        slines = slines[:2]
+        text_h = len(lines) * lh + (24 + len(slines) * slh if slines else 0) + (98 if keyword else 0)
+        card_h = max(380, min(680, 124 + text_h + 44))
+        card_bot = h - 185
+        sheet_top = card_bot - card_h
+
+        draw = ImageDraw.Draw(bg)
+        draw.rounded_rectangle(
+            [(44, sheet_top), (w - 44, card_bot)],
+            radius=36, fill=(13, 17, 22), outline=draw_pal.accent, width=2,
+        )
+        chip(draw, (margin, 230), f"NEW REEL  •  {kicker}", draw_pal, filled=True, size=27)
+        accent_rule(draw, margin + 8, sheet_top + 44, draw_pal, w=92)
+        y = sheet_top + 80
+        y = draw_lines(draw, lines, margin + 8, y, font, lh, draw_pal.ink)
+        if slines and sfont:
+            y += 24
+            y = draw_lines(draw, slines, margin + 8, y, sfont, slh, draw_pal.ink_soft)
+        if keyword:
+            chip(draw, (margin + 8, y + 36),
+                 f"COMMENT {keyword.upper()} FOR THE GUIDE ↓", draw_pal, filled=True, size=32)
+        footer(draw, STORY, brand.handle, draw_pal)
+        return save(bg, _out_path("story"))
+
+    if style_idx == 2:
+        # Framed editorial glass spotlight card tightly wrapping its headline & CTA
+        probe_img = Image.new("RGB", (w, 120))
+        probe = ImageDraw.Draw(probe_img)
+        font, lines, lh = fit_text(probe, text, (inner - 24, 520), weight="bold", max_size=80, min_size=38)
+        sfont, slines, slh = fit_text(probe, support, (inner - 24, 210), weight="regular", max_size=34, min_size=22) if support else (None, [], 0)
+        slines = slines[:2]
+        _, probe_ch = chip(probe, (0, 0), f"{kicker} NOTE", draw_pal, filled=False, size=26)
+        probe_img.close()
+        inner_h = (52 + probe_ch + 36 + len(lines) * lh + 26 + 8
+                   + (28 + len(slines) * slh if slines else 0) + (96 if keyword else 0) + 52)
+        card_h = max(460, min(920, inner_h))
+        card_top = max(360, (h - card_h) // 2 - 40)
+        card_bot = card_top + card_h
+
+        draw = ImageDraw.Draw(bg)
+        draw.rounded_rectangle(
+            [(56, card_top), (w - 56, card_bot)],
+            radius=32, fill=(13, 17, 22), outline=draw_pal.accent, width=2,
+        )
+        _, ch = chip(draw, (margin + 8, card_top + 52), f"{kicker} NOTE", draw_pal, filled=False, size=26)
+        y = card_top + 52 + ch + 36
+        y = draw_lines(draw, lines, margin + 8, y, font, lh, draw_pal.ink)
+        y += 26
+        accent_rule(draw, margin + 8, y, draw_pal, w=84)
+        y += 30
+        if slines and sfont:
+            y = draw_lines(draw, slines, margin + 8, y, sfont, slh, draw_pal.ink_soft)
+        if keyword:
+            chip(draw, (margin + 8, y + 36),
+                 f"COMMENT {keyword.upper()} ON THIS REEL →", draw_pal, filled=True, size=31)
+        footer(draw, STORY, brand.handle, draw_pal)
+        return save(bg, _out_path("story"))
+
+    if style_idx == 3:
+        # High-contrast vertical stripe spotlight with bold typographic anchor
+        draw = ImageDraw.Draw(bg)
+        draw.rounded_rectangle([(margin - 24, 290), (margin - 12, 930)], radius=6, fill=draw_pal.accent)
+        _, ch = chip(draw, (margin + 8, 290), f"TAP TO WATCH  •  {kicker}", draw_pal, filled=True, size=26)
+        y = 290 + ch + 44
+        font, lines, lh = fit_text(draw, text, (inner - 16, 600), weight="bold", max_size=88, min_size=40)
+        y = draw_lines(draw, lines, margin + 8, y, font, lh, draw_pal.ink)
+        if support:
+            y += 32
+            sfont, slines, slh = fit_text(draw, support, (inner - 16, 220), weight="regular", max_size=36, min_size=24)
+            y = draw_lines(draw, slines[:3], margin + 8, y, sfont, slh, draw_pal.ink_soft)
+        if keyword:
+            chip(draw, (margin + 8, min(h - 370, y + 52)),
+                 f"COMMENT {keyword.upper()} BELOW ↓", draw_pal, filled=True, size=34)
+        footer(draw, STORY, brand.handle, draw_pal)
+        return save(bg, _out_path("story"))
+
+    # Style 0: Classic full-bleed spotlight with clean CTA card
+    draw = ImageDraw.Draw(bg)
     _, ch = chip(draw, (margin, 250), kicker, draw_pal, filled=True, size=28)
     y = 250 + ch + 44
     font, lines, lh = fit_text(draw, text, (inner, 680), weight="bold", max_size=96, min_size=40)
