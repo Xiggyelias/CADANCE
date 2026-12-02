@@ -712,6 +712,7 @@ def render_cta(
     brand: Brand, topic: str, *, size=FEED, headline: str = "",
     keyword: str = "", product: dict[str, Any] | None = None,
     page: tuple[int, int] | None = None, visual_seed: int | str = 0,
+    instruction: str = "", keyword_label: str = "",
 ) -> Image.Image:
     """The last slide. Its only job is to convert attention into a click or a
     comment, so it carries exactly one instruction."""
@@ -729,7 +730,9 @@ def render_cta(
         frame_border(draw, size, pal)
 
     head = headline or "Want the full routine?"
-    if keyword:
+    if instruction:
+        instruction = instruction.strip()
+    elif keyword:
         instruction = f"Comment “{keyword}” and I'll send it to you."
     elif product:
         price = product.get("price")
@@ -761,7 +764,7 @@ def render_cta(
 
     if keyword:
         y += 48
-        chip(draw, (MARGIN, y), keyword.upper(), pal, filled=True, size=46)
+        chip(draw, (MARGIN, y), keyword_label or keyword.upper(), pal, filled=True, size=46)
 
     footer(draw, size, brand.handle, pal, page=page, note=brand.disclaimer)
     return img
@@ -821,20 +824,30 @@ def render_carousel(
 
 
 def render_single(text: str, brand: Brand, topic: str, *, support: str = "",
-                  kicker: str = "") -> str:
-    img = render_cover(text, brand, topic, kicker=kicker, subtitle=support)
+                  kicker: str = "", visual_seed: int | str = 0) -> str:
+    img = render_cover(text, brand, topic, kicker=kicker, subtitle=support,
+                       visual_seed=visual_seed)
     return save(img, _out_path("post"))
 
 
 def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = "",
-                       support: str = "") -> str:
+                       support: str = "", visual_seed: int | str = 0) -> str:
     pal = brand.palette_for(topic)
-    bg = scene_backdrop_image(topic, STORY, index=0, total_slides=4, scrim=(10, 14, 18), scrim_alpha=0.54)
+    bg = scene_backdrop_image(
+        topic, STORY, index=0, total_slides=4, scrim=(10, 14, 18),
+        scrim_alpha=0.54, visual_seed=visual_seed,
+    )
     if bg is None:
         if keyword:
-            img = render_cta(brand, topic, size=STORY, headline=text, keyword=keyword)
+            img = render_cta(
+                brand, topic, size=STORY, headline=text, keyword=keyword,
+                instruction=support,
+                keyword_label=f"COMMENT {keyword.upper()} ON THE REEL",
+                visual_seed=visual_seed,
+            )
         else:
-            img = render_cover(text, brand, topic, size=STORY, subtitle=support)
+            img = render_cover(text, brand, topic, size=STORY, subtitle=support,
+                               visual_seed=visual_seed)
         return save(img, _out_path("story"))
 
     draw = ImageDraw.Draw(bg)
@@ -853,7 +866,8 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
         y = draw_lines(draw, slines[:3], margin, y, sfont, slh, draw_pal.ink_soft)
     if keyword:
         y += 48
-        chip(draw, (margin, min(y, h - 420)), f"COMMENT {keyword.upper()} ↓", draw_pal, filled=True, size=34)
+        chip(draw, (margin, min(y, h - 420)),
+             f"COMMENT {keyword.upper()} ON THE REEL ↓", draw_pal, filled=True, size=34)
     footer(draw, STORY, brand.handle, draw_pal)
     return save(bg, _out_path("story"))
 

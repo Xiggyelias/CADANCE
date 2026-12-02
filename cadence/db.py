@@ -10,7 +10,9 @@ the web layer never collide on a write.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -21,7 +23,7 @@ from .config import settings
 
 _local = threading.local()
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -485,6 +487,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("posts", "gif_path", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "archetype", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "story_fp", "TEXT NOT NULL DEFAULT ''"),
+    ("posts", "source_post_id", "INTEGER DEFAULT NULL"),
     ("posts", "review_note", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "render_started_at", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "use_trending_audio", "INTEGER NOT NULL DEFAULT 1"),
@@ -570,7 +573,55 @@ def _migrate(conn: sqlite3.Connection) -> None:
             pass
 
     _add_virality_columns(conn)
+    _backfill_story_fingerprints(conn)
     _enforce_story_uniqueness(conn)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_story_source "
+        "ON posts(account_id, source_post_id) "
+        "WHERE format='story' AND source_post_id IS NOT NULL"
+    )
+
+
+def story_content_fingerprint(title: str, slides: Any, keyword: str = "") -> str:
+    """Fingerprint visible Story copy so old and new teasers share one rule."""
+    if isinstance(slides, str):
+        try:
+            slides = json.loads(slides)
+        except (TypeError, ValueError):
+            slides = []
+    parts = [str(title or ""), str(keyword or "")]
+    if isinstance(slides, list):
+        for slide in slides[:4]:
+            if not isinstance(slide, dict):
+                continue
+            for key in ("text", "support", "keyword"):
+                value = str(slide.get(key) or "").strip()
+                if value:
+                    parts.append(value)
+    normalized = [re.sub(r"\s+", " ", value).strip().casefold() for value in parts]
+    if not any(normalized):
+        return ""
+    raw = "|".join(normalized).encode("utf-8")
+    return "story:" + hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _backfill_story_fingerprints(conn: sqlite3.Connection) -> None:
+    """Bring older Story rows into the same durable duplicate check."""
+    try:
+        rows = conn.execute(
+            "SELECT id,title,slides_json,cta_keyword FROM posts "
+            "WHERE format='story' AND COALESCE(story_fp,'')=''"
+        ).fetchall()
+        for row in rows:
+            fingerprint = story_content_fingerprint(
+                row["title"], row["slides_json"], row["cta_keyword"],
+            )
+            if fingerprint:
+                conn.execute("UPDATE posts SET story_fp=? WHERE id=?", (fingerprint, row["id"]))
+    except sqlite3.Error:
+        # A partially migrated database can retry this idempotent backfill at
+        # the next startup; do not prevent service startup over old rows.
+        return
 
 
 def _add_virality_columns(conn) -> None:
@@ -614,11 +665,12 @@ def _enforce_story_uniqueness(conn: sqlite3.Connection) -> None:
         return
 
     # The index cannot be built while duplicates exist. Keep the oldest of
-    # each group — it may already be published — and release the rest.
+    # each group — it may already be published — and mark the remaining rows
+    # with unique retired keys so startup does not keep reprocessing them.
     for row in rows:
         try:
             conn.execute(
-                """UPDATE posts SET story_fp = ''
+                """UPDATE posts SET story_fp = 'legacy-duplicate:' || id
                     WHERE account_id = ? AND story_fp = ?
                       AND id NOT IN (
                           SELECT id FROM posts

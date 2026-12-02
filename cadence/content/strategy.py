@@ -916,7 +916,11 @@ def _is_near_duplicate(
 
 
 def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], list[tuple[str, set[str]]], list[set[int]]]:
-    """Return recent fingerprints, titles, articles, shingles, and used atom sets."""
+    """Keep exact copy/title memory for the account's full history.
+
+    More expensive semantic comparisons stay bounded to recent work, while an
+    exact repeat cannot return just because it fell outside a fixed row limit.
+    """
     fps: set[str] = set()
     titles: set[str] = set()
     recent_arts: set[int] = set()
@@ -930,6 +934,19 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], l
     art_total = int(art_row["n"] or 0) if art_row else 0
     recent_cap = min(45, max(4, art_total // 2)) if art_total else 30
 
+    all_keys = q(
+        """SELECT title, story_fp FROM posts
+            WHERE account_id=? AND status NOT IN ('failed','skipped')
+        """,
+        (account_id,),
+    )
+    for r in all_keys:
+        t_norm = re.sub(r"\W+", " ", str(r["title"] or "").lower()).strip()
+        if t_norm:
+            titles.add(t_norm)
+        if r["story_fp"]:
+            fps.add(str(r["story_fp"]))
+
     rows = q(
         """SELECT format, title, topic, article_id, slides_json, story_fp, atom_ids_json
              FROM posts
@@ -939,19 +956,14 @@ def _seen_fingerprints(account_id: int) -> tuple[set[str], set[str], set[int], l
     )
     for idx, r in enumerate(rows):
         rfmt = str(r["format"] or "reel")
-        t_norm = re.sub(r"\W+", " ", str(r["title"] or "").lower()).strip()
-        if t_norm:
-            titles.add(t_norm)
         try:
             used_atoms = {int(value) for value in jload(r["atom_ids_json"], [])}
         except (TypeError, ValueError):
             used_atoms = set()
-        if len(used_atoms) >= 2:
+        if idx < 280 and len(used_atoms) >= 2:
             atom_sets.append(used_atoms)
         sl = jload(r["slides_json"], []) if r["slides_json"] else []
-        if r["story_fp"]:
-            fps.add(str(r["story_fp"]))
-        elif isinstance(sl, list) and sl:
+        if not r["story_fp"] and isinstance(sl, list) and sl:
             fps.add(_story_fingerprint(sl, str(r["title"] or ""), str(r["topic"] or ""), fmt=rfmt))
         if idx < 280 and isinstance(sl, list):
             sh = _text_shingles(sl, str(r["title"] or ""))

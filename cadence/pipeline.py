@@ -27,7 +27,8 @@ from .content import (atomizer, audio, ingest, render_hyperframes,
                       render_image, render_video, voiceover)
 from .content.brand import Brand
 from .content.strategy import plan_ahead, learn as learn_arms, recycle_winners
-from .db import ex, jdump, jload, log_event, now, q, q1, rows_to_dicts
+from .db import (ex, jdump, jload, log_event, now, q, q1, rows_to_dicts,
+                 story_content_fingerprint)
 from .funnel import links as flinks
 from .growth import dm, engage
 from .instagram import effective_capabilities, for_account
@@ -305,12 +306,14 @@ def _render_post_locked(post_id: int) -> bool:
             media = [render_image.render_single(
                 s.get("text", ""), brand, topic,
                 support=s.get("support", ""), kicker=s.get("kicker", ""),
+                visual_seed=post_id,
             )]
         elif fmt == "story":
             s = slides[0]
             media = [render_image.render_story_frame(
                 s.get("text", ""), brand, topic,
                 keyword=post["cta_keyword"], support=s.get("support", ""),
+                visual_seed=post_id,
             )]
         elif fmt == "reel":
             texts = [s.get("text", "") for s in slides]
@@ -763,9 +766,12 @@ def publish_post(post_id: int) -> bool:
 
 
 def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any]) -> None:
-    """Schedule a companion 9:16 Instagram Story 45m after a Reel goes live."""
+    """Schedule one clear, account-linked Story 45m after a Reel goes live."""
     try:
         account_id = int(account["id"])
+        reel_id = int(reel_post.get("id") or 0)
+        if reel_id <= 0:
+            return
         if float(account.get("posts_per_day") or 1.0) < 2.0:
             return
         if not effective_capabilities(account).get("publish_story"):
@@ -793,28 +799,53 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
         topic = str(reel_post.get("topic") or "general")
         kw = str(reel_post.get("cta_keyword") or "").strip()
         headline = str(reel_post.get("title") or "New Reel just dropped").strip()[:110]
-        support = "Watch the new Reel on the profile."
+        handle = str(account.get("handle") or brand.handle or "").strip().lstrip("@")
+        profile = f"@{handle}" if handle else "your profile"
+        support = f"Open {profile}'s profile and tap this Reel."
+        story_slides = [{
+            "type": "cover", "text": headline, "support": support,
+            "keyword": kw,
+        }]
+        story_title = f"Story: {headline}"[:180]
+        fingerprint = story_content_fingerprint(story_title, story_slides, kw)
+        if not fingerprint:
+            return
+        existing = q1(
+            "SELECT id FROM posts WHERE account_id=? AND format='story' "
+            "AND (source_post_id=? OR story_fp=?) LIMIT 1",
+            (account_id, reel_id, fingerprint),
+        )
+        if existing:
+            log_event(
+                f"skipped duplicate Story teaser for Reel {reel_id} (existing Story {existing['id']})",
+                scope="pipeline", account_id=account_id,
+            )
+            return
         frame = render_image.render_story_frame(
             headline, brand, topic, keyword=kw, support=support,
+            visual_seed=reel_id,
         )
         ex(
             """INSERT INTO posts(account_id,article_id,format,topic,hook_style,title,
-                   caption,slides_json,media_json,cta_keyword,status,scheduled_at,created_at)
-               VALUES(?,?,'story',?,'story_teaser',?,?,?,?,?,'approved',?,?)""",
+                   caption,slides_json,media_json,cta_keyword,status,scheduled_at,created_at,
+                   story_fp,source_post_id)
+               VALUES(?,?,'story',?,'story_teaser',?,?,?,?,?,'approved',?,?,?,?)""",
             (
                 account_id,
                 reel_post.get("article_id"),
                 topic,
-                f"Story: {headline}"[:180],
+                story_title,
                 "",
-                jdump([{"type": "cover", "text": headline, "support": support, "keyword": kw}]),
+                jdump(story_slides),
                 jdump([frame]),
                 kw,
                 now() + 2700,
                 now(),
+                fingerprint,
+                reel_id,
             ),
         )
-        log_event(f"queued companion IG Story teaser for reel {reel_post['id']}", scope="pipeline", account_id=account_id)
+        log_event(f"queued companion IG Story teaser for Reel {reel_id}", scope="pipeline", account_id=account_id)
     except Exception as exc:
         log_event(f"story teaser skipped: {exc}", level="warn", scope="pipeline")
 
