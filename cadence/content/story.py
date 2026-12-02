@@ -28,7 +28,8 @@ _SERIES_MARKER = re.compile(
 )
 _FRAGMENT_START = re.compile(
     r"(?i)(?:^(?:activities|examples|options|things|foods|items)\s+like\b|"
-    r"^(?:if|unless|although|though)\b[^,]+[.!?]?$)"
+    r"^(?:if|unless|although|though)\b[^,]+[.!?]?$|"
+    r"^(?:finally|moreover|furthermore|additionally|secondly|thirdly|meanwhile|however|therefore|consequently),?\s+)"
 )
 _FINITE_VERB = re.compile(
     r"(?i)\b(is|are|was|were|be|been|being|do|does|did|can|could|will|would|"

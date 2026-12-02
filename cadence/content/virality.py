@@ -81,6 +81,7 @@ _PROMO_ONLY = re.compile(
 )
 _INCOMPLETE_CLAUSE = re.compile(
     r"(?i)(?:^(?:if|unless|although|though)\b[^,]+[.!?]?$|"
+    r"^(?:finally|moreover|furthermore|additionally|secondly|thirdly|meanwhile|however|therefore|consequently),?\s+|"
     r"\b(?:of|with|for|to|and|or|but|consistent|regular|healthy|daily|sharp|proper|essential|effective)\.?$)"
 )
 

@@ -125,15 +125,12 @@ def start() -> BackgroundScheduler:
     atexit.register(stop)
 
     mode = "DRY RUN" if flags.dry_run() else "LIVE"
-    log_event(f"scheduler started in {mode} with {len(JOBS)} jobs", scope="scheduler")
     if not flags.dry_run():
-        import threading
-        threading.Thread(
-            target=pipeline.reconcile_all_accounts,
-            kwargs={"force": True},
-            daemon=True,
-            name="cadence-ig-reconcile",
-        ).start()
+        try:
+            pipeline.reconcile_all_accounts(force=True)
+        except Exception as exc:
+            log_event(f"startup IG reconciliation deferred: {exc}", level="warn", scope="scheduler")
+    log_event(f"scheduler started in {mode} with {len(JOBS)} jobs", scope="scheduler")
     return sched
 
 

@@ -74,12 +74,33 @@ _IG_SYNC_CACHE: dict[int, dict[str, Any]] = {}
 
 
 def _norm_ig_hook(text: str) -> str:
-    """Normalize the opening hook line of an IG caption or post title for matching."""
+    """Normalize the opening sentence of an IG caption or post title for matching."""
     import re
     first_line = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
-    cleaned = re.sub(r"https?://\S+|#\w+", "", first_line)
+    first_sent = re.split(r"(?<=[.!?])\s+", first_line, maxsplit=1)[0].strip()
+    cleaned = re.sub(r"https?://\S+|#\w+", "", first_sent)
     cleaned = re.sub(r"\W+", " ", cleaned.lower()).strip()
-    return " ".join(cleaned.split()[:12])
+    return " ".join(cleaned.split()[:16])
+
+
+def _norm_ig_prefix(text: str) -> str:
+    """Normalize the leading body of an IG caption across inline multi-sentence hooks."""
+    import re
+    cleaned = re.sub(r"https?://\S+|#\w+", "", str(text or "").strip())
+    cleaned = re.sub(r"\W+", " ", cleaned.lower()).strip()
+    return " ".join(cleaned.split()[:28])
+
+
+def _hook_matches_live(hook: str, ig_hook: str, ig_prefix: str) -> bool:
+    if not hook or len(hook) < 18:
+        return False
+    if hook == ig_hook:
+        return True
+    if ig_prefix and ig_prefix.startswith(hook):
+        return True
+    if ig_hook and len(ig_hook) >= 18 and hook.startswith(ig_hook):
+        return True
+    return False
 
 
 def _account_day_start(timezone_name: str) -> int:
@@ -128,8 +149,7 @@ def reconcile_instagram_state(
     day_start = _account_day_start(str(account.get("timezone") or "UTC"))
     ig_today_feed = 0
     seen_ids: set[str] = set()
-    recent_hooks: set[str] = set()
-    by_hook: dict[str, dict[str, Any]] = {}
+    recent_pairs: list[tuple[str, str, dict[str, Any]]] = []
     by_id: dict[str, dict[str, Any]] = {}
 
     for item in items:
@@ -142,10 +162,11 @@ def reconcile_instagram_state(
         ts = int(item.get("timestamp") or 0)
         if prod != "STORY" and ts >= day_start:
             ig_today_feed += 1
-        hk = _norm_ig_hook(str(item.get("caption") or ""))
-        if len(hk) >= 18:
-            recent_hooks.add(hk)
-            by_hook.setdefault(hk, item)
+        cap = str(item.get("caption") or "")
+        hk = _norm_ig_hook(cap)
+        pref = _norm_ig_prefix(cap)
+        if len(hk) >= 18 or len(pref) >= 18:
+            recent_pairs.append((hk, pref, item))
 
     published_ids = {
         str(r["ig_media_id"]).strip()
@@ -180,13 +201,17 @@ def reconcile_instagram_state(
         matched = by_id.get(row_ig) if row_ig else None
         matched_hook = ""
         for hk in (hk_title, hk_slide):
-            if hk and hk in by_hook:
-                matched = matched or by_hook[hk]
+            if matched:
                 matched_hook = hk
                 break
+            for ig_hk, ig_pref, ig_item in recent_pairs:
+                if _hook_matches_live(hk, ig_hk, ig_pref):
+                    matched = ig_item
+                    matched_hook = hk
+                    break
 
         if not matched:
-            if (hk_title and hk_title in published_hooks) or (hk_slide and hk_slide in published_hooks):
+            if any(_hook_matches_live(hk, phk, "") for hk in (hk_title, hk_slide) for phk in published_hooks):
                 reason = "Duplicate of a post already published on Instagram."
                 ex("UPDATE posts SET status='skipped',review_note=?,error=?,publish_started_at=0 WHERE id=?",
                    (reason, reason, pid))
@@ -194,7 +219,9 @@ def reconcile_instagram_state(
             continue
 
         ig_id = str(matched.get("id") or "")
-        already_recorded = (ig_id in published_ids) or (matched_hook and matched_hook in published_hooks)
+        already_recorded = (ig_id in published_ids) or (
+            matched_hook and any(_hook_matches_live(matched_hook, phk, "") for phk in published_hooks)
+        )
         if not already_recorded:
             ex(
                 """UPDATE posts SET status='published', published_at=?, ig_media_id=?,
@@ -222,7 +249,8 @@ def reconcile_instagram_state(
 
     res = {
         "ig_today_feed": ig_today_feed,
-        "hooks": recent_hooks | published_hooks,
+        "hooks": {p[0] for p in recent_pairs if p[0]} | published_hooks,
+        "hook_pairs": [(p[0], p[1]) for p in recent_pairs],
         "reconciled": reconciled,
         "skipped_dups": skipped_dups,
         "live": True,
@@ -698,12 +726,20 @@ def _render_post_locked(post_id: int) -> bool:
 
     autopilot = bool(account["autopilot"]) or flags.autopilot()
     status = "approved" if autopilot and not post["review_note"] else "awaiting_approval"
-    ex(
-        """UPDATE posts SET media_json=?, gif_path=?, archetype=?, status=?,
-               error='', audio_json=?, caption=?, loop_safe=?, render_started_at=0 WHERE id=?""",
-        (jdump(media), gif_path, archetype, status, jdump(choice.to_json()),
-         caption, 1 if fmt == "reel" else 0, post_id),
-    )
+    with tx() as conn:
+        changed = conn.execute(
+            """UPDATE posts SET media_json=?, gif_path=?, archetype=?, status=?,
+                   error='', audio_json=?, caption=?, loop_safe=?, render_started_at=0
+                WHERE id=? AND status IN ('planned','rendering')""",
+            (jdump(media), gif_path, archetype, status, jdump(choice.to_json()),
+             caption, 1 if fmt == "reel" else 0, post_id),
+        ).rowcount
+    if changed != 1:
+        log_event(
+            f"render completed for post {post_id}, but status changed while rendering; leaving untouched",
+            scope="pipeline", post_id=post_id,
+        )
+        return False
     _rescore_rendered(post_id, dict(post), slides, caption, media, fmt)
     log_event(
         f"rendered post {post_id} ({fmt}, {len(media)} file(s)"
@@ -829,9 +865,17 @@ def publish_post(post_id: int) -> bool:
             str(slides[0].get("text") or "") if isinstance(slides, list) and slides else ""
         )
         known_hooks = ig_sync.get("hooks") or set()
-        if (hk_title and len(hk_title) >= 18 and hk_title in known_hooks) or (
-            hk_slide and len(hk_slide) >= 18 and hk_slide in known_hooks
-        ):
+        hook_pairs = ig_sync.get("hook_pairs") or []
+        dup_live = any(
+            _hook_matches_live(hk, phk, "")
+            for hk in (hk_title, hk_slide)
+            for phk in known_hooks
+        ) or any(
+            _hook_matches_live(hk, ig_hk, ig_pref)
+            for hk in (hk_title, hk_slide)
+            for ig_hk, ig_pref in hook_pairs
+        )
+        if dup_live:
             refreshed = q1("SELECT status FROM posts WHERE id=?", (post_id,))
             if not refreshed or refreshed["status"] in ("published", "skipped"):
                 return False

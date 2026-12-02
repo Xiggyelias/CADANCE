@@ -1380,7 +1380,7 @@ class _FakeLiveGraph:
         return [
             {
                 "id": "ig_live_402",
-                "caption": "How do I stay healthy during stressful exam periods?\n\nEducational notes.",
+                "caption": "How do I stay healthy during stressful exam periods? 1. Focus on getting a consistent amount of sleep.\n\nEducational notes.",
                 "media_type": "VIDEO",
                 "media_product_type": "REELS",
                 "permalink": "https://instagram.com/reel/C402/",
