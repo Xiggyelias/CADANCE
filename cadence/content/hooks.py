@@ -15,8 +15,12 @@ PSYCH_HOOKS: dict[str, tuple[str, ...]] = {
     "question": ("question",),
     "specificity": ("fact",),
     "identity": ("relatable", "fact"),
+    "pov": ("relatable", "fact"),
     "plain": ("fact",),
 }
+
+# POV only earns its framing on a point the viewer is already standing inside.
+_SECOND_PERSON = re.compile(r"(?i)\b(you|your|you're|youre|yours|yourself)\b")
 
 TOPIC_WORDS = {
     "skincare": "skincare", "weight_loss": "weight loss", "nutrition": "eating",
@@ -119,6 +123,20 @@ def build(
         # visible kicker and orders the practical payoff last. Keep the cover
         # itself specific and short instead of squeezing a count into a claim.
         line = fact
+    elif style == "pov":
+        # POV puts the viewer inside the moment, which is why it stops a thumb:
+        # it is recognition before it is information. But that only works if the
+        # source already describes something happening to *them*. Turning a
+        # third-person claim — "retinol takes twelve weeks" — into "POV: you..."
+        # means writing a scene the source never described, and inventing the
+        # viewer's experience is the one thing this module will not do. So the
+        # second person has to be there already; otherwise this style declines
+        # the point and the planner picks another, exactly as anticipation
+        # declines a fact that is not a question.
+        if not _SECOND_PERSON.search(fact):
+            return None
+        body = fact[0].lower() + fact[1:] if fact[:1].isupper() else fact
+        line = f"POV: {body}"
     elif style == "identity":
         # The builder chooses a concrete mistake atom and labels it as a
         # familiar pattern. Avoid the generic "if this is you" preamble.
@@ -149,7 +167,10 @@ def fallback(style: str, topic: str, payoff_word: str = "detail") -> str:
 
 
 def styles() -> tuple[str, ...]:
-    return tuple((*PSYCH_HOOKS, "plain"))
+    # "plain" is already a key, so appending it returned it twice and any
+    # caller picking at random drew the least interesting treatment twice as
+    # often as the rest.
+    return tuple(dict.fromkeys((*PSYCH_HOOKS, "plain")))
 
 
 def first_frame_ok(text: str) -> tuple[bool, str]:

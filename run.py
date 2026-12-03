@@ -21,6 +21,7 @@
   python run.py status                 what works, what's missing, what blocks going live
   python run.py style                  show or set the palette and layout
   python run.py preview <id>           render one post and show where the files went
+  python run.py rerender               remake posts whose opening frame is too dark (--check, --limit N)
 """
 from __future__ import annotations
 
@@ -281,6 +282,109 @@ def cmd_preview(post_id: int) -> int:
         print(f"    {m}")
     print(f"\n  Caption:\n{'-' * 60}\n{row['caption']}\n{'-' * 60}\n")
     return 0 if ok else 1
+
+
+def _opener_luma(media_first: str) -> float | None:
+    """Mean luminance of what a viewer sees first, or None if it cannot be read."""
+    import io
+    import os
+    import subprocess
+
+    if not media_first or not os.path.exists(media_first):
+        return None
+    try:
+        from PIL import Image, ImageStat
+
+        if media_first.lower().endswith(".mp4"):
+            from cadence.config import settings as _s
+            pr = subprocess.run(
+                [_s().ffmpeg_bin, "-v", "error", "-ss", "0.04", "-i", media_first,
+                 "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                capture_output=True, timeout=90,
+            )
+            if not pr.stdout:
+                return None
+            img = Image.open(io.BytesIO(pr.stdout))
+        else:
+            img = Image.open(media_first)
+        return round(ImageStat.Stat(img.convert("L")).mean[0], 1)
+    except Exception:
+        return None
+
+
+def cmd_rerender(limit: int = 0, *, check_only: bool = False) -> int:
+    """Re-render posts whose media is too dark to read on a phone.
+
+    Media rendered before the exposure fix keeps whatever the source
+    photograph gave it, and the worst of those open near black. Nothing
+    re-renders on its own — a post that already has media is done as far as
+    the pipeline is concerned — so this walks the ones that are already
+    rendered and remakes only those below the floor.
+
+    Sequential, because the box renders one at a time and this should not
+    behave differently. One post failing is logged and the rest continue.
+    """
+    from cadence.db import jload
+    from cadence.pipeline import render_post
+
+    # Deliberately lower than render_image.EXPOSURE_FLOOR, and not a typo for
+    # it. The lift is gamma-clamped so the darkest sources come up short of the
+    # floor on purpose — better dim than chalky — and a finished frame also
+    # carries a scrim and type, so it never matches its source's brightness.
+    # Detecting at the floor would therefore re-list posts that are already as
+    # bright as they will ever get, and re-render them on every run forever.
+    # 55 is where a frame stops being readable at arm's length outdoors.
+    dark_opener = 55.0
+
+    init_db()
+    rows = q("""SELECT id, format, topic, media_json FROM posts
+                 WHERE media_json IS NOT NULL AND media_json NOT IN ('', '[]')
+                 ORDER BY id""")
+
+    stale: list[tuple[int, str, float]] = []
+    skipped = 0
+    for row in rows:
+        media = jload(row["media_json"], [])
+        luma = _opener_luma(media[0] if media else "")
+        if luma is None:
+            skipped += 1
+            continue
+        if luma < dark_opener:
+            stale.append((int(row["id"]), row["format"], luma))
+
+    print(f"\n  {len(rows)} rendered post(s); {len(stale)} open below the "
+          f"readable floor ({dark_opener:.0f}).")
+    if skipped:
+        print(f"  {skipped} could not be read and were left alone.")
+    if not stale:
+        print()
+        return 0
+    for pid, fmt, luma in stale:
+        print(f"    {pid:5} {fmt:9} opens at {luma}")
+    if check_only:
+        print("\n  Nothing rendered — this was a check.\n")
+        return 0
+
+    if limit > 0:
+        stale = stale[:limit]
+    print(f"\n  Re-rendering {len(stale)} …\n")
+    lifted = failed = 0
+    for n, (pid, _fmt, before) in enumerate(stale, 1):
+        print(f"  [{n}/{len(stale)}] post {pid}: was {before}", flush=True)
+        try:
+            render_post(pid)
+        except Exception as exc:
+            failed += 1
+            print(f"      failed: {exc}", flush=True)
+            continue
+        row = q1("SELECT media_json FROM posts WHERE id=?", (pid,))
+        media = jload(row["media_json"], []) if row else []
+        after = _opener_luma(media[0] if media else "")
+        if after is not None and after > before + 1:
+            lifted += 1
+        print(f"      now {after}", flush=True)
+    print(f"\n  {lifted} brighter, {failed} failed.\n")
+    return 1 if failed else 0
 
 
 def cmd_backup() -> int:
@@ -963,6 +1067,17 @@ def main() -> int:
             print("  usage: python run.py preview <post_id>")
             return 1
         return cmd_preview(int(sys.argv[2]))
+    if cmd == "rerender":
+        rest = sys.argv[2:]
+        n = 0
+        for i, a in enumerate(rest):
+            if a == "--limit" and i + 1 < len(rest):
+                try:
+                    n = int(rest[i + 1])
+                except ValueError:
+                    print("  usage: python run.py rerender [--limit N] [--check]")
+                    return 1
+        return cmd_rerender(n, check_only="--check" in rest)
     if cmd == "render-gif":
         if len(sys.argv) < 3:
             print("  usage: python run.py render-gif <post_id>")

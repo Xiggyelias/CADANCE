@@ -170,6 +170,33 @@ check("a missing track falls back to the stills rather than failing the post",
 check("slides are long enough to read", rcv.SLIDE_SECONDS >= 4.0)
 check("clips are sized for upload, not for archival", rcv.CRF >= 20)
 
+# ── POV framing ─────────────────────────────────────────────────────────────
+section("POV hook")
+
+from cadence.content import hooks as _hooks           # noqa: E402
+from cadence.content.brand import HOOK_STYLES         # noqa: E402
+
+second_person = "Your skin barrier takes about four weeks to rebuild after over-exfoliating."
+third_person = "Retinol takes twelve weeks before results are visible."
+
+check("POV is one more arm, not a replacement",
+      "pov" in HOOK_STYLES and "identity" in HOOK_STYLES
+      and "plain" in HOOK_STYLES and len(HOOK_STYLES) >= 8,
+      f"got {HOOK_STYLES}")
+
+pov = _hooks.build("pov", topic="skincare", subject=second_person)
+check("POV frames a point the viewer is already inside",
+      bool(pov) and pov.startswith("POV: your skin barrier"), f"got {pov!r}")
+
+check("POV declines a third-person claim rather than inventing a scene",
+      _hooks.build("pov", topic="skincare", subject=third_person) is None,
+      "reframing it would mean writing an experience the source never described")
+
+check("no style is listed twice",
+      len(set(_hooks.styles())) == len(_hooks.styles()),
+      f"got {_hooks.styles()} — a duplicate doubles that arm's odds")
+
+
 # ── opening frame ───────────────────────────────────────────────────────────
 section("Opening frame")
 

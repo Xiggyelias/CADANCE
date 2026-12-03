@@ -91,7 +91,8 @@ TOPIC_PALETTE = {
 # pace. Each arm is a real, visible creative treatment, not a near-duplicate
 # wording variant.
 HOOK_STYLES = (
-    "anticipation", "number", "myth", "question", "specificity", "identity", "plain",
+    "anticipation", "number", "myth", "question", "specificity", "identity",
+    "pov", "plain",
 )
 
 # Vocabulary used to match a product's NAME & DESCRIPTION to a content topic,
