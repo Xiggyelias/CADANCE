@@ -215,6 +215,8 @@ PHOTO_CONTRAST = 1.09
 # 78 is chosen to stay dark enough for white type to sit on the image without
 # help, while clearing the floor where a phone screen in daylight shows nothing.
 EXPOSURE_FLOOR = 78.0
+# Hardest gamma lift allowed. Below this a night photograph goes chalky.
+GAMMA_LIMIT = 0.40
 
 
 def normalise_exposure(img: Image.Image, floor: float = EXPOSURE_FLOOR) -> Image.Image:
@@ -229,13 +231,35 @@ def normalise_exposure(img: Image.Image, floor: float = EXPOSURE_FLOOR) -> Image
         mean = ImageStat.Stat(img.convert("L")).mean[0]
         if mean >= floor or mean <= 1.0:
             return img
-        import math
-        g = math.log(floor / 255.0) / math.log(mean / 255.0)
-        g = max(0.55, min(1.0, g))
-        if g >= 0.995:
-            return img
-        lut = [min(255, int(255.0 * ((i / 255.0) ** g) + 0.5)) for i in range(256)]
-        return img.point(lut * len(img.getbands()))
+
+        def lift(gamma: float) -> Image.Image:
+            lut = [min(255, int(255.0 * ((i / 255.0) ** gamma) + 0.5)) for i in range(256)]
+            return img.point(lut * len(img.getbands()))
+
+        def brightness(im: Image.Image) -> float:
+            return ImageStat.Stat(im.convert("L")).mean[0]
+
+        # Solving gamma from the mean in closed form undershoots, and badly.
+        # ((mean/255) ** g) * 255 predicts where a single pixel lands, not where
+        # the mean of a spread-out histogram lands, so a photograph at 32 came
+        # out at 72 against a floor of 78 and the opening frame stayed dark.
+        # Bisect on the measured result instead: six passes over a 256-entry LUT
+        # is nothing next to a render, and it actually hits the floor.
+        lo, hi = GAMMA_LIMIT, 1.0
+        best = None
+        for _ in range(7):
+            g = (lo + hi) / 2.0
+            cand = lift(g)
+            if brightness(cand) < floor:
+                hi = g          # still too dark; a smaller gamma lifts harder
+            else:
+                lo = g
+                best = cand     # keep the gentlest lift that clears the floor
+        if best is None:
+            # Even the hardest lift we allow falls short. Take it anyway: a
+            # washed photograph reads on a phone, a black one does not.
+            best = lift(GAMMA_LIMIT)
+        return best
     except Exception:
         return img
 
