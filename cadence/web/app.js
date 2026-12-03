@@ -866,6 +866,14 @@ V.overview = () => {
   const slots = Math.min(24, perDay);
   const done = Math.min(slots, today);
   const waiting = Math.min(slots - done, readyNow);
+  // The key below has to describe the strip, not a different quantity. The
+  // first waiting slot turns red when publishing is overdue, so that colour
+  // needs naming; and `readyNow` is the whole finished backlog, which can be
+  // far larger than the slots left today — printing it beside the colour of
+  // two drawn slots read as though ten of them were on screen.
+  const lateCount = overdue && waiting > 0 ? 1 : 0;
+  const dueCount = Math.max(0, waiting - lateCount);
+  const backlog = Math.max(0, readyNow - waiting);
   const strip = Array.from({ length: slots }, (_, i) => {
     if (i < done) return '<span class="slot done"></span>';
     if (i < done + waiting) {
@@ -895,9 +903,15 @@ V.overview = () => {
       aria-label="${done} of ${perDay} posts published today, ${waiting} finished and waiting">${strip}</div>
     <div class="daykey">
       <span><i class="done"></i>${fmt(done)} published</span>
-      <span><i class="due"></i>${fmt(readyNow)} finished, waiting its slot</span>
+      ${lateCount ? `<span><i class="late"></i>${fmt(lateCount)} overdue</span>` : ''}
+      ${dueCount ? `<span><i class="due"></i>${fmt(dueCount)} ready for the slots left</span>` : ''}
       <span><i></i>${fmt(Math.max(0, slots - done - waiting))} slots with nothing written yet</span>
     </div>
+    ${backlog ? `<p class="daynote">
+      <b>${fmt(readyNow)} posts are finished and waiting</b> — ${fmt(backlog)} more than
+      today’s remaining slots can take. At ${fmt(perDay)} a day that is
+      ${(readyNow / Math.max(1, perDay)).toFixed(1)} days of queue. They will go out in order;
+      nothing is lost.</p>` : ''}
   </div>`;
 
   html += `<div class="grid c4" style="margin-top:14px">

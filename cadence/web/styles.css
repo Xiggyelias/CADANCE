@@ -1277,3 +1277,18 @@ details.card[open] > summary::after { content: "–"; }
   .blog-link-act { width: 100%; }
   .blog-link-act .btn { flex: 1; }
 }
+
+/* The overdue slot is the loudest thing on the day strip, so it belongs in the
+   key beside the others rather than being left for the reader to guess at. */
+.daykey i.late { background: var(--alarm-dim); border-color: var(--alarm-line); }
+
+/* Said in words because the strip cannot show it: the strip is one day wide,
+   and the finished queue is often several days deep. */
+.daynote {
+  margin: 10px 0 0; padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--bg); border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  font-size: 12px; line-height: 1.55; color: var(--muted);
+}
+.daynote b { color: var(--text); font-weight: 620; }
