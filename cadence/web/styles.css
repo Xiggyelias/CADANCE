@@ -376,6 +376,17 @@ h1 { font-size: 23px; font-weight: 640; letter-spacing: -0.028em; }
 }
 .stat .v.gold { color: var(--gold); }
 .stat .v.sage { color: var(--sage); }
+
+/* A measurement that does not exist yet gets the same slot but none of the
+   emphasis. Reel views with nothing tracked drew an accent-coloured dash at
+   27px, which from across the room is indistinguishable from a real figure —
+   the card looked like data and carried none. Muted and small, the eye passes
+   over it and lands on the numbers that mean something. */
+.stat .v.empty {
+  color: var(--faint); font-size: 21px; font-weight: 500; letter-spacing: 0;
+}
+.card.stat.is-empty { border-color: rgba(255, 255, 255, 0.05); }
+.card.stat.is-empty .k { color: rgba(95, 102, 115, 0.72); }
 .stat .d {
   font-size: 12px; margin-top: 5px; color: var(--muted);
   font-variant-numeric: tabular-nums;

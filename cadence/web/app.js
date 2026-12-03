@@ -327,14 +327,21 @@ function setupStrip(o) {
   </div>`;
 }
 
-const statCard = (k, v, d, cls = '', extra = '', move = null) => `
-  <div class="card stat">
+/* An absent number must not look like a measured one. Reel views with nothing
+   tracked yet rendered "—" in the accent colour at display size, which reads
+   from across the room exactly like a figure worth looking at. Same slot, same
+   card — but muted and small, so the eye skips it. */
+const statCard = (k, v, d, cls = '', extra = '', move = null) => {
+  const absent = v === '—' || v === '-' || v === '' || v === null || v === undefined;
+  return `
+  <div class="card stat${absent ? ' is-empty' : ''}">
     <div class="k">${esc(k)}</div>
-    <div class="v ${cls}">${v}</div>
+    <div class="v ${absent ? 'empty' : cls}">${absent ? '—' : v}</div>
     ${move ? moveChip(move) : ''}
     ${extra}
     ${d ? `<div class="d ${d.startsWith('+') ? 'up' : d.startsWith('-') ? 'down' : ''}">${esc(d)}</div>` : ''}
   </div>`;
+};
 
 /* The number behind the number. A total says where the account stands; this
    says which way it is going, which is the only thing the owner is really

@@ -179,6 +179,49 @@ _SCENE_ARCS: dict[str, tuple[str, ...]] = {
 }
 
 
+# How much tighter than "just fills the frame" a scene photo is cropped.
+# A stock photo shown whole reads as a stock photo: the eye recognises the
+# composition — a styled flat-lay, a model mid-pose — and files it as an advert
+# before the caption is read. Cropping past the composition leaves texture:
+# skin, steam, the wet edge of something. Texture has no genre, so the thumb
+# slows down before the brain has classified the post.
+PHOTO_ZOOM = 1.24
+
+# Recovered after cropping, not invented. Downscaling a large JPEG softens local
+# contrast and desaturates slightly; the scrim then takes another bite. Without
+# this the result is accurate to the file and lifeless on a phone, which is the
+# look of every post that gets scrolled past.
+PHOTO_COLOR = 1.16
+PHOTO_CONTRAST = 1.09
+
+
+def _frame_photo(rgb: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """Crop a scene photo to `size`, tighter than a plain cover-fit, and revive it.
+
+    Kept in one place because every surface — cover, body, Story, CTA — needs
+    the same treatment to look like one account rather than four.
+    """
+    w, h = size
+    sw, sh = rgb.size
+    scale = max(w / max(1, sw), h / max(1, sh)) * max(1.0, PHOTO_ZOOM)
+    nw, nh = max(w, int(sw * scale)), max(h, int(sh * scale))
+    resized = rgb.resize((nw, nh), Image.BILINEAR)
+    # Bias the crop above centre. Faces, hands and the business of a photo sit
+    # in the upper middle; a true centre crop on a tight zoom tends to land on
+    # a torso or a table edge.
+    x0 = (nw - w) // 2
+    y0 = int((nh - h) * 0.42)
+    cropped = resized.crop((x0, y0, x0 + w, y0 + h))
+    resized.close()
+    try:
+        from PIL import ImageEnhance
+        cropped = ImageEnhance.Color(cropped).enhance(PHOTO_COLOR)
+        cropped = ImageEnhance.Contrast(cropped).enhance(PHOTO_CONTRAST)
+    except Exception:
+        pass
+    return cropped
+
+
 def scene_backdrop_image(
     topic: str, size: tuple[int, int], index: int = 0, *,
     total_slides: int = 4, scrim: tuple[int, int, int] = (11, 14, 18), scrim_alpha: float = 0.58,
@@ -219,15 +262,8 @@ def scene_backdrop_image(
         w, h = size
         with Image.open(photo_p) as src:
             rgb = src.convert("RGB")
-        sw, sh = rgb.size
-        scale = max(w / max(1, sw), h / max(1, sh))
-        nw, nh = max(w, int(sw * scale)), max(h, int(sh * scale))
-        resized = rgb.resize((nw, nh), Image.BILINEAR)
+        cropped = _frame_photo(rgb, (w, h))
         rgb.close()
-        x0 = (nw - w) // 2
-        y0 = (nh - h) // 2
-        cropped = resized.crop((x0, y0, x0 + w, y0 + h))
-        resized.close()
         if scrim_alpha <= 0:
             return cropped
         veil = Image.new("RGB", (w, h), scrim)
@@ -240,7 +276,7 @@ def scene_backdrop_image(
 
 
 def _apply_directional_scrim(
-    cropped: Image.Image, *, top_alpha: float = 0.80, mid_alpha: float = 0.56, bot_alpha: float = 0.72,
+    cropped: Image.Image, *, top_alpha: float = 0.74, mid_alpha: float = 0.44, bot_alpha: float = 0.54,
     scrim: tuple[int, int, int] = (9, 12, 16),
 ) -> Image.Image:
     """Apply a smooth top-to-bottom dark vignette so Carousel typography pops cleanly."""
@@ -580,7 +616,7 @@ def render_cover(
         visual_seed=visual_seed,
     )
     if photo_bg is not None:
-        img = _apply_directional_scrim(photo_bg, top_alpha=0.80, mid_alpha=0.58, bot_alpha=0.72)
+        img = _apply_directional_scrim(photo_bg, top_alpha=0.74, mid_alpha=0.44, bot_alpha=0.52)
         draw_pal = _dark_photo_palette(pal)
     else:
         img = make_canvas(size, pal, "soft")
@@ -657,11 +693,11 @@ def render_body(
     )
     if photo_bg is not None:
         if use_dark_card:
-            img = _apply_directional_scrim(photo_bg, top_alpha=0.78, mid_alpha=0.66, bot_alpha=0.76, scrim=(10, 14, 18))
+            img = _apply_directional_scrim(photo_bg, top_alpha=0.72, mid_alpha=0.48, bot_alpha=0.58, scrim=(10, 14, 18))
             draw_pal = _dark_photo_palette(pal)
         else:
             # Alternating deep evergreen-slate contrast card on even slides (never washed-out fog or duplicate slide 0 photo)
-            img = _apply_directional_scrim(photo_bg, top_alpha=0.84, mid_alpha=0.72, bot_alpha=0.82, scrim=(15, 24, 21))
+            img = _apply_directional_scrim(photo_bg, top_alpha=0.76, mid_alpha=0.52, bot_alpha=0.62, scrim=(15, 24, 21))
             draw_pal = _dark_photo_palette(pal)
     elif use_dark_card:
         img = make_canvas(size, pal, "flat")
@@ -802,7 +838,7 @@ def render_cta(
         scrim=(10, 14, 18), scrim_alpha=0.0, visual_seed=visual_seed,
     )
     if photo_bg is not None:
-        img = _apply_directional_scrim(photo_bg, top_alpha=0.82, mid_alpha=0.72, bot_alpha=0.84)
+        img = _apply_directional_scrim(photo_bg, top_alpha=0.76, mid_alpha=0.54, bot_alpha=0.66)
         draw_pal = _dark_photo_palette(pal)
     else:
         img = make_canvas(size, pal, "soft")
@@ -943,7 +979,11 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
         style_idx = int(m_seed.group(1)) % 4
     else:
         style_idx = _visual_rotation_index(f"{visual_seed}-{topic}", 4)
-    scrim_alpha = 0.16 if style_idx == 1 else (0.58 if style_idx == 2 else 0.54)
+    # Styles 2 and 3 veil the whole frame evenly, which is the flattest
+    # treatment in the system — it costs the photo its colour everywhere to
+    # buy legibility in the one band that needed it. Both carry their own
+    # card or spotlight behind the text, so the veil can come down a long way.
+    scrim_alpha = 0.16 if style_idx == 1 else (0.40 if style_idx == 2 else 0.36)
     bg = scene_backdrop_image(
         topic, STORY, index=0, total_slides=4, scrim=(9, 12, 16),
         scrim_alpha=scrim_alpha, visual_seed=visual_seed, exclude=exclude_photos,
