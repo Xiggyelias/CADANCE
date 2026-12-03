@@ -351,6 +351,105 @@ def ensure_default_links(account_id: int, brand) -> int:
     return created
 
 
+# ── the always-newest blog link ─────────────────────────────────────────────
+#
+# Instagram gives a Story one link sticker and a profile one bio URL, and both
+# are pasted in by hand. Nobody re-pastes them every time the blog publishes,
+# so in practice they rot: the sticker keeps pointing at whatever was new in
+# March. The fix is a *stable slug with a moving target* — paste
+# `/l/<slug>` into the sticker once, and the ingest job repoints it at the
+# newest article each time the feed brings one in. The owner never touches it
+# again, and because it is an ordinary tracked link every tap is still
+# attributable to the Story that produced it.
+
+LATEST_META_KEY = "latest_link:{account_id}"
+LATEST_BIO_ORDER = -1       # sorts above the guides on the bio page
+
+
+def _latest_meta_key(account_id: int) -> str:
+    return LATEST_META_KEY.format(account_id=account_id)
+
+
+def latest_article(account_id: int) -> dict[str, Any] | None:
+    """The newest article from any of this account's sources."""
+    row = q1(
+        """SELECT a.id, a.url, a.title, a.excerpt, a.hero_image_url,
+                  a.published_at, a.fetched_at
+             FROM articles a JOIN sources s ON s.id = a.source_id
+            WHERE s.account_id = ?
+            ORDER BY COALESCE(NULLIF(a.published_at, 0), a.fetched_at) DESC,
+                     a.id DESC
+            LIMIT 1""",
+        (account_id,),
+    )
+    return dict(row) if row else None
+
+
+def latest_link(account_id: int) -> dict[str, Any] | None:
+    """The stable link whose target follows the newest post, if one exists."""
+    row = q1("SELECT value FROM meta WHERE key=?", (_latest_meta_key(account_id),))
+    if not row or not row["value"]:
+        return None
+    link = q1(
+        "SELECT * FROM links WHERE slug=? AND account_id=?",
+        (str(row["value"]), account_id),
+    )
+    if not link:
+        # The link was deleted from the dashboard. Forget the pointer rather
+        # than resurrecting something the owner removed on purpose.
+        ex("DELETE FROM meta WHERE key=?", (_latest_meta_key(account_id),))
+        return None
+    return {**dict(link), "short_url": short_url(link["slug"])}
+
+
+def _preferred_latest_slug(account_id: int) -> str:
+    """A slug worth typing. `latest` if free, else `latest-<id>`."""
+    for candidate in ("latest", f"latest-{account_id}"):
+        if not q1("SELECT 1 FROM links WHERE slug=?", (candidate,)):
+            return candidate
+    return make_slug()
+
+
+def point_latest_link(
+    account_id: int, *, url: str, title: str = ""
+) -> dict[str, Any]:
+    """Create or repoint the always-newest link. Returns the link.
+
+    The slug never changes once created — that is the whole point, since it is
+    pasted into a Story sticker and a bio by hand. Only the destination moves.
+    """
+    label = (title or "Latest from the blog").strip()[:120]
+    existing = latest_link(account_id)
+    if existing:
+        if existing["target_url"] != url or existing["label"] != label:
+            ex(
+                "UPDATE links SET target_url=?, label=?, in_bio=1, bio_order=? WHERE id=?",
+                (url, label, LATEST_BIO_ORDER, existing["id"]),
+            )
+            log_event(
+                f"latest-post link /l/{existing['slug']} now points at {label!r}",
+                scope="funnel", account_id=account_id, url=url,
+            )
+        return {**existing, "target_url": url, "label": label}
+
+    created = create_link(
+        account_id, url,
+        label=label,
+        slug=_preferred_latest_slug(account_id),
+        in_bio=True, bio_order=LATEST_BIO_ORDER,
+    )
+    ex(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+        (_latest_meta_key(account_id), created["slug"]),
+    )
+    log_event(
+        f"created the always-newest link /l/{created['slug']} — paste it into "
+        "the Story sticker and the bio once; it follows the blog from now on",
+        scope="funnel", account_id=account_id, url=url,
+    )
+    return created
+
+
 def _book_meta(label: str) -> tuple[str, list[str]]:
     """Return a clean category badge and two concrete reader outcomes per guide."""
     low = (label or "").lower()
@@ -405,6 +504,12 @@ def build_landing_page_html(
     from html import escape as _esc
 
     items = bio_links(account_id)
+    # The always-newest link lives in the bio set so it sorts first, but it is
+    # a blog post, not a guide — it gets its own band rather than a price card.
+    newest = latest_link(account_id)
+    newest_id = int(newest["id"]) if newest else 0
+    if newest_id:
+        items = [i for i in items if int(i.get("id") or 0) != newest_id]
     base_url = settings().public_url.rstrip("/")
     source_tag = "google_landing" if standalone else "bio"
 
@@ -454,6 +559,23 @@ def build_landing_page_html(
             {kw_pill}
           </div>
         </article>""")
+
+    latest_band = ""
+    if newest:
+        art = latest_article(account_id) or {}
+        blurb = str(art.get("excerpt") or "").strip()
+        if len(blurb) > 150:
+            blurb = blurb[:149].rsplit(" ", 1)[0] + "…"
+        href = (f"{base_url}/l/{newest['slug']}?s={source_tag}"
+                if standalone else f"/l/{newest['slug']}?s={source_tag}")
+        latest_band = (
+            f'<a class="latest-band" href="{_esc(href)}" target="_blank" rel="noopener">'
+            f'<span class="latest-kicker">New on the blog</span>'
+            f'<span class="latest-title">{_esc(str(newest.get("label") or "Latest post"))}</span>'
+            + (f'<span class="latest-blurb">{_esc(blurb)}</span>' if blurb else "")
+            + f'<span class="latest-cta">Read it &rarr;</span>'
+            f'</a>'
+        )
 
     blog_section = ""
     blog_url = str(getattr(brand, "blog_url", "") or "").strip()
@@ -567,6 +689,31 @@ def build_landing_page_html(
   }}
   .blog-strip a {{ color: var(--sage); font-weight: 700; text-decoration: none; }}
   .blog-strip a:hover {{ text-decoration: underline; }}
+  /* The newest post, above the guides. Whatever the blog published last is
+     the only thing on this page that changes by itself, so it reads as news
+     rather than as another product card. */
+  .latest-band {{
+    display: block; margin: 0 0 26px; padding: 18px 20px; border-radius: 14px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    border-left: 3px solid var(--sage); text-decoration: none; color: inherit;
+    transition: border-color .15s ease, transform .15s ease;
+  }}
+  .latest-band:hover {{ border-color: var(--sage); transform: translateY(-1px); }}
+  .latest-kicker {{
+    display: block; color: var(--sage); font-size: 11px; font-weight: 800;
+    letter-spacing: .1em; text-transform: uppercase; margin-bottom: 7px;
+  }}
+  .latest-title {{
+    display: block; font-size: 18px; line-height: 1.3; font-weight: 750;
+    letter-spacing: -.012em; color: var(--text);
+  }}
+  .latest-blurb {{
+    display: block; margin-top: 6px; font-size: 13.5px; color: var(--muted);
+  }}
+  .latest-cta {{
+    display: inline-block; margin-top: 10px; font-size: 13px;
+    font-weight: 700; color: var(--sage);
+  }}
   footer {{ margin-top: 32px; text-align: center; font-size: 12px; color: var(--muted); opacity: 0.78; }}
 </style>
 </head>
@@ -582,6 +729,7 @@ def build_landing_page_html(
         <span>Mobile &amp; Printable Guides</span>
       </div>
     </header>
+    {latest_band}
     <main class="shelf">
       {books_grid}
     </main>

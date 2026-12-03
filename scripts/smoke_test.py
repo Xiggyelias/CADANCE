@@ -55,7 +55,8 @@ def section(title: str) -> None:
 
 
 # ── setup ───────────────────────────────────────────────────────────────────
-from cadence.config import decrypt, encrypt, settings            # noqa: E402
+from cadence.config import (DEFAULT_POSTS_PER_DAY, MAX_POSTS_PER_DAY,   # noqa: E402
+                            decrypt, encrypt, settings)
 from cadence.content import atomizer, captions, hashtags, ingest, strategy  # noqa: E402
 from cadence.content.brand import Brand, PALETTES                # noqa: E402
 from cadence.db import ex, init_db, jdump, now, q, q1            # noqa: E402
@@ -856,15 +857,19 @@ check("publish gets a long misfire grace",
       "a publish missed during a render must still fire")
 check("a watchdog job is scheduled", "watchdog" in _jobs)
 
-# The slot generator has to be able to reach the requested rate.
-_slots = _st.next_slots(account_id, days=2, per_day=15.0)
+# The slot generator has to be able to reach the requested rate, and the rate
+# it is asked for is now capped at MAX_POSTS_PER_DAY (6, down from 15 — see the
+# note on the constant in config.py). Ask for the ceiling and expect to get it:
+# a generator that cannot fill the maximum pace is the bug this guards against,
+# and pinning the old 15 here would only assert that the cap does not exist.
+_slots = _st.next_slots(account_id, days=2, per_day=float(MAX_POSTS_PER_DAY))
 import datetime as _dt
 _per_day = {}
 for _s in _slots:
     _k = _dt.datetime.fromtimestamp(_s).date()
     _per_day[_k] = _per_day.get(_k, 0) + 1
-check("slot generator can reach 15/day",
-      max(_per_day.values(), default=0) >= 12,
+check(f"slot generator can reach the {MAX_POSTS_PER_DAY}/day ceiling",
+      max(_per_day.values(), default=0) >= MAX_POSTS_PER_DAY,
       f"best day only had {max(_per_day.values(), default=0)} slots")
 _gaps = [(b - a) // 60 for a, b in zip(sorted(_slots), sorted(_slots)[1:])]
 _tight = [g for g in _gaps if g < 600]
@@ -1133,9 +1138,21 @@ from cadence.content import voiceover as vo_mod, render_hyperframes as hf_mod, v
 check("genre audio queries include Afrobeat, Amapiano & Noma",
       all(g in audio_mod.GENRE_QUERIES for g in ("afrobeat", "amapiano", "noma")),
       str(audio_mod.GENRE_QUERIES))
+# score_track draws its performance term from a beta distribution, so a single
+# pair of calls is a coin flip that lands the right way about 87% of the time.
+# It used to pass only because random.seed(11) above happened to deal it a good
+# hand; any change anywhere upstream that consumes a different number of random
+# draws reshuffled the deck and failed this, which is a test fault rather than
+# a regression. "Boosts" is a claim about the expected score, so measure that.
+def _mean_score(tags: str, n: int = 200) -> float:
+    row = {"audio_id": f"t-{tags}", "trending_rank": 500, "last_trending_at": 0, "tags": tags}
+    return sum(audio_mod.score_track(dict(row), topic="fitness") for _ in range(n)) / n
+
+
+_af_mean, _amb_mean = _mean_score("afrobeat,amapiano"), _mean_score("ambient")
 check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
-      audio_mod.score_track({"audio_id": "af1", "trending_rank": 500, "last_trending_at": 0, "tags": "afrobeat,amapiano"}, topic="fitness")
-      > audio_mod.score_track({"audio_id": "gen1", "trending_rank": 500, "last_trending_at": 0, "tags": "ambient"}, topic="fitness"))
+      _af_mean > _amb_mean + 0.05,
+      f"afrobeat mean {_af_mean:.3f} vs ambient {_amb_mean:.3f} over 200 draws")
 
 check("Reel duration cap & voiceover pacing tightened for retention",
       hf_mod.MAX_REEL_S <= 18.0 and vo_mod.PAUSE_GAP_S <= 0.20 and vo_mod._BEAT_PROSODY[0][0].startswith("+"),

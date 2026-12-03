@@ -31,7 +31,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from .. import flags, memory, movement, pipeline, scheduler
-from ..config import MAX_POSTS_PER_DAY, encrypt, settings
+from ..config import DEFAULT_POSTS_PER_DAY, MAX_POSTS_PER_DAY, encrypt, settings
 from ..content import atomizer, audio, captions, hashtags, ingest, strategy
 from ..content.brand import PALETTES, Brand
 from ..db import (
@@ -527,7 +527,7 @@ def api_overview(_: bool = Auth) -> Any:
             **{k: a[k] for k in ("id", "handle", "display_name", "adapter",
                                  "status", "autopilot", "timezone", "posts_per_day")},
             "followers": followers,
-            "posts_per_day": min(MAX_POSTS_PER_DAY, max(0.25, float(a.get("posts_per_day") or MAX_POSTS_PER_DAY))),
+            "posts_per_day": min(MAX_POSTS_PER_DAY, max(0.25, float(a.get("posts_per_day") or DEFAULT_POSTS_PER_DAY))),
             "followers_delta_7d": followers - int(prev["followers"]) if prev else None,
             "reach_28d": int(latest["reach_28d"]) if latest else 0,
             "profile_updated_at": int(latest["captured_at"] or 0) if latest else 0,
@@ -649,7 +649,7 @@ def api_create_account(payload: dict = Body(...), _: bool = Auth) -> Any:
         (handle, payload.get("display_name") or handle,
          payload.get("adapter") or "graph",
          payload.get("timezone") or "UTC",
-         max(0.25, min(MAX_POSTS_PER_DAY, float(payload.get("posts_per_day") or MAX_POSTS_PER_DAY))),
+         max(0.25, min(MAX_POSTS_PER_DAY, float(payload.get("posts_per_day") or DEFAULT_POSTS_PER_DAY))),
          jdump(brand.to_json()), now()),
     )
 
@@ -1231,6 +1231,57 @@ def api_links(account_id: int, _: bool = Auth) -> Any:
     }
 
 
+@app.get("/api/accounts/{account_id}/blog/latest")
+def api_blog_latest(account_id: int, _: bool = Auth) -> Any:
+    """The newest blog post, and the link that always points at it.
+
+    This is what the dashboard polls to raise the "new on the blog" alert, so
+    it carries `announced_at` — the timestamp of the event the ingest job
+    wrote — rather than only the article's own publication date. A post the
+    blog backdates should still read as new the day Cadence first saw it.
+    """
+    article = flinks.latest_article(account_id)
+    link = flinks.latest_link(account_id)
+    ev = q1(
+        "SELECT ts, message FROM events WHERE scope='blog' AND level='info' "
+        "ORDER BY id DESC LIMIT 1"
+    )
+    return {
+        "article": article,
+        "link": link,
+        "sticker_url": link["short_url"] if link else "",
+        "announced_at": int(ev["ts"]) if ev else 0,
+        "pointing_at_latest": bool(
+            article and link and link.get("target_url") == article.get("url")
+        ),
+    }
+
+
+@app.post("/api/accounts/{account_id}/blog/latest/refresh")
+def api_blog_latest_refresh(account_id: int, _: bool = Auth) -> Any:
+    """Point the sticker link at the newest post now, without waiting 3 hours.
+
+    Creates the link the first time, which is how the owner gets a URL to
+    paste into the Story sticker and the bio in the first place.
+    """
+    article = flinks.latest_article(account_id)
+    if not article or not article.get("url"):
+        raise HTTPException(
+            400,
+            "No blog posts have been ingested yet. Run the ingest job first, "
+            "or add the blog under Settings as a source.",
+        )
+    link = flinks.point_latest_link(
+        account_id, url=str(article["url"]), title=str(article.get("title") or ""),
+    )
+    return {
+        "ok": True,
+        "link": link,
+        "sticker_url": flinks.short_url(str(link["slug"])),
+        "title": article.get("title") or "",
+    }
+
+
 @app.get("/api/accounts/{account_id}/landing-html")
 def api_landing_html(account_id: int, _: bool = Auth) -> Any:
     account = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
@@ -1672,6 +1723,10 @@ def api_system(_: bool = Auth) -> Any:
         "config_gaps": _live_readiness_gaps(),
         "palettes": list(PALETTES.keys()),
         "topics": hashtags.topics_available(),
+        # The dashboard used to hard-code the pace ceiling in three places, so
+        # changing it here changed nothing the owner could see. Send it.
+        "max_posts_per_day": MAX_POSTS_PER_DAY,
+        "default_posts_per_day": DEFAULT_POSTS_PER_DAY,
     }
 
 

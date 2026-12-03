@@ -314,17 +314,65 @@ def _mark_publish_uncertain(post_id: int, message: str) -> None:
 
 # ── stage: ingest ───────────────────────────────────────────────────────────
 def job_ingest() -> dict[str, Any]:
-    report = {"polled": 0, "articles": 0, "atoms": 0}
+    report = {"polled": 0, "articles": 0, "atoms": 0, "announced": 0}
     for account in active_accounts():
-        res = ingest.poll_all(int(account["id"]))
+        account_id = int(account["id"])
+        res = ingest.poll_all(account_id)
         report["polled"] += res["sources"]
         report["articles"] += res["added"]
-        report["atoms"] += atomizer.atomise_pending(int(account["id"]), limit=6)
+        if res["added"]:
+            report["announced"] += _announce_new_article(account_id, int(res["added"]))
+        report["atoms"] += atomizer.atomise_pending(account_id, limit=6)
         try:
-            atomizer.enrich_with_llm(int(account["id"]), batch=8)
+            atomizer.enrich_with_llm(account_id, batch=8)
         except Exception as exc:
             log_event(f"atom enrichment skipped: {exc}", level="warn", scope="pipeline")
     return report
+
+
+def _announce_new_article(account_id: int, added: int) -> int:
+    """Repoint the always-newest link and say, loudly, that the blog moved.
+
+    Two jobs the owner used to do by hand and therefore stopped doing:
+
+      1. The Story link sticker and the bio URL are pasted in once and then
+         rot. `point_latest_link` keeps a fixed slug aimed at the newest
+         article, so the sticker advertises the new post without anyone
+         touching Instagram.
+      2. Nothing told anyone a post had appeared. The ingest job knew, and
+         kept it to itself. Now it writes a `blog` event, which is what the
+         dashboard reads to raise the alert.
+
+    Failures here must not take the ingest job down with them — a broken link
+    table should cost the announcement, not the articles.
+    """
+    try:
+        article = flinks.latest_article(account_id)
+        if not article or not article.get("url"):
+            return 0
+        before = flinks.latest_link(account_id)
+        if before and before.get("target_url") == article["url"]:
+            return 0      # already pointed here; the new rows were older posts
+
+        link = flinks.point_latest_link(
+            account_id, url=str(article["url"]), title=str(article.get("title") or ""),
+        )
+        log_event(
+            f"New on the blog: {str(article.get('title') or 'Untitled')[:180]}",
+            level="info", scope="blog", account_id=account_id,
+            article_id=int(article.get("id") or 0),
+            url=str(article["url"]),
+            slug=str(link.get("slug") or ""),
+            short_url=flinks.short_url(str(link.get("slug") or "")),
+            also_found=max(0, added - 1),
+        )
+        return 1
+    except Exception as exc:
+        log_event(
+            f"could not announce the new blog post: {exc}",
+            level="warn", scope="blog", account_id=account_id,
+        )
+        return 0
 
 
 # ── stage: plan ─────────────────────────────────────────────────────────────

@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from .config import MAX_POSTS_PER_DAY, encrypt, settings
+from .config import DEFAULT_POSTS_PER_DAY, MAX_POSTS_PER_DAY, encrypt, settings
 from .db import ex, jdump, log_event, now, q1
 
 _BOOT_LOCK = threading.Lock()
@@ -42,7 +42,7 @@ def ensure_from_env(*, run_sync: bool = False) -> dict[str, Any]:
     display = cfg.bootstrap_display_name.strip() or "Balance Body Blueprint"
     blog_url = cfg.bootstrap_blog_url.strip()
     tz = cfg.bootstrap_timezone.strip() or "UTC"
-    ppd = max(0.25, min(MAX_POSTS_PER_DAY, float(cfg.bootstrap_posts_per_day or MAX_POSTS_PER_DAY)))
+    ppd = max(0.25, min(MAX_POSTS_PER_DAY, float(cfg.bootstrap_posts_per_day or DEFAULT_POSTS_PER_DAY)))
     # -1 means Meta confirmed this token never expires; 0 means unchecked.
     token_expires_at = 0
 

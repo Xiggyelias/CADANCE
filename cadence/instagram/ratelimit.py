@@ -8,9 +8,13 @@ Two separate jobs here, often conflated:
    default to 25, well under either, and ask the live
    content_publishing_limit endpoint when we can.
 
-2. *Pacing* — what keeps an account healthy and the audience warm. The daily
-   target is capped at 15 and split across active hours with jitter, spacing,
-   and rolling burst checks; a batch is never published all at once.
+2. *Pacing* — what keeps an account healthy and the audience warm. This is
+   the number that matters, and it is far below the platform cap. The daily
+   target is capped at MAX_POSTS_PER_DAY (6) and split across active hours
+   with jitter, spacing and rolling burst checks; a batch is never published
+   all at once. The ceiling is 6 rather than the old 15 because no published
+   measurement shows a gain past about four a day, and reach *per post* is
+   already falling by then — see the note on the constants in config.py.
 
 Both are enforced against the `actions` ledger, so a restart never loses count.
 """
@@ -21,7 +25,7 @@ import math
 import time
 from typing import Any
 
-from ..config import MAX_POSTS_PER_DAY
+from ..config import DEFAULT_POSTS_PER_DAY, MAX_POSTS_PER_DAY
 from ..db import ex, jdump, jload, log_event, now, q1
 
 # kind -> (max_actions, rolling_24h_window_seconds)
@@ -35,14 +39,19 @@ LIMITS: dict[str, tuple[int, int]] = {
 
 # Short-window burst limits prevent cluster spikes that trigger spam filters.
 BURST_LIMITS: dict[str, tuple[int, int]] = {
-    "publish":       (4, 3 * 3600),
+    # Three in three hours. At the 6/day ceiling spread over waking hours the
+    # planner never comes near this; it exists to catch a manual catch-up or a
+    # retry storm, which is exactly the shape a spam filter looks for.
+    "publish":       (3, 3 * 3600),
     "dm":            (20, 3600),
     "comment_reply": (25, 3600),
 }
 
 # Minimum human gap between two actions of the same kind, in seconds.
 MIN_GAP: dict[str, int] = {
-    "publish": 40 * 60,
+    # 75 minutes. Six posts across a 14-hour active window want ~160 minutes
+    # between them anyway, so this only binds when something tries to catch up.
+    "publish": 75 * 60,
     "dm": 30,
     "comment_reply": 45,
     "follow": 90,
@@ -53,6 +62,59 @@ SPAM_SIGNALS = (
     "spam", "wait a few minutes", "action blocked", "temporarily blocked",
     "challenge", "too many", "rate limit", "try again later", "restricted",
 )
+
+
+def recommended_posts_per_day(followers: int) -> float:
+    """What this account should actually be posting, given its size.
+
+    Not a limit — `check()` enforces the account's own `posts_per_day` against
+    MAX_POSTS_PER_DAY. This is the number the dashboard shows beside the pace
+    slider so the choice is informed rather than a guess.
+
+    The shape comes from the measured work, not from a feeling:
+
+      * Buffer (2.1 M posts) groups by *weekly* volume and its best bucket is
+        10+ a week — about 1.5 a day. It measures nothing above that.
+      * Dash Hudson's panel shows reach per post about 3% below average at two
+        a day and 13% below at four.
+      * Social Media Today finds the per-post decline flattening near 1.5/day.
+
+    So a small account sits at 2. Larger accounts get a little more room
+    because their audience is bigger and more segmented, and because the
+    supply of worthwhile things to say scales with the audience — but never
+    past 4, which is where every source that measures daily volume is already
+    showing a decline.
+    """
+    f = max(0, int(followers or 0))
+    if f < 1_000:
+        return DEFAULT_POSTS_PER_DAY      # 2.0
+    if f < 10_000:
+        return 3.0
+    return 4.0
+
+
+def _pace_verdict(target: float, recommended: float) -> dict[str, str]:
+    """One sentence on whether the chosen pace is sane, for the dashboard."""
+    t, r = float(target), float(recommended)
+    if t > r * 2:
+        return {
+            "state": "warn",
+            "say": f"{t:g} a day is well above the {r:g} the data supports at this "
+                   "size. Reach per post falls before total reach rises.",
+        }
+    if t > r:
+        return {
+            "state": "warn",
+            "say": f"{t:g} a day is ahead of the {r:g} that suits this size. "
+                   "Workable if every post earns its slot.",
+        }
+    if t < r / 2:
+        return {
+            "state": "warn",
+            "say": f"{t:g} a day is quiet for this size; {r:g} is the measured "
+                   "sweet spot and the queue can carry it.",
+        }
+    return {"state": "ok", "say": f"{t:g} a day sits where the measured curve does."}
 
 
 def _cooldown_key(account_id: int, kind: str) -> str:
@@ -144,7 +206,7 @@ def check(account_id: int, kind: str) -> tuple[bool, str]:
 
     if kind == "publish":
         acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-        target = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
+        target = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else DEFAULT_POSTS_PER_DAY)))
         daily_limit = max(1, math.ceil(target))
         daily_used = count_in_window(account_id, "publish", 24 * 3600)
         if daily_used >= daily_limit:
@@ -211,8 +273,8 @@ def health_status(account_id: int) -> dict[str, Any]:
         (account_id,),
     )
     followers = int(latest_m["followers"]) if latest_m else 0
-    target_ppd = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
-    recommended_cap = MAX_POSTS_PER_DAY
+    target_ppd = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else DEFAULT_POSTS_PER_DAY)))
+    recommended_ppd = recommended_posts_per_day(followers)
 
     # Check consecutive duplicate risks in upcoming posts
     dupe_rows = q(
@@ -242,7 +304,9 @@ def health_status(account_id: int) -> dict[str, Any]:
         "last_publish_ts": last_pub,
         "failures_2h": fails_2h,
         "target_posts_per_day": target_ppd,
-        "recommended_daily_cap": recommended_cap,
+        "recommended_daily_cap": MAX_POSTS_PER_DAY,
+        "recommended_posts_per_day": recommended_ppd,
+        "pace_verdict": _pace_verdict(target_ppd, recommended_ppd),
         "followers": followers,
         "unique_scripts": {"unique": uniq_posts, "total": tot_posts},
         "guards": [

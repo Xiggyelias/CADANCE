@@ -64,6 +64,8 @@ const S = {
   carouselSlide: 0,
   rerender: null,
   paceDraft: null,
+  system: null,
+  blog: null,
 };
 
 const VIEWS = [
@@ -588,6 +590,65 @@ function attentionChartCard(st, compact = true) {
   </div>`;
 }
 
+// The pace ceiling and the sensible default both live in config.py and ride
+// along on /api/system. Hard-coding them here is how the old build ended up
+// offering a 15-a-day slider after the backend had stopped allowing it.
+/* "New on the blog", shown wherever the owner is looking.
+   Two separate facts live here and both matter: what the blog published, and
+   where the one link they pasted into Instagram is currently pointing. A card
+   that showed only the first would leave them wondering whether the sticker
+   had caught up. */
+function blogCard(compact = false) {
+  const b = S.blog;
+  if (!b) return '';
+  const art = b.article;
+  if (!art) {
+    return `<div class="card blogcard">
+      <div class="blog-kicker">The blog</div>
+      <p class="blog-empty">No posts have been read from the blog yet. Add it
+        under Sources, then run the <b>ingest</b> job from Controls.</p>
+    </div>`;
+  }
+  const posted = art.published_at || art.fetched_at || 0;
+  const fresh = posted && (Date.now() / 1000 - posted) < 72 * 3600;
+  const sticker = b.sticker_url || '';
+  return `<div class="card blogcard${fresh ? ' fresh' : ''}">
+    <div class="blog-kicker">${fresh ? 'New on the blog' : 'Latest on the blog'}
+      ${posted ? `<span class="blog-when">${esc(when(posted))}</span>` : ''}</div>
+    <a class="blog-title" href="${esc(safeUrl(art.url))}" target="_blank" rel="noopener">${esc(art.title || 'Untitled')}</a>
+    ${art.excerpt && !compact ? `<p class="blog-blurb">${esc(String(art.excerpt).slice(0, 180))}</p>` : ''}
+    ${sticker ? `<div class="blog-link">
+      <div>
+        <div class="blog-link-lbl">Story sticker &amp; bio link</div>
+        <code class="mono">${esc(sticker)}</code>
+      </div>
+      <div class="blog-link-act">
+        <button class="btn ghost sm" onclick="copy('${esc(sticker)}')">Copy</button>
+        <button class="btn ghost sm" onclick="UI.refreshBlogLink()">Re-point</button>
+      </div>
+    </div>
+    <p class="blog-foot">${b.pointing_at_latest
+      ? 'Paste this once. It follows the blog from here on — every new post repoints it automatically.'
+      : '<b>This link is not on the newest post yet.</b> Press Re-point, or wait for the next ingest pass.'}</p>`
+    : `<div class="blog-link">
+        <div><div class="blog-link-lbl">No sticker link yet</div></div>
+        <div class="blog-link-act">
+          <button class="btn sm primary" onclick="UI.refreshBlogLink()">Make one</button>
+        </div>
+      </div>
+      <p class="blog-foot">One short URL you paste into the Story link sticker
+        and your bio once. Cadence repoints it at every new post, so it never
+        goes stale.</p>`}
+  </div>`;
+}
+
+function maxPPD() {
+  return Math.max(1, Number(S.system?.max_posts_per_day) || 6);
+}
+function defaultPPD() {
+  return Math.max(0.25, Number(S.system?.default_posts_per_day) || 2);
+}
+
 function shieldCard(st, detailed = false) {
   const sh = st?.shield;
   if (!sh) return `<div class="card skel" style="height:260px"></div>`;
@@ -612,8 +673,12 @@ function shieldCard(st, detailed = false) {
       <span class="tag ${badgeCls}">${esc(badgeLbl)}</span>
     </h3>
     <div class="hint">
-      Min interval ${sh.min_gap_minutes || 40}m · quiet hours 23:00–05:59
+      Min interval ${sh.min_gap_minutes || 75}m · quiet hours 23:00–05:59
     </div>
+    ${sh.pace_verdict ? `<div class="pace-verdict ${sh.pace_verdict.state === 'warn' ? 'warn' : ''}">
+      <b>${Number(sh.target_posts_per_day || 0)}/day</b>
+      <span>${esc(sh.pace_verdict.say || '')}</span>
+    </div>` : ''}
     ${cdMins ? `<div class="banner danger" style="margin:12px 0 6px;padding:10px 12px">
       <div style="flex:1">
         <b>Cooldown active (${cdMins}m left)</b>
@@ -635,7 +700,7 @@ function shieldCard(st, detailed = false) {
       }).join('')}
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-      <span class="tag idle">Min gap: ${sh.min_gap_minutes || 40}m</span>
+      <span class="tag idle">Min gap: ${sh.min_gap_minutes || 75}m</span>
       <span class="tag idle">Quiet: 23:00–05:59</span>
       ${detailed ? `<span class="tag idle">2h errors: ${sh.failures_2h || 0}</span>` : ''}
     </div>
@@ -769,7 +834,7 @@ V.overview = () => {
   const st = S.studio;
   const sys = systemState(o);
   const counts = st?.pipeline?.counts || {};
-  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
+  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
   const today = Math.max(0, Number(a.published_today) || 0);
   const readyNow = (counts.ready || 0) + (counts.approved || 0);
   const review = counts.awaiting_approval || 0;
@@ -845,6 +910,12 @@ V.overview = () => {
   const safeToBulk = holding.filter(
     (p) => p.status === 'awaiting_approval' && !p.review_note
       && !String(p.error || '').startsWith('PUBLISH_UNCERTAIN:')).length;
+
+  if (S.blog) {
+    html += `<div class="section-hd"><h2>From the blog</h2>
+      <span class="note">What the sticker link is advertising</span></div>`;
+    html += blogCard(true);
+  }
 
   html += `<div class="section-hd"><h2>Waiting on you</h2>
     ${safeToBulk > 1
@@ -956,7 +1027,7 @@ V.control = () => {
   const sys = systemState(o);
   const st = S.studio;
   const counts = st?.pipeline?.counts || {};
-  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
+  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
   const pace = S.paceDraft === null ? perDay : S.paceDraft;
   const queued = (counts.planned || 0) + (counts.rendering || 0) + (counts.ready || 0)
     + (counts.approved || 0) + (counts.awaiting_approval || 0);
@@ -1029,7 +1100,7 @@ V.control = () => {
         </div>
         <div class="ctl-act">
           <div class="pace">
-            <input type="range" id="pace-range" min="1" max="15" step="1" value="${pace}"
+            <input type="range" id="pace-range" min="1" max="${maxPPD()}" step="1" value="${pace}"
               oninput="UI.pacePreview(this.value)" aria-label="Posts per day">
             <div>
               <div class="pace-read" id="pace-read">${pace}</div>
@@ -1105,6 +1176,10 @@ V.control = () => {
         ? rr.rerendered / Math.max(1, rr.dark)
         : rr.scanned / rr.total)) * 100)
     : 0;
+  html += `<div class="section-hd"><h2>The blog link</h2>
+    <span class="note">One URL for the Story sticker and the bio</span></div>`;
+  html += blogCard(false);
+
   html += `<div class="section-hd"><h2>Media</h2>
     <span class="note">Fixing what has already been rendered</span></div>
     <div class="card controls">
@@ -1214,7 +1289,7 @@ V.brain = () => {
 V.queue = () => {
   const a = account();
   if (!a) return noAccount();
-  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
+  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
   const queueCounts = S.studio?.pipeline?.counts || {};
   const queuePending = (queueCounts.planned || 0) + (queueCounts.rendering || 0)
     + (queueCounts.ready || 0) + (queueCounts.approved || 0)
@@ -1801,10 +1876,10 @@ V.settings = () => {
         <label class="f"><span>Timezone</span>
           <input type="text" id="s-tz" value="${esc(a.timezone)}"
             placeholder="Africa/Harare"></label>
-        <label class="f"><span>Publishing pace · maximum 15 per day</span>
-          <input type="number" id="s-ppd" step="1" min="1" max="15"
-            value="${Math.min(15, Math.max(1, Number(a.posts_per_day) || 15))}">
-          <span class="hint">This is a daily target. Cadence spaces posts through active hours; it never sends the whole batch at once.</span></label>
+        <label class="f"><span>Publishing pace · at most ${maxPPD()} per day</span>
+          <input type="number" id="s-ppd" step="1" min="1" max="${maxPPD()}"
+            value="${Math.min(maxPPD(), Math.max(1, Number(a.posts_per_day) || defaultPPD()))}">
+          <span class="hint">A daily target, not a burst &mdash; Cadence spaces posts through active hours. The ceiling is ${maxPPD()} because measured reach per post is already falling by four a day.</span></label>
         <label class="f"><span>Status</span>
           <select id="s-status">
             ${['active', 'paused', 'draft'].map((v) =>
@@ -2213,7 +2288,7 @@ const UI = {
         S.system = sysRes;
         S.rerender = rrRes;
         if (S.paceDraft === null && account()) {
-          S.paceDraft = Math.max(1, Math.round(Number(account().posts_per_day) || 10));
+          S.paceDraft = Math.max(1, Math.round(Number(account().posts_per_day) || defaultPPD()));
         }
       } else if (S.view === 'queue' && id) {
         const [postsRes, studioRes] = await Promise.all([
@@ -2584,7 +2659,7 @@ const UI = {
     await loadCore(); UI.loadView();
   },
 
-  async planReels(count = 15) {
+  async planReels(count = 0) {
     return UI.planBatch('reel', count);
   },
 
@@ -2613,15 +2688,16 @@ const UI = {
     toast('Synced book DM replies & storefront links', 'ok');
   },
 
-  async planBatch(mode = 'reel', count = 15) {
-    if (mode === 'reel' && count === 15 && Number(account()?.posts_per_day || 0) < 15) {
-      toast('Setting this account to a 15-per-day target…');
-      await act(() => API.patch(`/api/accounts/${S.accountId}`, { posts_per_day: 15 }));
-      await loadCore();
-    }
-    toast(mode === 'carousel' ? 'Testing different carousel approaches…' : `Preparing ${count} unique Reels…`);
+  async planBatch(mode = 'reel', count = 0) {
+    // A batch is sized by the account's own pace unless the caller names a
+    // number. It never *changes* that pace: an earlier build patched the
+    // account to 15 a day from here, so pressing "write Reels" silently moved
+    // a setting the owner had chosen elsewhere.
+    const want = Math.max(1, Math.round(
+      Number(count) || Number(account()?.posts_per_day) || defaultPPD()));
+    toast(mode === 'carousel' ? 'Testing different carousel approaches…' : `Preparing ${want} unique Reels…`);
     const r = await act(() => API.post(`/api/accounts/${S.accountId}/plan`, {
-      count, days: 1, mode,
+      count: want, days: 1, mode,
     }));
     const created = Number(r.created) || 0;
     const renderNote = r.render_deferred
@@ -2641,9 +2717,9 @@ const UI = {
         ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
         : r.limited_by_queue
           ? `Added ${created} Reel${created === 1 ? '' : 's'} to keep a three-day queue (${fmt(r.queued)} total).${renderNote}`
-          : created === count
+        : created === want
         ? `${created} Reels added. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}${renderNote}`
-        : `${created} of ${count} Reels are ready to queue. Add fresh source material for more.`,
+        : `${created} of ${want} Reels are ready to queue. Add fresh source material for more.`,
         created ? 'ok' : 'warn');
     }
     await loadCore(); UI.loadView();
@@ -2797,12 +2873,12 @@ const UI = {
   /* Pace. Dragging only previews; nothing is written until you save, because
      the slider is easy to brush past on a phone. */
   pacePreview(value) {
-    S.paceDraft = Math.max(1, Math.min(15, parseInt(value, 10) || 1));
+    S.paceDraft = Math.max(1, Math.min(maxPPD(), parseInt(value, 10) || 1));
     const read = $('#pace-read');
     if (read) read.textContent = S.paceDraft;
     const btn = read?.closest('.ctl-act')?.querySelector('.btn');
     if (btn) {
-      const current = Math.max(1, Math.round(Number(account()?.posts_per_day) || 10));
+      const current = Math.max(1, Math.round(Number(account()?.posts_per_day) || defaultPPD()));
       btn.disabled = S.paceDraft === current;
       btn.classList.toggle('primary', S.paceDraft !== current);
     }
@@ -2819,6 +2895,16 @@ const UI = {
 
   /* Media brightness sweep. Long-running, so it polls and shows progress
      rather than returning a bare ok and leaving you guessing. */
+  async refreshBlogLink() {
+    toast('Pointing the link at the newest post…');
+    const r = await act(() => API.post(`/api/accounts/${S.accountId}/blog/latest/refresh`, {}));
+    await loadBlog();
+    render();
+    toast(r.title
+      ? `The sticker link now opens "${r.title}".`
+      : 'The sticker link now points at the newest post.', 'ok');
+  },
+
   async checkDark() {
     S.rerender = await act(() => API.post('/api/system/rerender', { check: true }));
     toast('Measuring what is already rendered\u2026');
@@ -3039,7 +3125,7 @@ const UI = {
         placeholder: 'https://balancebodyblueprint.blogspot.com/',
         hint: 'A plain blog URL works — Cadence finds the feed itself.' }) +
       field('timezone', 'Timezone', { value: Intl.DateTimeFormat().resolvedOptions().timeZone }) +
-      field('posts_per_day', 'Publishing pace (1–15 per day)', { type: 'number', step: '1', value: '15', hint: 'Cadence spaces posts through active hours. It does not publish the batch at once.' }) +
+      field('posts_per_day', `Publishing pace (1–${maxPPD()} per day)`, { type: 'number', step: '1', value: String(defaultPPD()), hint: 'Cadence spaces posts through active hours. It does not publish the batch at once.' }) +
       field('adapter', 'Connection', {
         select: [{ v: 'graph', l: 'Official Graph API (recommended)' },
                  { v: 'private', l: 'Private API — violates Instagram ToS' }],
@@ -3228,15 +3314,55 @@ function render() {
 
 async function loadCore() {
   try {
-    const [o, ev] = await Promise.all([API.get('/api/overview'), API.get('/api/events?limit=60')]);
+    // /api/system comes along on every refresh because two things that belong
+    // on every view depend on it: the pace ceiling the slider and the settings
+    // field must respect, and nothing else can supply it client-side.
+    const [o, ev, sys] = await Promise.all([
+      API.get('/api/overview'),
+      API.get('/api/events?limit=60'),
+      API.get('/api/system').catch(() => null),
+    ]);
     S.overview = o;
     S.events = ev.events;
+    if (sys) S.system = sys;
     if (!S.accountId || !o.accounts.some((a) => a.id === S.accountId)) {
       const saved = parseInt(localStorage.getItem('cadence.account') || '0', 10);
       S.accountId = o.accounts.some((a) => a.id === saved) ? saved : (o.accounts[0]?.id ?? null);
     }
+    if (S.accountId) await loadBlog();
   } catch (e) {
     toast(e.message, 'err');
+  }
+}
+
+// ── the blog alert ─────────────────────────────────────────────────────────
+//
+// The ingest job writes a `blog` event when the feed brings in something new.
+// This reads it on every refresh and raises the alert once per post, keeping
+// a high-water mark in localStorage so a post announces itself exactly once
+// per browser rather than on every 30-second poll.
+const BLOG_SEEN_KEY = 'cadence.blogSeen';
+
+async function loadBlog() {
+  try {
+    const next = await API.get(`/api/accounts/${S.accountId}/blog/latest`);
+    const was = S.blog?.article?.id ?? null;
+    S.blog = next;
+    const id = next?.article?.id ?? null;
+    if (!id) return;
+    let seen = 0;
+    try { seen = parseInt(localStorage.getItem(BLOG_SEEN_KEY) || '0', 10) || 0; } catch (e) { seen = 0; }
+    if (id > seen) {
+      try { localStorage.setItem(BLOG_SEEN_KEY, String(id)); } catch (e) { /* private mode */ }
+      // Only shout on a change we actually observed in this session; on the
+      // first load the card already says it, and a toast on page open would
+      // fire every time the owner signs in from a new browser.
+      if (was !== null && was !== id) {
+        toast(`New on the blog: ${next.article.title || 'a new post'}. The sticker link now points at it.`, 'ok');
+      }
+    }
+  } catch (e) {
+    /* the alert is not worth breaking a refresh over */
   }
 }
 

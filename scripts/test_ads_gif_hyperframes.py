@@ -162,11 +162,16 @@ def main() -> int:
 
     # ── 6. Seed account & plan blog-first + book-sales funnel ───────────────
     t = now()
+    # This account is deliberately set to the posting ceiling. The planner holds
+    # a rolling buffer of three days at the account's pace, and the batches
+    # below queue eleven posts between them — at the default pace of 2/day the
+    # buffer is six and the second batch would be refused as full, which would
+    # be the queue guard working, not the mixed planner failing.
     aid = ex(
         """INSERT INTO accounts(handle, display_name, adapter, brand_json,
-               autopilot, status, created_at) VALUES(?,?,?,?,?,?,?)""",
+               autopilot, status, posts_per_day, created_at) VALUES(?,?,?,?,?,?,?,?)""",
         ("bbb_test", "Balance Body Blueprint", "mock",
-         jdump(b.to_json()), 0, "active", t),
+         jdump(b.to_json()), 0, "active", float(config.MAX_POSTS_PER_DAY), t),
     )
     src_id = ex(
         "INSERT INTO sources(account_id, kind, url, label, active) VALUES(?,?,?,?,1)",

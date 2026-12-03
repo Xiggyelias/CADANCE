@@ -19,7 +19,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterable
 
-from .config import settings
+from .config import MAX_POSTS_PER_DAY, settings
 
 _local = threading.local()
 
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     status            TEXT NOT NULL DEFAULT 'draft',   -- draft|active|paused|error
     autopilot         INTEGER NOT NULL DEFAULT 0,
     timezone          TEXT NOT NULL DEFAULT 'UTC',
-    posts_per_day     REAL NOT NULL DEFAULT 15.0,
+    posts_per_day     REAL NOT NULL DEFAULT 2.0,   -- config.DEFAULT_POSTS_PER_DAY
     brand_json        TEXT NOT NULL DEFAULT '{}',      -- voice, palette, products, CTAs
     last_error        TEXT DEFAULT '',
     created_at        INTEGER NOT NULL
@@ -649,6 +649,21 @@ def _add_virality_columns(conn) -> None:
     acols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
     if "carousel_audio" not in acols:
         conn.execute("ALTER TABLE accounts ADD COLUMN carousel_audio INTEGER DEFAULT 1")
+
+    # The daily posting target used to be allowed up to 15, which is far past
+    # the point where any measured study still shows a gain and well into the
+    # range that reads as spam to an audience. Every read path clamps to
+    # MAX_POSTS_PER_DAY, so a stored 15 would display as the ceiling while the
+    # row still said 15 — two different numbers for one setting. Bring the
+    # rows down once, here, so what is stored is what is enforced.
+    stale = conn.execute(
+        "SELECT COUNT(*) FROM accounts WHERE posts_per_day > ?", (MAX_POSTS_PER_DAY,)
+    ).fetchone()[0]
+    if stale:
+        conn.execute(
+            "UPDATE accounts SET posts_per_day=? WHERE posts_per_day > ?",
+            (float(MAX_POSTS_PER_DAY), MAX_POSTS_PER_DAY),
+        )
 
 
 def _enforce_story_uniqueness(conn: sqlite3.Connection) -> None:

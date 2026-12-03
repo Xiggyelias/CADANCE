@@ -17,7 +17,27 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MAX_POSTS_PER_DAY = 15
+
+# How much this account is allowed to post, and how much it *should*.
+#
+# These are two different numbers and the old code used one for both, which is
+# how a 38-follower account ended up with a default target of fifteen Reels a
+# day. The platform would have allowed it — Meta's publishing cap is 50-100 per
+# rolling 24 h — but nothing in the evidence supports it:
+#
+#   * Buffer's 2.1 M-post study measures reach by *weekly* frequency and stops
+#     improving at its top bucket, 10+ posts a week — about 1.5 a day.
+#   * Dash Hudson's brand panel shows reach *per post* falling as daily volume
+#     rises: ~3% below average at two a day, ~13% at four.
+#   * Social Media Today finds per-post engagement declining with frequency and
+#     flattening out at roughly 1.5 a day.
+#
+# So: 2 a day is the default, because that is where the measured curve sits for
+# an account this size, and 6 is the ceiling, because no study shows a gain
+# past four and the ceiling should leave room for a launch week without
+# inviting a spam flag. Raise MAX_POSTS_PER_DAY only with numbers in hand.
+MAX_POSTS_PER_DAY = 6
+DEFAULT_POSTS_PER_DAY = 2.0
 
 
 class Settings(BaseSettings):
@@ -43,7 +63,7 @@ class Settings(BaseSettings):
     bootstrap_fb_page_id: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PAGE_ID", "FB_PAGE_ID"))
     bootstrap_token: str = Field("", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_TOKEN", "META_ACCESS_TOKEN"))
     bootstrap_timezone: str = Field("UTC", validation_alias=AliasChoices("CADENCE_BOOTSTRAP_TZ", "CADENCE_TIMEZONE"))
-    bootstrap_posts_per_day: float = Field(float(MAX_POSTS_PER_DAY), validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PPD", "CADENCE_POSTS_PER_DAY"))
+    bootstrap_posts_per_day: float = Field(DEFAULT_POSTS_PER_DAY, validation_alias=AliasChoices("CADENCE_BOOTSTRAP_PPD", "CADENCE_POSTS_PER_DAY"))
     host: str = Field("127.0.0.1", alias="CADENCE_HOST")
     port: int = Field(8080, alias="CADENCE_PORT")
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")
