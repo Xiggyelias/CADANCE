@@ -8,14 +8,24 @@ from typing import Any
 from . import hooks as psych_hooks
 
 
-_STYLE_LABELS = {
-    "anticipation": "PAYOFF REVEAL",
-    "number": "THREE KEY SHIFTS",
-    "myth": "MYTH VS REALITY",
-    "question": "ASKED & ANSWERED",
-    "specificity": "ONE CLEAR SHIFT",
-    "identity": "THE DAILY PATTERN",
-    "plain": "THE PRACTICAL MOVE",
+# What goes on frame one is a category the viewer recognises, never this
+# codebase's name for a template. "PAYOFF REVEAL · WELLBEING" was shipping on
+# finished Reels: the left half is internal jargon that means nothing to anyone
+# outside this repository, and it reads as a machine talking to itself.
+#
+# "THREE KEY SHIFTS" was worse than jargon. It promised a count on frame one
+# that the body had no obligation to deliver, so a Reel could open by claiming
+# three shifts and then give two and a filler line. A viewer who was told to
+# wait for the third thing and never gets it does not forgive it — that is the
+# break that turns a watch into a swipe.
+_TOPIC_TAGS = {
+    "skincare": "SKINCARE",
+    "weight_loss": "WEIGHT LOSS",
+    "nutrition": "NUTRITION",
+    "fitness": "FITNESS",
+    "energy": "ENERGY",
+    "wellbeing": "WELLBEING",
+    "general": "HEALTH",
 }
 
 _PROMO_ONLY = re.compile(
@@ -356,9 +366,9 @@ def craft_reel_story(
     if not hook or not psych_hooks.first_frame_ok(hook)[0]:
         return []
 
-    topic_label = str(topic or "wellbeing").replace("_", " ").upper()
-    style_title = _STYLE_LABELS.get(hook_style, "THE USEFUL SHIFT")
-    header_kicker = f"{style_title} · {topic_label}"
+    topic_key = str(topic or "general").strip().lower()
+    header_kicker = _TOPIC_TAGS.get(
+        topic_key, topic_key.replace("_", " ").upper() or "HEALTH")
 
     b1_text = str(b1_atom.get("text") or "").strip()
     b2_text = str(b2_atom.get("text") or "").strip()

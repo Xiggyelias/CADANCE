@@ -75,7 +75,18 @@ def fit_text(
     """
     max_w, max_h = box
     lo, hi = min_size, max_size
-    best = (load_font(min_size, weight), [text], min_size)
+
+    # The fallback, used when nothing fits even at the smallest size, must
+    # still be wrapped and still fit the box. Returning the raw string as a
+    # single line sent it straight off the edge of the canvas — which is what
+    # a slide "cut off mid-sentence" actually is. Clipping to whole lines
+    # loses words, but it loses them at a word boundary inside the frame
+    # rather than painting a sentence into the margin.
+    floor_font = load_font(min_size, weight)
+    floor_lh = int(min_size * line_spacing)
+    floor_lines = wrap_to_width(draw, text, floor_font, max_w) or [text]
+    keep = max(1, int(max_h // max(1, floor_lh)))
+    best = (floor_font, floor_lines[:keep], floor_lh)
     while lo <= hi:
         mid = (lo + hi) // 2
         font = load_font(mid, weight)

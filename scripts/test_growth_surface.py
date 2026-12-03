@@ -170,6 +170,56 @@ check("a missing track falls back to the stills rather than failing the post",
 check("slides are long enough to read", rcv.SLIDE_SECONDS >= 4.0)
 check("clips are sized for upload, not for archival", rcv.CRF >= 20)
 
+# ── what reaches the screen and the ear ─────────────────────────────────────
+section("Leaked labels, overflow, and speech under speech")
+
+from cadence.content import story as _story                   # noqa: E402
+
+check("frame one carries a category, not a template name",
+      not any(v in ("PAYOFF REVEAL", "THREE KEY SHIFTS", "ASKED & ANSWERED")
+              for v in getattr(_story, "_TOPIC_TAGS", {}).values()),
+      "internal style names were shipping on finished Reels")
+check("every on-screen tag is short enough to read at a glance",
+      all(len(v.split()) <= 2 for v in _story._TOPIC_TAGS.values()),
+      f"got {_story._TOPIC_TAGS}")
+check("no tag promises a count the body may not deliver",
+      not any(any(w in v for w in ("THREE", "FIVE", "SEVEN"))
+              for v in _story._TOPIC_TAGS.values()),
+      "a viewer told to wait for a third thing that never comes feels tricked")
+
+from PIL import Image, ImageDraw                              # noqa: E402
+
+from cadence.content.render_image import fit_text, text_size  # noqa: E402
+
+_probe = ImageDraw.Draw(Image.new("RGB", (1080, 1350)))
+_long = ("Eating well on a budget is entirely possible by focusing on frozen "
+         "produce, affordable proteins and one bulk staple per week without "
+         "overspending on anything calling itself a superfood at checkout.")
+for _label, _box in (("roomy", (960, 900)), ("tight", (960, 220)),
+                     ("unfittable", (600, 90))):
+    _f, _lines, _lh = fit_text(_probe, _long, _box, max_size=96, min_size=36)
+    _widest = max(text_size(_probe, l, _f)[0] for l in _lines)
+    check(f"text stays inside its box when {_label}",
+          _widest <= _box[0] and len(_lines) * _lh <= _box[1],
+          f"{_widest}px wide in a {_box[0]}px box, "
+          f"{len(_lines) * _lh}px tall in {_box[1]}px")
+
+from cadence.content.audio import pick_instagram_audio         # noqa: E402
+
+ex("""INSERT INTO audio_tracks(account_id,audio_id,title,artist,audio_type,
+          duration_ms,fetched_at,last_used_at,used_count,trials,reward_sum,
+          last_trending_at,trending_rank)
+        VALUES(1,'o1','Someone talking','@x','original_sound',
+          30000,?,0,0,0,0,?,1)""", (now(), now()))
+check("an original sound is refused under a voiceover",
+      pick_instagram_audio(1, topic="skincare", prefer_instrumental=True) is None,
+      "ducked to 6% it is chatter behind the narration, not music")
+check("the same track is still usable when nothing is being spoken",
+      pick_instagram_audio(1, topic="skincare", prefer_instrumental=False)
+      is not None,
+      "a silent Reel can ride someone's trending sound; only speech conflicts")
+
+
 # ── POV framing ─────────────────────────────────────────────────────────────
 section("POV hook")
 

@@ -441,6 +441,27 @@ def pick_instagram_audio(
     if not rows:
         return None
 
+    # Never bake someone else's speech underneath our own. An Instagram
+    # "original sound" is the audio track of a real video, which is very often
+    # a person talking, in whatever language they happened to be speaking.
+    # Ducked to 6% under a voiceover it does not disappear — it becomes faint
+    # unintelligible chatter behind the narration, and a viewer hears that as a
+    # broken video rather than as background music.
+    #
+    # Weighting was not enough. prefer_instrumental only tilted the score, so
+    # whenever every cached track was an original sound the best-scoring one
+    # still won. Under a voiceover this has to be a refusal: with nothing
+    # instrumental cached, return None and let `choose` fall back to the local
+    # library, which is instrumental by construction.
+    if prefer_instrumental:
+        instrumental = [
+            r for r in rows
+            if str(r.get("audio_type") or "music") != "original_sound"
+        ]
+        if not instrumental:
+            return None
+        rows = instrumental
+
     best = max(
         rows,
         key=lambda r: score_track(

@@ -155,9 +155,13 @@ TOPIC_PALETTES: dict[str, dict[str, Any]] = {
     },
 }
 
+# kicker0 is the tag on frame one. It used to read "THE ILLUSION" for every
+# topic — a mystery label that tells a new viewer nothing about what the Reel
+# is, on the one frame that decides whether they stay. A plain category does
+# the job the tag was there to do.
 _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
     "nutrition": {
-        "kicker0": "THE ILLUSION",
+        "kicker0": "NUTRITION",
         "title0": ("Everything looks", "effortless."),
         "kicker1a": "LOOK AT LINE FOUR",
         "title1a": ("Hidden", "in plain sight."),
@@ -182,7 +186,7 @@ _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
         "book_title": "Clean Eating & Meal Prep Playbook",
     },
     "skincare": {
-        "kicker0": "THE ILLUSION",
+        "kicker0": "SKINCARE",
         "title0": ("Seven bottles", "feel like care."),
         "kicker1a": "BENEATH THE SURFACE",
         "title1a": ("Day zero", "every night."),
@@ -203,7 +207,7 @@ _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
         "book_title": "The Clear Skin Reset Guide",
     },
     "weight_loss": {
-        "kicker0": "THE ILLUSION",
+        "kicker0": "WEIGHT LOSS",
         "title0": ("High effort", "feels unstoppable."),
         "kicker1a": "THE UNPAID BILL",
         "title1a": ("Exhaustion", "keeps score."),
@@ -224,7 +228,7 @@ _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
         "book_title": "Metabolism & Energy Balance Masterclass",
     },
     "fitness": {
-        "kicker0": "THE ILLUSION",
+        "kicker0": "FITNESS",
         "title0": ("Day one fire", "feels permanent."),
         "kicker1a": "THE SILENT TURN",
         "title1a": ("Pain wires", "avoidance."),
@@ -245,7 +249,7 @@ _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
         "book_title": "30-Day Natural Fat Loss & Home Blueprint",
     },
     "energy": {
-        "kicker0": "THE ILLUSION",
+        "kicker0": "ENERGY",
         "title0": ("First espresso", "wakes you up."),
         "kicker1a": "BORROWED LIFT",
         "title1a": ("Only delays", "the bill."),
@@ -266,7 +270,7 @@ _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
         "book_title": "Daily Energy Architecture",
     },
     "wellbeing": {
-        "kicker0": "THE ILLUSION",
+        "kicker0": "WELLBEING",
         "title0": ("Twelve rules", "feel like control."),
         "kicker1a": "FRAGILE CHECKLIST",
         "title1a": ("One busy day", "spoils all."),
