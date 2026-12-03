@@ -2,9 +2,19 @@
  *
  * That is a deliberate choice, not a shortcut: the deployment target is a 1 GB
  * VPS, and shipping a React build would mean node on the box or a build
- * artifact in the repo. This file is ~35 KB, parses in milliseconds, and the
- * whole UI is re-rendered from state on each change — at this data volume a
- * virtual DOM would be solving a problem we do not have.
+ * artifact in the repo. This file parses in milliseconds, and the whole UI is
+ * re-rendered from state on each change — at this data volume a virtual DOM
+ * would be solving a problem we do not have.
+ *
+ * Two rules this file holds to, because the system publishes on its own and
+ * the person reading it needs to be able to stop it:
+ *
+ *  1. The status strip is rendered on EVERY view. "Is it running, and is it
+ *     sending?" must never be a question you navigate to find the answer to.
+ *  2. Anything outward-facing or hard to undo goes through confirmAct(), which
+ *     states what will actually happen in full sentences before it fires.
+ *     Never window.confirm — it cannot say enough, and on a phone it is a
+ *     grey box with no context at all.
  */
 'use strict';
 
@@ -52,27 +62,58 @@ const S = {
   queueExpanded: new Set(),
   rawLog: false,
   carouselSlide: 0,
+  rerender: null,
+  paceDraft: null,
 };
 
 const VIEWS = [
-  { id: 'overview',  label: 'Home', sub: 'Publishing pace, queue status, and next uploads.' },
-  { id: 'brain',     label: 'Schedule & Timing', sub: 'Posting windows, rate limits, and format performance.' },
-  { id: 'queue',     label: 'Posts', sub: 'Scheduled, awaiting review, and published posts.' },
-  { id: 'library',   label: 'Sources & Ideas', sub: 'Connected blogs and extracted source points.' },
-  { id: 'funnel',    label: 'Messages', sub: 'Keyword auto-replies and tracked links.' },
-  { id: 'analytics', label: 'Analytics', sub: 'Published performance and latest account metrics.' },
-  { id: 'report',    label: 'Reports', sub: 'Exportable account performance summary.' },
-  { id: 'ads',       label: 'Ads', sub: 'Paid campaigns and spend limits.' },
-  { id: 'settings',  label: 'Settings', sub: 'Account connection, cadence, and visual theme.' },
+  { id: 'overview',  label: 'Today', icon: 'today',
+    sub: 'What went out today, what is waiting on you, and what publishes next.' },
+  { id: 'queue',     label: 'Posts', icon: 'posts',
+    sub: 'Everything planned, held for review, published or skipped.' },
+  { id: 'control',   label: 'Controls', icon: 'control',
+    sub: 'Every switch that changes what Cadence does — and what each one will do.' },
+  { id: 'analytics', label: 'Results', icon: 'insights',
+    sub: 'Measured performance of what has already gone out.' },
+  { id: 'brain',     label: 'Timing', icon: 'insights',
+    sub: 'Posting windows, pacing limits and which creative approaches are working.' },
+  { id: 'library',   label: 'Sources', icon: 'posts',
+    sub: 'Connected blogs and the source points extracted from them.' },
+  { id: 'funnel',    label: 'Inbox', icon: 'messages',
+    sub: 'Keyword auto-replies, tracked links and comments held for you.' },
+  { id: 'report',    label: 'Report', icon: 'insights',
+    sub: 'A shareable summary of the account.' },
+  { id: 'ads',       label: 'Ads', icon: 'insights',
+    sub: 'Paid campaigns and spend limits.' },
+  { id: 'settings',  label: 'Settings', icon: 'settings',
+    sub: 'Connection, brand look, storage and scheduled jobs.' },
 ];
 
+/* Six destinations, because six is what fits across a phone within thumb
+   reach. Everything else is a page inside one of them. */
 const NAV_GROUPS = [
-  { id: 'home', label: 'Home', home: 'overview', views: ['overview'] },
-  { id: 'content', label: 'Content', home: 'queue', views: ['queue', 'library'] },
-  { id: 'growth', label: 'Insights', home: 'analytics', views: ['analytics', 'report', 'brain', 'ads'] },
-  { id: 'messages', label: 'Messages', home: 'funnel', views: ['funnel'] },
-  { id: 'settings', label: 'Settings', home: 'settings', views: ['settings'] },
+  { id: 'today',    label: 'Today',    icon: 'today',    home: 'overview', views: ['overview'] },
+  { id: 'posts',    label: 'Posts',    icon: 'posts',    home: 'queue',    views: ['queue', 'library'] },
+  { id: 'control',  label: 'Controls', icon: 'control',  home: 'control',  views: ['control'] },
+  { id: 'insights', label: 'Results',  icon: 'insights', home: 'analytics',
+    views: ['analytics', 'brain', 'report', 'ads'] },
+  { id: 'messages', label: 'Inbox',    icon: 'messages', home: 'funnel',   views: ['funnel'] },
+  { id: 'settings', label: 'Settings', icon: 'settings', home: 'settings', views: ['settings'] },
 ];
+
+/* Stroked 24px glyphs, inline. A webfont for six icons would be a network
+   request and a flash of nothing; emoji render differently on every platform
+   and cannot take the accent colour. */
+const ICON = {
+  today: '<path d="M3 10h18M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM8 3v4M16 3v4"/>',
+  posts: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  control: '<path d="M3 8h11M18.5 8H21M3 16h4.5M12 16h9"/><circle cx="16" cy="8" r="2.4"/><circle cx="9.7" cy="16" r="2.4"/>',
+  insights: '<path d="M4 19V10M10 19V5M16 19v-6M21.5 19h-19"/>',
+  messages: '<path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><path d="m3.6 6.4 8.4 5.9 8.4-5.9"/>',
+  settings: '<circle cx="12" cy="12" r="3.1"/><path d="M12 2.6v3.1M12 18.3v3.1M2.6 12h3.1M18.3 12h3.1M5.3 5.3l2.2 2.2M16.5 16.5l2.2 2.2M18.7 5.3l-2.2 2.2M7.5 16.5l-2.2 2.2"/>',
+};
+const icon = (key) => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+  stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[key] || ''}</svg>`;
 
 /* ── helpers ──────────────────────────────────────────────────────────── */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -264,67 +305,76 @@ function barRow(label, value, max, gold = false) {
   </div>`;
 }
 
-/* Setup notices, collapsed into one line.
+/* What is the system actually doing, right now?
  *
- * These used to be two or three stacked banners that pushed the actual data
- * below the fold on every single visit — and because they never change until
- * you edit .env, re-reading them daily is pure noise. One summary line that
- * opens on demand says the same thing without owning the screen. Anything
- * genuinely urgent (an expiring token) stays expanded. */
-function setupStrip(o) {
-  const blockers = o.config_gaps || [];
-  const tokenWarnings = (o.accounts || []).filter(
-    (x) => x.token_days_left !== null && x.token_days_left <= 7);
-  const automatic = !!o.autopilot;
-  let label, detail, action = '';
-  let tone = '';
-
-  if (o.paused) {
-    label = 'All sending is paused';
-    detail = o.pause_reason || 'Publishing, replies and ad changes are paused. Planning can continue.';
-    tone = 'urgent';
-    action = '<button class="btn primary sm" onclick="UI.togglePause()">Resume sending</button>';
-  } else if (blockers.length) {
-    label = o.dry_run ? 'Finish setup before publishing' : 'Publishing needs attention';
-    detail = blockers.join(' ');
-    tone = 'urgent';
-    action = o.dry_run
-      ? `<button class="btn sm" disabled title="Complete the setup items first">Start automatic publishing</button>`
-      : '<button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>';
-  } else if (!o.scheduler?.running) {
-    label = 'Background scheduler is stopped';
-    detail = 'Automatic rendering and publishing are not running. Restart the Cadence service to resume scheduled work.';
-    tone = 'urgent';
-  } else if (o.dry_run) {
-    label = 'Preview mode';
-    detail = 'Posts can be planned and rendered, but nothing is sent to Instagram.';
-    action = '<button class="btn sm" onclick="UI.setLive(false)">Start automatic publishing</button>';
-  } else if (automatic) {
-    label = 'Automatic publishing is on';
-    detail = 'Posts publish on schedule. Posts flagged for a source review stay in the review queue.';
-    action = '<button class="btn ghost sm" onclick="UI.setLive(true)">Pause publishing</button>';
-  } else {
-    label = 'Live mode · manual approval';
-    detail = 'The system prepares posts; you approve each one before it is sent.';
-    action = '<button class="btn sm" onclick="UI.enableAutopilot()">Enable autopilot</button>';
+ * Four states, and they are not the same question. `paused` is the master
+ * stop. `dry_run` is rehearsal — the whole pipeline runs against a mock, so
+ * nothing reaches Instagram. `blocked` is live-but-broken, which used to look
+ * identical to live-and-fine. `autopilot` decides whether a finished post
+ * waits for you or goes on its own.
+ *
+ * This resolves to one word for the badge and one sentence for the strip,
+ * because a row of coloured pills saying "Live · Autopilot enabled · blocked"
+ * is three facts and no answer. */
+function systemState(o) {
+  const blockers = (o?.config_gaps || []).slice();
+  for (const a of o?.accounts || []) {
+    if (a.token_days_left !== null && a.token_days_left !== undefined && a.token_days_left <= 7) {
+      blockers.push(`@${a.handle} access token expires in ${a.token_days_left} day`
+        + `${a.token_days_left === 1 ? '' : 's'}. Reconnect it in Settings.`);
+    }
   }
+  const stopped = !o?.scheduler?.running;
+  const auto = !!o?.autopilot;
 
-  const warnings = tokenWarnings.map((x) =>
-    `@${x.handle} access token expires in ${x.token_days_left} day${x.token_days_left === 1 ? '' : 's'}. Reconnect it in Settings.`);
-  const list = [...new Set([...blockers, ...warnings])];
-  if (!o.paused && !blockers.length && o.scheduler?.running && !o.dry_run && automatic && !list.length) {
-    return '';
+  if (o?.paused) {
+    return { key: 'paused', tone: 'is-alarm', mark: 'stop', badge: 'Stopped',
+      say: o.pause_reason
+        ? `Nothing is being sent. Reason given: ${o.pause_reason}`
+        : 'Nothing is being sent. Planning and rendering carry on, so the queue keeps filling.',
+      blockers };
   }
-  return `<div class="run-status${tone ? ` ${tone}` : ''}">
-    <div class="run-status-copy">
-      <strong>${esc(label)}</strong>
-      <span>${esc(detail)}</span>
-      ${o.paused && o.pause_reason ? `<span class="hint">Reason: ${esc(o.pause_reason)}</span>` : ''}
-    </div>
-    <div class="run-status-actions">${action}</div>
-    ${list.length ? `<details class="run-status-details"><summary>${list.length} setup item${list.length === 1 ? '' : 's'}</summary>
-      <ul>${list.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
-  </div>`;
+  if (stopped) {
+    return { key: 'scheduler-off', tone: 'is-alarm', mark: 'stop', badge: 'Not running',
+      say: 'The background scheduler is stopped, so nothing is rendering or publishing. Restart the Cadence service.',
+      blockers };
+  }
+  if (o?.dry_run) {
+    return { key: 'preview', tone: '', mark: 'prep', badge: 'Rehearsing',
+      say: 'Posts are being written and rendered, but nothing reaches Instagram. Switch to Live when you are happy with what is in the queue.',
+      blockers };
+  }
+  if (blockers.length) {
+    return { key: 'blocked', tone: 'is-alarm', mark: 'stop', badge: 'Live · blocked',
+      say: `Live, but ${blockers.length} thing${blockers.length === 1 ? '' : 's'} would stop a publish from working. Fix ${blockers.length === 1 ? 'it' : 'them'} below.`,
+      blockers };
+  }
+  if (auto) {
+    return { key: 'auto', tone: '', mark: 'live', badge: 'Live · on its own',
+      say: 'Publishing on schedule without asking. Posts that trip a source check still wait for you.',
+      blockers };
+  }
+  return { key: 'manual', tone: 'is-idle', mark: 'prep', badge: 'Live · you approve',
+    say: 'Posts are prepared and then wait for your approval. Nothing goes out until you say so.',
+    blockers };
+}
+
+/* The setup items, as a list you can act on rather than a banner you learn to
+   ignore. They do not change until you edit .env or reconnect, so re-reading
+   them daily is noise — it stays collapsed unless something is actually
+   stopping publishing. */
+function setupNotes(st, forceOpen = false) {
+  const list = [...new Set(st.blockers)];
+  if (!list.length) return '';
+  const open = forceOpen || st.mark === 'stop';
+  return `<details class="card" ${open ? 'open' : ''} style="margin-bottom:14px">
+    <summary style="cursor:pointer;font-weight:580;font-size:13.5px;color:var(--alarm)">
+      ${list.length} thing${list.length === 1 ? '' : 's'} to fix before publishing can work
+    </summary>
+    <ul style="margin:12px 0 0 18px;color:var(--muted);font-size:12.5px;line-height:1.65">
+      ${list.map((x) => `<li>${esc(x)}</li>`).join('')}
+    </ul>
+  </details>`;
 }
 
 /* An absent number must not look like a measured one. Reel views with nothing
@@ -368,19 +418,29 @@ function account() {
   return (S.overview?.accounts || []).find((a) => a.id === S.accountId) || null;
 }
 
+function pendingReview() {
+  return (S.overview?.accounts || []).reduce((n, a) => n + (a.awaiting_approval || 0), 0);
+}
+
+function navItems() {
+  const pending = pendingReview();
+  const activeGroup = NAV_GROUPS.find((g) => g.views.includes(S.view))?.id;
+  return NAV_GROUPS.map((g) => ({
+    ...g,
+    on: activeGroup === g.id,
+    badge: g.views.includes('queue') && pending ? pending : 0,
+  }));
+}
+
 function renderRail() {
   const o = S.overview;
   $('#version').textContent = o ? 'v' + o.version : '';
 
-  const pendingTotal = (o?.accounts || []).reduce((n, a) => n + a.awaiting_approval, 0);
-  const activeGroup = NAV_GROUPS.find((g) => g.views.includes(S.view))?.id;
-  $('#nav').innerHTML = NAV_GROUPS.map((g) => `
-    <button class="${activeGroup === g.id ? 'on' : ''}" onclick="UI.go('${g.home}')"
-      ${activeGroup === g.id ? 'aria-current="page"' : ''}>
-      <i class="dot" aria-hidden="true"></i>${g.label}
-      ${g.views.includes('queue') && pendingTotal
-        ? `<span class="badge" aria-label="${pendingTotal} posts need review">${pendingTotal}</span>`
-        : ''}
+  $('#nav').innerHTML = navItems().map((g) => `
+    <button class="${g.on ? 'on' : ''}" onclick="UI.go('${g.home}')"
+      ${g.on ? 'aria-current="page"' : ''}>
+      ${icon(g.icon)}<span>${g.label}</span>
+      ${g.badge ? `<span class="badge" aria-label="${g.badge} posts need review">${g.badge}</span>` : ''}
     </button>`).join('');
 
   $('#account-list').innerHTML = (o?.accounts || []).map((a) => {
@@ -398,36 +458,55 @@ function renderRail() {
     </button>`;
   }).join('') || '<div class="hint" style="padding:0 11px">No accounts yet.</div>';
 
-  const pills = [];
-  if (o) {
-    const liveBlocked = !o.paused && !o.dry_run
-      && (!!(o.config_gaps || []).length || !o.scheduler?.running);
-    pills.push(o.paused
-      ? '<span class="pill warn"><i></i>Paused</span>'
-      : (liveBlocked
-        ? '<span class="pill warn"><i></i>Live · needs attention</span>'
-        : o.dry_run
-        ? '<span class="pill dry"><i></i>Preview only</span>'
-        : '<span class="pill live"><i></i>Live</span>'));
-    if (o.scheduler && !o.scheduler.running)
-      pills.push('<span class="pill warn">Background scheduler is off</span>');
-    else if (o.autopilot || account()?.autopilot)
-      pills.push(`<span class="pill">${liveBlocked ? 'Autopilot enabled · blocked' : 'Automatic publishing on'}</span>`);
-  }
-  const stopped = !!(o && o.paused);
-  $('#sys-pills').innerHTML =
-    `<button class="btn ${stopped ? 'primary' : 'danger'} sm" style="width:100%"
-       onclick="UI.togglePause()">${stopped ? 'Resume sending' : 'Pause all sending'}</button>`
-    + pills.join('');
+  const dark = (document.documentElement.dataset.theme || 'ink') === 'ink';
+  $('#rail-foot').innerHTML = `
+    <button class="btn ghost sm" onclick="UI.setTheme('${dark ? 'paper' : 'ink'}')"
+      title="Switch between the dark and the light theme">
+      ${dark ? 'Light theme' : 'Dark theme'}
+    </button>
+    <form method="post" action="/logout"><button class="btn ghost sm wide" type="submit">Sign out</button></form>`;
+}
+
+/* The one element on every view. Badge, sentence, stop button — in that order,
+   because that is the order you read them in when something looks wrong. */
+function renderStatusbar() {
+  const bar = $('#statusbar');
+  const o = S.overview;
+  if (!o) { bar.innerHTML = ''; bar.className = 'statusbar'; return; }
+  const st = systemState(o);
+  bar.className = `statusbar ${st.tone}`;
+  const stopped = !!o.paused;
+  const toControls = S.view === 'control'
+    ? ''
+    : `<button class="btn ghost sm" onclick="UI.go('control')">Controls</button>`;
+  bar.innerHTML = `
+    <span class="status-mark ${st.mark}"><i aria-hidden="true"></i>${esc(st.badge)}</span>
+    <span class="status-say">${esc(st.say)}</span>
+    <span class="status-act">
+      ${toControls}
+      <button class="btn ${stopped ? 'primary' : 'danger'} sm" onclick="UI.togglePause()">
+        ${stopped ? 'Resume sending' : 'Stop everything'}</button>
+    </span>`;
+}
+
+function renderTabbar() {
+  $('#tabbar').innerHTML = navItems().map((g) => `
+    <button class="${g.on ? 'on' : ''}" onclick="UI.go('${g.home}')"
+      ${g.on ? 'aria-current="page"' : ''}>
+      ${icon(g.icon)}${g.label}
+      ${g.badge ? `<span class="badge">${g.badge}</span>` : ''}
+    </button>`).join('');
 }
 
 function renderHeader() {
-  const v = VIEWS.find((x) => x.id === S.view);
+  const v = VIEWS.find((x) => x.id === S.view) || VIEWS[0];
   const group = NAV_GROUPS.find((g) => g.views.includes(S.view));
   $('#view-title').textContent = v.label;
   $('#view-sub').textContent = v.sub;
+
   const subnav = $('#view-subnav');
-  const childViews = group?.views.length > 1 ? group.views.map((id) => VIEWS.find((x) => x.id === id)) : [];
+  const childViews = group?.views.length > 1
+    ? group.views.map((id) => VIEWS.find((x) => x.id === id)).filter(Boolean) : [];
   subnav.innerHTML = childViews.map((child) => `
     <button class="subnav-btn ${S.view === child.id ? 'on' : ''}"
       onclick="UI.go('${child.id}')" ${S.view === child.id ? 'aria-current="page"' : ''}>
@@ -436,16 +515,23 @@ function renderHeader() {
   subnav.hidden = !childViews.length;
 
   const a = account();
-  let actions = '';
-  if (S.view === 'library' && a) {
-    actions = `<button class="btn ghost sm" onclick="UI.runJob('ingest')">Poll blog</button>
-      <button class="btn sm" onclick="UI.atomise()">Re-atomise</button>`;
-  } else if (S.view === 'overview' || S.view === 'analytics') {
-    actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`;
-  } else if (S.view === 'brain' && a) {
-    actions = `<button class="btn ghost sm" onclick="UI.refresh()">Refresh results</button>`;
+  const acts = [];
+  /* The account picker lives in the rail on a desktop, and the rail is hidden
+     on a phone — so it also belongs here, next to the page title. */
+  const accounts = S.overview?.accounts || [];
+  if (accounts.length > 1) {
+    acts.push(`<select class="acct-pick" onchange="UI.pick(parseInt(this.value,10))"
+      aria-label="Account">${accounts.map((x) =>
+        `<option value="${x.id}" ${x.id === S.accountId ? 'selected' : ''}>@${esc(x.handle)}</option>`
+      ).join('')}</select>`);
   }
-  $('#view-actions').innerHTML = actions;
+  if (S.view === 'library' && a) {
+    acts.push(`<button class="btn ghost sm" onclick="UI.runJob('ingest')">Check the blog now</button>`);
+    acts.push(`<button class="btn sm" onclick="UI.atomise()">Re-read articles</button>`);
+  } else {
+    acts.push(`<button class="btn ghost sm" onclick="UI.refresh()">Refresh</button>`);
+  }
+  $('#view-actions').innerHTML = acts.join('');
 }
 
 /* ── views ────────────────────────────────────────────────────────────── */
@@ -456,49 +542,6 @@ function findPost(id) {
   return (S.studio?.pipeline?.showcase || []).find((x) => x.id === id)
     || (S.posts || []).find((x) => x.id === id)
     || null;
-}
-
-function pipelineStrip(st, a, o) {
-  const counts = st?.pipeline?.counts || {};
-  const planned = counts.planned || 0;
-  const rendering = counts.rendering || 0;
-  const ready = (counts.ready || 0) + (counts.approved || 0) + (counts.awaiting_approval || 0);
-  const live = counts.published || 0;
-  const sh = st?.shield || {};
-  const shStatus = sh.status || a?.shield?.status || 'healthy';
-  const shCls = shStatus === 'cooldown' ? 'err' : shStatus === 'caution' ? 'wait' : 'ok';
-  const shText = shStatus === 'cooldown' ? 'Cooldown active'
-    : shStatus === 'caution' ? 'Pacing watch' : 'Shield Protected';
-  const ringCls = !o?.scheduler?.running ? 'off' : shStatus === 'cooldown' ? 'warn' : '';
-  const nextIso = st?.pipeline?.next_runs?.publish || st?.pipeline?.next_runs?.render;
-  const nextTick = nextIso ? when(Math.floor(Date.parse(nextIso) / 1000)) : 'active';
-  const nextPost = a?.next_publish_at ? nextUploadLabel(a) : 'none queued';
-
-  return `<div class="studio-strip">
-    <div class="studio-pulse">
-      <span class="live-ring ${ringCls}" aria-hidden="true"></span>
-      <div>
-        <div style="font-size:13px;font-weight:620;letter-spacing:-.01em">
-          @${esc(a.handle)} · ${o?.dry_run ? 'Studio Dry Run' : 'Autonomous Live'}
-          <span class="tag ${shCls}" style="margin-left:6px">${esc(shText)}</span>
-        </div>
-        <div class="hint" style="margin-top:2px">
-          Timezone <b style="color:var(--text)">${esc(st?.timezone || a.timezone || 'UTC')}</b> ·
-          Next upload <b style="color:var(--sage)">${esc(nextPost)}</b> ·
-          Worker pulse ${esc(nextTick)}
-        </div>
-      </div>
-    </div>
-    <div class="stage-track" aria-label="Production pipeline stages">
-      <span class="stage-node ${planned ? 'active' : ''}">Planned <b>${planned}</b></span>
-      <span class="stage-arrow">&rarr;</span>
-      <span class="stage-node ${rendering ? 'active' : ''}">Rendering <b>${rendering}</b></span>
-      <span class="stage-arrow">&rarr;</span>
-      <span class="stage-node ${ready ? 'active' : ''}">Ready / Approved <b>${ready}</b></span>
-      <span class="stage-arrow">&rarr;</span>
-      <span class="stage-node ${live ? 'active' : ''}">Live on IG <b>${live}</b></span>
-    </div>
-  </div>`;
 }
 
 function attentionChartCard(st, compact = true) {
@@ -607,16 +650,49 @@ function shieldCard(st, detailed = false) {
 
 const isVideoUrl = (u) => /\.mp4(\?|$)/i.test(String(u || ''));
 
+/* A still that is safe to show for a post, in order of preference.
+ *
+ * A rendered image is a frame someone designed. The GIF the renderer writes
+ * alongside a Reel is the next best thing — it is cut from the middle of the
+ * clip, so it carries the hook text rather than whatever the very first frame
+ * faded in from. Returns '' when there is nothing trustworthy, and callers
+ * must handle that rather than fall back to the video's own first frame. */
+function posterFor(p) {
+  if (!p) return '';
+  const still = (p.media || []).find((m) => !isVideoUrl(m));
+  return still || p.gif_url || '';
+}
+
 function filmstripCard(p) {
   const [cls, label] = STATUS[p.status] || ['idle', p.status];
   const vid = (p.media || []).find(isVideoUrl);
-  const img = p.gif_url || (p.media || []).find((m) => !isVideoUrl(m));
+  const img = posterFor(p);
   let stage;
-  if (vid) {
-    const coverVid = `${vid}${String(vid).includes('#') ? '' : '#t=0.05'}`;
-    stage = `<video class="art" src="${esc(coverVid)}" muted loop playsinline preload="metadata"
-      onmouseenter="this.play().catch(()=>{})" onmouseleave="this.pause();try{this.currentTime=0.05}catch{}"></video>
-      <span class="stage-play">&#9654; Preview</span>`;
+  if (vid && img) {
+    /* The tile shows the poster, never a frame off the video.
+     *
+     * `preload="metadata"` with no poster meant the browser decoded whatever
+     * happened to be at the start of the file and painted that — and plenty
+     * of this account's Reels open on a near-black frame, so the dashboard
+     * read as broken when the Reel was fine. A poster plus `preload="none"`
+     * means nothing is decoded until you actually hover to play it, which
+     * also saves the VPS a pile of range requests on every page load. */
+    stage = `<img class="backdrop" src="${esc(img)}" alt="" aria-hidden="true" loading="lazy">
+      <video class="art" src="${esc(vid)}" poster="${esc(img)}" muted loop playsinline
+        preload="none"
+        onmouseenter="this.play().catch(()=>{})"
+        onmouseleave="this.pause();this.removeAttribute('src');this.setAttribute('src','${esc(vid)}')"></video>
+      <span class="stage-play">&#9654; Play</span>`;
+  } else if (vid) {
+    /* No poster to stand in for it. Rather than gamble on the first frame,
+       show what the post actually says and let the screening room play it. */
+    const hook = p.slides?.[0]?.headline || p.slides?.[0]?.text || p.title || '';
+    stage = `<div class="stage-ph">
+      <span class="tag idle" style="align-self:flex-start">${esc(p.topic || p.format)}</span>
+      <div class="hook">${esc(hook.slice(0, 74))}</div>
+      <span class="hint" style="font-size:10.5px">Rendered — open to watch</span>
+    </div>
+    <span class="stage-play">&#9654; Play</span>`;
   } else if (img) {
     // Two copies of the same file: one blurred to fill the tile, one shown
     // whole on top. Tiles then share a shape without any creative being
@@ -681,105 +757,408 @@ V.overview = () => {
   if (!o) return skeleton();
   if (!o.accounts.length) {
     return `<div class="empty-state">
-      <h3>Start with one account and one content source</h3>
-      <p>Cadence can prepare posts, schedule them and handle approved comment replies for you.</p>
+      <h3>Start with one account and one blog</h3>
+      <p>Cadence reads the blog, writes and renders posts from it, schedules them
+         through the hours your audience is actually awake, and answers the
+         comments it is allowed to answer.</p>
       <button class="btn primary" onclick="UI.newAccount()">Add your first account</button>
     </div>`;
   }
 
   const a = account() || o.accounts[0];
   const st = S.studio;
+  const sys = systemState(o);
   const counts = st?.pipeline?.counts || {};
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
   const today = Math.max(0, Number(a.published_today) || 0);
-  const reelPlays = Math.max(0, Number(a.reel_plays) || 0);
-  const readyTotal = (counts.ready || 0) + (counts.approved || 0);
-  const reviewTotal = counts.awaiting_approval || 0;
-  const queuedTotal = (counts.planned || 0) + (counts.rendering || 0) + readyTotal + reviewTotal;
-  const queueLimit = perDay * 3;
-  const queueFull = queuedTotal >= queueLimit;
-  const blocked = !!((o.config_gaps || []).length || !o.scheduler?.running);
-  const queueHint = o.dry_run
-    ? 'Preview mode active — posts render locally without uploading.'
-    : blocked
-      ? 'Publishing blocked — resolve setup alert above.'
-      : `@${a.handle} · ${perDay} Reels/day · ${fmt(queuedTotal)} queued (${fmt(counts.planned || 0)} planned · ${fmt(counts.rendering || 0)} rendering · ${fmt(readyTotal)} ready · ${fmt(reviewTotal)} needs review) · ${queueFull ? 'queue full; planning resumes as it drains' : 'spaced uploads'}`;
-  let html = setupStrip(o);
+  const readyNow = (counts.ready || 0) + (counts.approved || 0);
+  const review = counts.awaiting_approval || 0;
+  const queued = (counts.planned || 0) + (counts.rendering || 0) + readyNow + review;
+  const overdue = a.next_publish_at && a.next_publish_at <= Date.now() / 1000;
+
+  let html = setupNotes(sys);
   if (a.last_error) {
-    html += `<div class="banner danger"><div><b>Instagram error</b><br>${esc(a.last_error)}</div></div>`;
+    html += `<div class="banner danger" style="margin-bottom:14px">
+      <div><b>Instagram refused the last request</b><br>${esc(a.last_error)}</div></div>`;
   }
-  html += `<div class="card batch-card home-batch">
-    <div class="batch-copy">
-      <h2>Publishing Queue · ${fmt(readyTotal)} ready to publish</h2>
-      <div class="hint" style="margin-top:4px">${esc(queueHint)}</div>
+
+  /* Today, as a day of slots.
+   *
+   * A row of identical pips could not tell "nothing has gone out yet" from
+   * "everything has". Filled slots are published, outlined slots are posts
+   * that are finished and waiting their turn, and the empty ones are capacity
+   * nothing has been written for yet. */
+  const slots = Math.min(24, perDay);
+  const done = Math.min(slots, today);
+  const waiting = Math.min(slots - done, readyNow);
+  const strip = Array.from({ length: slots }, (_, i) => {
+    if (i < done) return '<span class="slot done"></span>';
+    if (i < done + waiting) {
+      return `<span class="slot ${i === done && overdue ? 'late' : 'due'}"></span>`;
+    }
+    return '<span class="slot"></span>';
+  }).join('');
+
+  const nextLine = a.next_publish_at
+    ? `${overdue ? 'Overdue since' : 'Next out'} <b>${esc(scheduledAt(a.next_publish_at, a.timezone))}</b>`
+      + ` · ${esc(when(a.next_publish_at))}`
+    : 'Nothing scheduled yet';
+
+  html += `<div class="card daycard">
+    <div class="dayhead">
+      <div>
+        <div class="k" style="font:600 10.5px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--faint)">
+          Published today · @${esc(a.handle)}</div>
+        <div class="big">${fmt(done)}<span> / ${fmt(perDay)}</span></div>
+      </div>
+      <div style="text-align:right">
+        ${moveChip(a.pace)}
+        <div class="hint" style="margin-top:6px">${nextLine}</div>
+      </div>
     </div>
-    <div class="home-actions">
-      <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
-      <button class="btn ghost sm" onclick="UI.go('queue')">Manage queue</button>
+    <div class="daystrip" role="img"
+      aria-label="${done} of ${perDay} posts published today, ${waiting} finished and waiting">${strip}</div>
+    <div class="daykey">
+      <span><i class="done"></i>${fmt(done)} published</span>
+      <span><i class="due"></i>${fmt(readyNow)} finished, waiting its slot</span>
+      <span><i></i>${fmt(Math.max(0, slots - done - waiting))} slots with nothing written yet</span>
     </div>
-  </div>`;
-  const quotaSlots = Math.min(14, perDay);
-  const quotaDone = Math.min(quotaSlots, Math.round((today / Math.max(1, perDay)) * quotaSlots));
-  const quotaBar = `<div class="quota-pips" aria-hidden="true">${
-    Array.from({ length: quotaSlots }, (_, i) => `<span class="quota-pip${i < quotaDone ? ' done' : ''}"></span>`).join('')
-  }</div>`;
-  const todaySub = `${a.ig_synced_today ? '● IG Live Synced · ' : ''}${a.timezone || 'Local time'}`;
-  html += `<div class="grid c4 home-stats">
-    ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`, todaySub, 'sage', quotaBar,
-      a.pace)}
-    ${statCard('28d Reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
-      a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync',
-      '', '', a.movement?.reach_28d)}
-    ${statCard('Followers', a.profile_updated_at ? fmt(a.followers) : '—',
-      a.movement?.readings ? `${a.movement.readings} readings` : 'Pending sync',
-      '', '', a.movement?.followers)}
-    ${statCard('Reel Views', a.measured_reels ? fmt(reelPlays) : '—',
-      a.metrics_updated_at ? `${a.measured_reels || 0} tracked` : 'Pending insights', 'sage',
-      '', a.movement?.reel_plays)}
-    ${statCard('Next Upload', nextUploadValue(a), nextUploadDetail(a))}
   </div>`;
 
-  const workflow = [
-    ['Planned', counts.planned || 0],
-    ['Rendering', counts.rendering || 0],
-    ['Approved', (counts.ready || 0) + (counts.approved || 0)],
-    ['Needs review', counts.awaiting_approval || 0],
-    ['Published', counts.published || 0],
-    ['Failed', counts.failed || 0],
-  ];
-  html += `<div class="section-hd home-section-hd"><h2>Pipeline</h2>
-    <button class="btn ghost sm" onclick="UI.go('queue')">All posts</button>
-  </div>
-  <div class="card pipeline-summary" aria-label="Post counts by status">
-    ${workflow.map(([label, count]) => `<div class="pipeline-count ${label === 'Failed' && count ? 'has-error' : ''}">
-      <span>${label}</span><b>${fmt(count)}</b></div>`).join('')}
-  </div>
-  <div class="section-hd home-section-hd">
-    <h2>Coming up</h2>
-    <span class="note">Next scheduled uploads</span>
+  html += `<div class="grid c4" style="margin-top:14px">
+    ${statCard('28-day reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
+      a.profile_updated_at ? `Instagram last answered ${when(a.profile_updated_at)}` : 'Waiting on insights',
+      '', '', a.movement?.reach_28d)}
+    ${statCard('Followers', a.profile_updated_at ? fmt(a.followers) : '—',
+      a.movement?.readings ? `${a.movement.readings} readings so far` : 'Waiting on insights',
+      '', '', a.movement?.followers)}
+    ${statCard('Reel views', a.measured_reels ? fmt(a.reel_plays) : '—',
+      a.measured_reels ? `across ${a.measured_reels} measured Reel${a.measured_reels === 1 ? '' : 's'}`
+                       : 'No Reel insights yet', 'accent', '', a.movement?.reel_plays)}
+    ${statCard('In the queue', fmt(queued),
+      `${fmt(counts.planned || 0)} to write · ${fmt(counts.rendering || 0)} rendering · ${fmt(readyNow)} finished`)}
   </div>`;
-  const rawShowcase = st?.pipeline?.showcase || [];
+
+  /* The only list here that asks you for a decision. */
+  const holding = (S.posts || []).filter(
+    (p) => p.status === 'awaiting_approval' || p.status === 'failed');
+  const safeToBulk = holding.filter(
+    (p) => p.status === 'awaiting_approval' && !p.review_note
+      && !String(p.error || '').startsWith('PUBLISH_UNCERTAIN:')).length;
+
+  html += `<div class="section-hd"><h2>Waiting on you</h2>
+    ${safeToBulk > 1
+      ? `<button class="btn sm" onclick="UI.approveAll()">Approve the ${safeToBulk} with no flags</button>`
+      : `<span class="note">${holding.length ? `${holding.length} post${holding.length === 1 ? '' : 's'}` : 'Nothing held'}</span>`}
+  </div>`;
+  html += holding.length
+    ? `<div class="card needs">${holding.slice(0, 6).map(needRow).join('')}</div>
+       ${holding.length > 6
+         ? `<button class="btn ghost sm queue-more" onclick="UI.go('queue')">See all ${holding.length} in Posts</button>`
+         : ''}`
+    : `<div class="card"><div class="hint">Nothing is held up.
+        ${o.autopilot
+          ? 'Finished posts publish on their own; anything that trips a source check will appear here.'
+          : 'Posts land here for your approval as they finish rendering.'}</div></div>`;
+
+  /* Coming up. De-duplicated by the still we would actually show, so two
+     posts that happen to share a render do not both take a tile. */
   const showcase = [];
-  const seenVisuals = new Set();
-  for (const p of rawShowcase) {
+  const seen = new Set();
+  for (const p of st?.pipeline?.showcase || []) {
     if (p.status === 'published') continue;
-    const visual = (p.media || []).find((m) => !isVideoUrl(m))
-      || (p.media || []).find(isVideoUrl) || p.gif_url || '';
-    const key = String(visual).split('?')[0];
-    if (key && seenVisuals.has(key)) continue;
-    if (key) seenVisuals.add(key);
+    const key = String(posterFor(p)).split('?')[0];
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
     showcase.push(p);
     if (showcase.length === 4) break;
   }
+  html += `<div class="section-hd"><h2>Going out next</h2>
+    <button class="btn ghost sm" onclick="UI.go('queue')">All posts</button></div>`;
   html += showcase.length
     ? `<div class="filmstrip">${showcase.map(filmstripCard).join('')}</div>`
-    : `<div class="card"><div class="hint">No posts are scheduled yet. Prepare a batch above; Cadence will render it and use the scheduled slots.</div></div>`;
+    : `<div class="card"><div class="hint">Nothing is scheduled.
+        <a href="#" onclick="event.preventDefault();UI.go('control')">Write a batch from Controls</a>
+        and Cadence will render it and place it in the best slots it knows about.</div></div>`;
 
-  const events = st?.pipeline?.events || [];
-  html += `<div class="section-hd home-section-hd"><h2>Recent activity</h2>
-    <span class="note">Latest system updates</span></div>
-    <div class="card home-activity">${studioFeed(events.slice(0, 5))}</div>`;
+  const workflow = [
+    ['To write', counts.planned || 0],
+    ['Rendering', counts.rendering || 0],
+    ['Finished', readyNow],
+    ['Held for you', review],
+    ['Published', counts.published || 0],
+    ['Failed', counts.failed || 0],
+  ];
+  html += `<div class="section-hd"><h2>The pipeline</h2>
+    <span class="note">Every post this account has, by stage</span></div>
+  <div class="card pipeline-summary" aria-label="Post counts by stage">
+    ${workflow.map(([label, count]) => `<div class="pipeline-count ${
+      label === 'Failed' && count ? 'has-error' : count ? '' : 'is-zero'}">
+      <span>${label}</span><b>${fmt(count)}</b></div>`).join('')}
+  </div>`;
 
+  html += `<div class="section-hd"><h2>Lately</h2>
+    <button class="btn ghost sm" onclick="UI.go('settings')">Full log</button></div>
+    <div class="card">${studioFeed((st?.pipeline?.events || []).slice(0, 6))}</div>`;
+
+  return html;
+};
+
+/* One row in "Waiting on you". Deliberately not a postCard: the point here is
+   to decide, not to study, so it carries the two or three buttons that end the
+   decision and nothing else. */
+function needRow(p) {
+  const uncertain = String(p.error || '').startsWith('PUBLISH_UNCERTAIN:');
+  const img = posterFor(p);
+  const [cls, label] = STATUS[p.status] || ['idle', p.status];
+  let acts;
+  if (uncertain) {
+    acts = `<button class="btn sm" onclick="UI.retryUncertain(${p.id})">Check Instagram first</button>`;
+  } else if (p.status === 'failed') {
+    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Render again</button>
+      <button class="btn ghost sm" onclick="UI.reject(${p.id})">Drop it</button>`;
+  } else if (p.review_note) {
+    acts = `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Read the source</button>
+      <button class="btn ghost sm" onclick="UI.reject(${p.id})">Drop it</button>`;
+  } else {
+    acts = `<button class="btn primary sm" onclick="UI.approve(${p.id})">Approve</button>
+      <button class="btn ghost sm" onclick="UI.inspectPost(${p.id})">Look</button>
+      <button class="btn ghost sm" onclick="UI.reject(${p.id})">Drop it</button>`;
+  }
+  return `<div class="need">
+    ${img
+      ? `<img class="need-thumb" src="${esc(img)}" alt="" loading="lazy"
+           onclick="UI.inspectPost(${p.id})">`
+      : `<div class="need-thumb ph" onclick="UI.inspectPost(${p.id})">${esc(p.format)}</div>`}
+    <div class="need-copy">
+      <div class="t">${esc(p.title)}</div>
+      <div class="m">
+        <span class="tag ${uncertain ? 'err' : cls}">${esc(uncertain ? 'Check Instagram' : label)}</span>
+        <span class="fmt">${esc(p.format)}</span>
+        ${p.review_note ? '<span class="tag wait">Source check</span>' : ''}
+        <span>${esc(when(p.scheduled_at))}</span>
+      </div>
+    </div>
+    <div class="need-act">${acts}</div>
+  </div>`;
+}
+
+/* ── controls ─────────────────────────────────────────────────────────────
+ * Everything that changes what the system does, in one place, each with a
+ * sentence saying what it will do. The owner's complaint was that there were
+ * "no controls, nothing there" — the operations existed, several of them only
+ * as CLI commands, and none of them had a button. */
+V.control = () => {
+  const o = S.overview;
+  if (!o) return skeleton();
+  const a = account();
+  if (!a) return noAccount();
+  const sys = systemState(o);
+  const st = S.studio;
+  const counts = st?.pipeline?.counts || {};
+  const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || 10));
+  const pace = S.paceDraft === null ? perDay : S.paceDraft;
+  const queued = (counts.planned || 0) + (counts.rendering || 0) + (counts.ready || 0)
+    + (counts.approved || 0) + (counts.awaiting_approval || 0);
+  const queueLimit = perDay * 3;
+  const queueFull = queued >= queueLimit;
+  const blocked = sys.mark === 'stop' && sys.key !== 'paused';
+  const live = !o.dry_run;
+  const auto = !!o.autopilot;
+
+  let html = setupNotes(sys, true);
+
+  html += `<div class="section-hd"><h2>Sending</h2>
+    <span class="note">These three decide whether anything reaches Instagram</span></div>
+    <div class="card controls">
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Everything
+            ${o.paused ? '<span class="tag err">Stopped</span>' : '<span class="tag ok">Running</span>'}</h4>
+          <p>${o.paused
+            ? 'Nothing outward-facing is happening. Resuming lets posts publish, DMs send and ad budgets change again, on whatever mode is set below.'
+            : 'The master stop. It halts publishing, DMs, comment replies and ad spend <b>immediately</b> — planning and rendering keep going, so the queue is still full when you resume.'}</p>
+        </div>
+        <div class="ctl-act">
+          <button class="btn ${o.paused ? 'primary' : 'solid-danger'}" onclick="UI.togglePause()">
+            ${o.paused ? 'Resume sending' : 'Stop everything now'}</button>
+        </div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Mode</h4>
+          <p>${live
+            ? 'Live. Posts in the queue are published to Instagram for real.'
+            : 'Rehearsing. The whole pipeline runs against a mock, so you can watch it write, render and schedule without anything reaching Instagram.'}</p>
+        </div>
+        <div class="ctl-act">
+          <div class="seg" role="group" aria-label="Mode">
+            <button class="${!live ? 'on prep' : ''}" onclick="UI.setMode(false)">Rehearse</button>
+            <button class="${live ? 'on live' : ''}" onclick="UI.setMode(true)"
+              ${(sys.blockers.length && !live) ? 'disabled title="Fix the setup items above first"' : ''}>Live</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Approvals</h4>
+          <p>${auto
+            ? 'Finished posts publish on their own, in their scheduled slots. Anything that trips a health-claim or brand-wording check still waits for you.'
+            : 'Every finished post waits for you to approve it. Nothing goes out while you are asleep.'}</p>
+        </div>
+        <div class="ctl-act">
+          <div class="seg" role="group" aria-label="Approvals">
+            <button class="${!auto ? 'on prep' : ''}" onclick="UI.setAutopilot(false)">I approve each</button>
+            <button class="${auto ? 'on live' : ''}" onclick="UI.setAutopilot(true)"
+              ${(sys.blockers.length && live && !auto) ? 'disabled title="Fix the setup items above first"' : ''}>Publish on its own</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Pace</h4>
+          <p>A daily target, not a burst. Cadence spreads this across the hours
+             your audience is actually awake and never sends the batch at once.
+             The planner also holds a rolling buffer of
+             <b>${fmt(queueLimit)}</b> posts — three days at this pace — and
+             declines to queue beyond it.</p>
+        </div>
+        <div class="ctl-act">
+          <div class="pace">
+            <input type="range" id="pace-range" min="1" max="15" step="1" value="${pace}"
+              oninput="UI.pacePreview(this.value)" aria-label="Posts per day">
+            <div>
+              <div class="pace-read" id="pace-read">${pace}</div>
+              <div class="pace-unit">per day</div>
+            </div>
+          </div>
+          <button class="btn ${pace !== perDay ? 'primary' : ''}" onclick="UI.savePace()"
+            ${pace === perDay ? 'disabled' : ''}>Save pace</button>
+        </div>
+      </div>
+    </div>`;
+
+  html += `<div class="section-hd"><h2>Make more</h2>
+    <span class="note">${fmt(queued)} of ${fmt(queueLimit)} buffer slots used</span></div>
+    <div class="card controls">
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Write a batch of Reels</h4>
+          <p>Picks unused points out of the library, writes ${perDay} distinct
+             Reels, schedules them into the best slots it knows and starts
+             rendering. Duplicates are refused, so a batch can come back short
+             if the library is thin.</p>
+        </div>
+        <div class="ctl-act">
+          <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>
+            ${queueFull ? 'Buffer is full' : `Write ${perDay} Reels`}</button>
+        </div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Write carousel tests</h4>
+          <p>Three carousels, each using a different hook approach, so the
+             model has something to compare Reels against.</p>
+        </div>
+        <div class="ctl-act">
+          <button class="btn" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+        </div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Top up the next three days</h4>
+          <p>Fills whatever gaps are left in the next three days of schedule
+             without forcing a fixed count. This is the same job the scheduler
+             runs on its own every three hours.</p>
+        </div>
+        <div class="ctl-act">
+          <button class="btn" onclick="UI.plan()">Top up</button>
+        </div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Move queued posts onto better hours</h4>
+          <p>Re-times everything still queued onto the hours this account has
+             actually performed in, respecting the minimum gap and quiet hours.
+             Scheduled times change; the posts themselves do not.</p>
+        </div>
+        <div class="ctl-act">
+          <button class="btn" onclick="UI.optimizeTimes()">Rebalance times</button>
+        </div>
+      </div>
+    </div>`;
+
+  /* Media brightness. A long job, so it reports progress rather than
+     returning a bare ok and leaving you wondering. */
+  const rr = S.rerender;
+  const rrRunning = !!rr?.running;
+  const rrPct = rr && rr.total
+    ? Math.round(((rr.phase === 'rendering'
+        ? rr.rerendered / Math.max(1, rr.dark)
+        : rr.scanned / rr.total)) * 100)
+    : 0;
+  html += `<div class="section-hd"><h2>Media</h2>
+    <span class="note">Fixing what has already been rendered</span></div>
+    <div class="card controls">
+      <div class="ctl">
+        <div class="ctl-copy">
+          <h4>Re-render anything too dark to read</h4>
+          <p>Walks every post that already has media, measures how bright its
+             opening frame is, and remakes the ones below the readable floor.
+             Media rendered before the exposure fix keeps whatever its source
+             photograph gave it, and nothing re-renders on its own — as far as
+             the pipeline is concerned, a post with media is done.
+             <b>Check first</b> reports without changing anything.</p>
+          ${rr && (rrRunning || rr.message) ? `
+            <div class="progress" aria-hidden="true"><i style="width:${Math.min(100, rrPct)}%"></i></div>
+            <p style="margin-top:8px">
+              ${rrRunning
+                ? (rr.phase === 'rendering'
+                    ? `Re-rendering ${rr.rerendered} of ${rr.dark}…`
+                    : `Measuring ${rr.scanned} of ${rr.total || '…'} rendered posts…`)
+                : esc(rr.message || '')}
+            </p>` : ''}
+        </div>
+        <div class="ctl-act">
+          <button class="btn ghost" onclick="UI.checkDark()" ${rrRunning ? 'disabled' : ''}>Check first</button>
+          <button class="btn" onclick="UI.rerenderDark()" ${rrRunning ? 'disabled' : ''}>
+            ${rrRunning ? 'Working…' : 'Re-render the dark ones'}</button>
+        </div>
+      </div>
+    </div>`;
+
+  if (st) html += `<div class="section-hd"><h2>Pacing limits</h2>
+    <span class="note">Enforced locally, well under Instagram's own caps</span></div>
+    ${shieldCard(st, true)}`;
+
+  const jobs = S.system?.scheduler?.jobs || [];
+  if (jobs.length) {
+    html += `<div class="section-hd"><h2>Background jobs</h2>
+      <span class="note">${S.system?.scheduler?.running ? 'Scheduler running' : 'Scheduler stopped'}</span></div>
+      <div class="card pad-0"><table>
+        <thead><tr><th>Job</th><th>What it does</th><th>Next run</th><th></th></tr></thead>
+        <tbody>${jobs.map((j) => `<tr>
+          <td class="mono">${esc(j.id)}</td>
+          <td class="hint">${esc(j.name)}</td>
+          <td class="hint">${j.next_run ? new Date(j.next_run).toLocaleTimeString() : '—'}</td>
+          <td class="num"><button class="btn ghost sm" data-job="${esc(j.id)}">Run now</button></td>
+        </tr>`).join('')}</tbody></table></div>`;
+  }
+
+  if (blocked) {
+    html += `<div class="banner danger" style="margin-top:14px">
+      <div><b>Live, but a publish would fail right now.</b> The items at the top
+      of this page each stop publishing on their own. Nothing will go out until
+      they are cleared.</div></div>`;
+  }
   return html;
 };
 
@@ -843,10 +1222,12 @@ V.queue = () => {
   const queueFull = queuePending >= perDay * 3;
   if (!S.posts.length) {
     return `<div class="empty-state">
-      <h3>Nothing queued</h3>
-      <p>Queue a batch of ${perDay} Reels or test carousels from your sources.</p>
-      <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
-      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Plan 3 carousels</button>
+      <h3>Nothing in the queue</h3>
+      <p>Cadence writes posts out of the points it has extracted from your blog.
+         Ask for a batch and it will write, schedule and render them.</p>
+      <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${
+        queueFull ? 'Buffer full' : `Write ${perDay} Reels`}</button>
+      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
     </div>`;
   }
 
@@ -859,15 +1240,25 @@ V.queue = () => {
     else groups.Skipped.push(p);
   }
 
-  let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:14px">
-    <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${queueFull ? 'Queue full' : `Plan ${perDay} Reels`}</button>
-    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Plan 3 carousels</button>
+  const safeToBulk = groups['Needs attention'].filter(
+    (p) => p.status === 'awaiting_approval' && !p.review_note
+      && !String(p.error || '').startsWith('PUBLISH_UNCERTAIN:')).length;
+
+  let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:16px">
+    <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${
+      queueFull ? `Buffer full (${fmt(queuePending)})` : `Write ${perDay} Reels`}</button>
+    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+    <button class="btn ghost sm" onclick="UI.optimizeTimes()">Rebalance times</button>
+    <button class="btn ghost sm" onclick="UI.go('control')">All controls</button>
   </div>`;
   for (const [name, list] of Object.entries(groups)) {
     if (!list.length) continue;
     const expanded = S.queueExpanded.has(name);
     const visible = expanded ? list : list.slice(0, 5);
-    html += `<div class="section-hd"><h2>${name}</h2><span class="note">${list.length}</span></div>
+    const bulk = name === 'Needs attention' && safeToBulk > 1
+      ? `<button class="btn sm" onclick="UI.approveAll()">Approve the ${safeToBulk} with no flags</button>`
+      : `<span class="note">${list.length}</span>`;
+    html += `<div class="section-hd"><h2>${name}</h2>${bulk}</div>
       <div class="queue">${visible.map(postCard).join('')}</div>
       ${list.length > 5 ? `<button class="btn ghost sm queue-more" onclick="UI.toggleQueueGroup('${esc(name)}')">
         ${expanded ? 'Show fewer' : `Show all ${list.length}`}</button>` : ''}`;
@@ -898,13 +1289,14 @@ function postCard(p) {
   const m = p.metrics || {};
   const open = S.expanded.has(p.id);
   const vidSrc = (p.media || []).find(isVideoUrl);
-  const imgSrc = (p.media || []).find((m) => !isVideoUrl(m)) || p.gif_url || '';
-  const thumbInner = vidSrc
-    ? `<video class="thumb ratio-9x16" src="${esc(vidSrc)}#t=0.05"${p.gif_url ? ` poster="${esc(p.gif_url)}"` : ''} muted loop playsinline preload="metadata" onmouseenter="this.play().catch(()=>{})" onmouseleave="this.pause();try{this.currentTime=0.05}catch{}"></video>`
-    : (imgSrc
-      ? `<img class="thumb" src="${esc(imgSrc)}" alt="" loading="lazy">`
-      : `<div class="thumb ph">${p.format === 'reel' ? 'reel' : 'pending'}</div>`);
-  const thumb = `<div onclick="UI.inspectPost(${p.id})" style="cursor:pointer" title="Preview in Screening Room">${thumbInner}</div>`;
+  const imgSrc = posterFor(p);
+  /* A still if we have one, in every case. A <video> here would paint its own
+     opening frame, and a Reel that fades in from black makes the whole row
+     look like a failed render. */
+  const thumbInner = imgSrc
+    ? `<img class="thumb${vidSrc ? ' ratio-9x16' : ''}" src="${esc(imgSrc)}" alt="" loading="lazy">`
+    : `<div class="thumb${vidSrc ? ' ratio-9x16' : ''} ph">${vidSrc ? 'reel' : (p.format === 'reel' ? 'reel' : 'pending')}</div>`;
+  const thumb = `<div onclick="UI.inspectPost(${p.id})" style="cursor:pointer" title="Open the preview">${thumbInner}</div>`;
 
   const metrics = p.status === 'published' ? `<div class="mx">
       <div><b>${fmt(m.reach || 0)}</b> reach</div>
@@ -916,31 +1308,37 @@ function postCard(p) {
       ${p.revenue ? `<div style="color:var(--gold)"><b>${money(p.revenue)}</b> earned</div>` : ''}
     </div>` : '';
 
+  /* One row, every action that post can take. Approve / drop / regenerate /
+     publish now / reschedule are the five the owner asked for; which of them
+     is offered depends on the stage, because a planned post has nothing to
+     publish and a published one cannot be rescheduled. */
+  const drop = `<button class="btn ghost sm" onclick="UI.reject(${p.id})">Drop it</button>`;
+  const retime = `<button class="btn ghost sm" onclick="UI.reschedule(${p.id})">Reschedule</button>`;
   let acts = '';
-  if (p.status === 'awaiting_approval') {
+  if (publishUncertain) {
+    acts = `<button class="btn sm" onclick="UI.retryUncertain(${p.id})">Check Instagram, then retry</button>${drop}`;
+  } else if (p.status === 'awaiting_approval') {
     acts = p.review_note
-      ? `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Review source</button>
-        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`
+      ? `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Read the source</button>${drop}${retime}`
       : `<button class="btn primary sm" onclick="UI.approve(${p.id})">Approve</button>
-        <button class="btn ghost sm" onclick="UI.publishNow(${p.id})">Publish now</button>
-        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+        <button class="btn sm" onclick="UI.publishNow(${p.id})">Publish now</button>
+        ${drop}${retime}
+        <button class="btn ghost sm" onclick="UI.rerender(${p.id})">Regenerate</button>`;
   } else if (p.status === 'failed') {
-    acts = publishUncertain
-      ? `<button class="btn sm" onclick="UI.retryUncertain(${p.id})">Retry after checking Instagram</button>
-        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`
-      : `<button class="btn sm" onclick="UI.rerender(${p.id})">Re-render</button>
-        <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Regenerate</button>${drop}${retime}`;
   } else if (p.status === 'planned') {
-    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Render now</button>
-      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+    acts = `<button class="btn sm" onclick="UI.rerender(${p.id})">Render now</button>${drop}${retime}`;
   } else if (p.status === 'approved' || p.status === 'ready') {
     acts = `<button class="btn sm" onclick="UI.publishNow(${p.id})">Publish now</button>
-      <button class="btn ghost sm" onclick="UI.skip(${p.id})">Skip</button>`;
+      ${retime}
+      <button class="btn ghost sm" onclick="UI.rerender(${p.id})">Regenerate</button>${drop}`;
   } else if (p.status === 'published' && p.permalink) {
-    acts = `<a class="btn ghost sm" href="${esc(safeUrl(p.permalink))}" target="_blank" rel="noopener">View</a>`;
+    acts = `<a class="btn ghost sm" href="${esc(safeUrl(p.permalink))}" target="_blank" rel="noopener">Open on Instagram</a>`;
   }
-  acts = `<button class="btn primary sm" onclick="UI.inspectPost(${p.id})">Screen</button>` + acts;
-  if (!publishUncertain) acts += `<button class="btn ghost sm" onclick="UI.editPost(${p.id})">Edit</button>`;
+  acts = `<button class="btn ghost sm" onclick="UI.inspectPost(${p.id})">Preview</button>` + acts;
+  if (!publishUncertain && p.status !== 'published') {
+    acts += `<button class="btn ghost sm" onclick="UI.editPost(${p.id})">Edit text</button>`;
+  }
 
   return `<article class="post">
     ${thumb}
@@ -1439,6 +1837,22 @@ V.settings = () => {
     </div>`;
   }
 
+  const theme = document.documentElement.dataset.theme || 'ink';
+  html += `<div class="section-hd"><h2>Appearance</h2></div>
+    <div class="card controls"><div class="ctl">
+      <div class="ctl-copy">
+        <h4>Theme</h4>
+        <p>Kept in this browser, so each device you check Cadence on can differ.
+           The light theme is the readable one outdoors.</p>
+      </div>
+      <div class="ctl-act">
+        <div class="seg" role="group" aria-label="Theme">
+          <button class="${theme === 'ink' ? 'on' : ''}" onclick="UI.setTheme('ink')">Dark</button>
+          <button class="${theme === 'paper' ? 'on' : ''}" onclick="UI.setTheme('paper')">Light</button>
+        </div>
+      </div>
+    </div></div>`;
+
   html += `<div class="section-hd"><h2>System</h2></div>`;
   if (sys) {
     const m = sys.memory || {}, s = m.system || {};
@@ -1696,6 +2110,37 @@ function modal(title, hint, bodyHtml, onSubmit, submitLabel = 'Save') {
   setTimeout(() => $('#modal-form input, #modal-form textarea')?.focus(), 60);
 }
 
+/* A confirmation that says what will actually happen.
+ *
+ * window.confirm cannot carry more than a line, renders as an unstyled grey
+ * box, and on a phone gives no context at all — which is how you end up with
+ * an owner who is afraid to touch their own controls. This states the
+ * consequences as a list of plain sentences and names the button after the
+ * action rather than "OK", so the last thing you read before committing is
+ * what you are committing to. */
+function confirmAct({ title, lead = '', what = [], confirmLabel, danger = false, onConfirm }) {
+  _modalReturnFocus = document.activeElement;
+  $('#modal-root').innerHTML = `<div class="modal-bg" onclick="if(event.target===this)UI.closeModal()">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <h2>${esc(title)}</h2>
+      ${lead ? `<div class="mh">${esc(lead)}</div>` : ''}
+      ${what.length ? `<ul class="confirm-what${danger ? ' danger' : ''}">
+        ${what.filter(Boolean).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      <div class="foot">
+        <button type="button" class="btn ghost" onclick="UI.closeModal()">Cancel</button>
+        <button type="button" class="btn ${danger ? 'solid-danger' : 'primary'}"
+          id="confirm-go">${esc(confirmLabel)}</button>
+      </div>
+    </div></div>`;
+  const go = $('#confirm-go');
+  go.onclick = async () => {
+    go.disabled = true;
+    UI.closeModal();
+    try { await onConfirm(); } catch (e) { /* act() has already said so */ }
+  };
+  setTimeout(() => go?.focus(), 60);
+}
+
 const field = (name, label, opts = {}) => `<label class="f"><span>${esc(label)}</span>
   ${opts.textarea
     ? `<textarea name="${name}" ${opts.required ? 'required' : ''}
@@ -1717,6 +2162,7 @@ const UI = {
     S.accountId = id;
     S.studio = null;
     S.analytics = null;
+    S.paceDraft = null;
     localStorage.setItem('cadence.account', id);
     UI.loadView();
     render();
@@ -1746,8 +2192,29 @@ const UI = {
   async loadView() {
     const id = S.accountId;
     try {
-      if ((S.view === 'overview' || S.view === 'brain') && id) {
+      if (S.view === 'overview' && id) {
+        /* "Waiting on you" is the point of this view, so the held posts are
+           fetched with it rather than only when you open Posts. */
+        const [studioRes, postsRes] = await Promise.all([
+          API.get(`/api/accounts/${id}/studio`),
+          API.get(`/api/accounts/${id}/posts?status=awaiting_approval,failed&limit=40`),
+        ]);
+        S.studio = studioRes;
+        S.posts = postsRes.posts;
+      } else if (S.view === 'brain' && id) {
         S.studio = await API.get(`/api/accounts/${id}/studio`);
+      } else if (S.view === 'control' && id) {
+        const [studioRes, sysRes, rrRes] = await Promise.all([
+          API.get(`/api/accounts/${id}/studio`),
+          API.get('/api/system'),
+          API.get('/api/system/rerender'),
+        ]);
+        S.studio = studioRes;
+        S.system = sysRes;
+        S.rerender = rrRes;
+        if (S.paceDraft === null && account()) {
+          S.paceDraft = Math.max(1, Math.round(Number(account().posts_per_day) || 10));
+        }
       } else if (S.view === 'queue' && id) {
         const [postsRes, studioRes] = await Promise.all([
           API.get(`/api/accounts/${id}/posts?limit=120`),
@@ -1823,29 +2290,58 @@ const UI = {
     await act(() => API.post(`/api/posts/${id}/approve`, sourceReviewed ? { source_reviewed: true } : {}), 'Approved');
     UI.loadView();
   },
-  async skip(id)    { await act(() => API.post(`/api/posts/${id}/skip`), 'Skipped'); UI.loadView(); },
-  async retryUncertain(id) {
-    const confirmed = window.confirm(
-      'First check Instagram for this Reel. Retry only if you confirmed it is not already published. Continue?'
-    );
-    if (!confirmed) return;
-    const r = await act(
-      () => API.post(`/api/posts/${id}/retry-uncertain`, { confirmed_not_published: true })
-    );
-    toast(r.ok ? 'Published' : `Not published: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
-    await UI.loadView();
+  retryUncertain(id) {
+    const p = findPost(id);
+    confirmAct({
+      title: 'Only after you have checked Instagram',
+      lead: p?.title || '',
+      what: [
+        'Cadence lost contact mid-publish and genuinely does not know whether this went out.',
+        'Open the account on Instagram and look for it first.',
+        'If it is already there and you confirm here, you will post it a second time.',
+        'If it is absent, this publishes it now.',
+      ],
+      confirmLabel: 'It is not on Instagram — publish it',
+      danger: true,
+      onConfirm: async () => {
+        const r = await act(() => API.post(`/api/posts/${id}/retry-uncertain`,
+          { confirmed_not_published: true }));
+        toast(r.ok ? 'Published' : `Not published: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
+        await loadCore(); await UI.loadView();
+      },
+    });
   },
-  async publishNow(id) {
-    toast('Publishing…');
-    const r = await act(() => API.post(`/api/posts/${id}/publish`));
-    toast(r.ok ? 'Published' : `Did not publish: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
-    UI.loadView();
+
+  publishNow(id) {
+    const p = findPost(id);
+    const a = account();
+    const slot = p?.local_time ? `${p.local_day} at ${p.local_time}` : '';
+    confirmAct({
+      title: 'Publish this one now?',
+      lead: p?.title || '',
+      what: [
+        `It goes to @${a?.handle || 'this account'} immediately`
+          + (slot ? `, ahead of its slot of ${slot}.` : '.'),
+        'It counts against the 3-hour and 24-hour pacing limits, which may delay the next post.',
+        'An Instagram post cannot be withdrawn from here; you would have to delete it in the app.',
+        S.overview?.dry_run ? 'The mode is Rehearse, so this will be refused until you go Live.' : '',
+      ],
+      confirmLabel: 'Publish now',
+      danger: true,
+      onConfirm: async () => {
+        toast('Publishing…');
+        const r = await act(() => API.post(`/api/posts/${id}/publish`));
+        toast(r.ok ? 'Published' : `Did not publish: ${r.error || r.status}`, r.ok ? 'ok' : 'err');
+        await loadCore(); await UI.loadView();
+      },
+    });
   },
+
   async rerender(id) {
-    toast('Starting studio render in background…');
+    toast('Rendering in the background…');
     const r = await act(() => API.post(`/api/posts/${id}/render?background=1`));
-    toast(r.async ? 'Rendering in studio — view updates automatically'
-      : (r.ok ? 'Rendered' : `Render failed: ${r.error}`), r.ok ? 'ok' : 'err');
+    toast(r.async ? 'Rendering — this page will update as it finishes'
+      : (r.ok ? 'Rendered' : `Render failed: ${r.error}`), r.ok === false ? 'err' : 'ok');
     await loadCore();
     UI.loadView();
   },
@@ -1854,9 +2350,11 @@ const UI = {
 
   async optimizeTimes() {
     if (!S.accountId) return;
-    toast('Aligning scheduled posts onto peak attention windows…');
+    toast('Moving queued posts onto the better hours…');
     const r = await act(() => API.post(`/api/accounts/${S.accountId}/brain/optimize-times`, {}));
-    toast(`Brain aligned ${r.rebalanced || 0} slot(s) onto optimal times`);
+    const n = r.rebalanced || 0;
+    toast(n ? `Moved ${n} post${n === 1 ? '' : 's'} onto a stronger hour`
+            : 'Everything queued is already on a good hour');
     await loadCore();
     await UI.loadView();
   },
@@ -1942,13 +2440,17 @@ const UI = {
     if (p.status === 'failed' && publishUncertain) {
       actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.retryUncertain(${p.id})">Retry only if absent on Instagram</button>`;
     } else if (p.status === 'planned' || p.status === 'failed') {
-      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.rerender(${p.id})">Render MP4 now</button>` + actionBtns;
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.rerender(${p.id})">Render it now</button>
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.reschedule(${p.id})">Reschedule</button>` + actionBtns;
     } else if (p.status === 'awaiting_approval') {
-      const approveLabel = p.review_note ? 'I checked the source — approve' : 'Approve';
-      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.approve(${p.id}, ${!!p.review_note})">${approveLabel}</button>` + actionBtns;
+      const approveLabel = p.review_note ? 'I have read the source — approve' : 'Approve';
+      actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.approve(${p.id}, ${!!p.review_note})">${approveLabel}</button>
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.reschedule(${p.id})">Reschedule</button>
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.reject(${p.id})">Drop it</button>` + actionBtns;
     } else if (p.status === 'ready' || p.status === 'approved') {
       actionBtns = `<button type="button" class="btn primary sm" onclick="UI.closeModal();UI.publishNow(${p.id})">Publish now</button>
-        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.rerender(${p.id})">Re-render</button>` + actionBtns;
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.reschedule(${p.id})">Reschedule</button>
+        <button type="button" class="btn ghost sm" onclick="UI.closeModal();UI.rerender(${p.id})">Regenerate</button>` + actionBtns;
     }
 
     rawModal(`<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:16px">
@@ -2160,37 +2662,300 @@ const UI = {
     UI.loadView();
   },
 
-  async togglePause() {
-    const on = !!(S.overview && S.overview.paused);
-    if (on) {
-      await act(() => API.post('/api/flags', { paused: false }), 'Resumed');
-    } else {
-      if (!confirm('Pause publishing, replies and ad changes? Planning and rendering can continue.')) return;
-      await act(() => API.post('/api/flags', { paused: true }),
-        'Sending paused — planning can continue');
+  /* ── the switches that decide whether anything reaches Instagram ──────
+   * Each one says, before it fires, what it is about to do. These are the
+   * controls the owner was missing, and an unlabelled toggle on a system that
+   * publishes by itself is worse than no toggle at all. */
+
+  togglePause() {
+    const paused = !!S.overview?.paused;
+    const o = S.overview;
+    if (paused) {
+      return confirmAct({
+        title: 'Resume sending?',
+        lead: 'Outward actions start again on whatever mode is currently set.',
+        what: [
+          o?.dry_run
+            ? 'The mode is Rehearse, so nothing will actually reach Instagram until you set it to Live.'
+            : (o?.autopilot
+              ? 'The mode is Live with approvals off, so posts that are due will publish without asking.'
+              : 'The mode is Live with approvals on, so posts wait for you one at a time.'),
+          'Any post whose slot passed while stopped is overdue and may go out at once.',
+          'Comment and DM auto-replies start sending again.',
+        ],
+        confirmLabel: 'Resume sending',
+        onConfirm: async () => {
+          await act(() => API.post('/api/flags', { paused: false }), 'Sending resumed');
+          await loadCore(); await UI.loadView();
+        },
+      });
     }
-    await loadCore();
-    render();
+    confirmAct({
+      title: 'Stop everything now?',
+      lead: 'The master stop. It is checked at the moment of each outward action, so it takes effect immediately rather than at the end of some cycle.',
+      what: [
+        'No posts publish, including any that are due this minute.',
+        'No DMs and no comment replies go out.',
+        'Ad budgets stop being changed.',
+        'Writing, rendering and scheduling carry on, so the queue is still full when you resume.',
+      ],
+      confirmLabel: 'Stop everything',
+      danger: true,
+      onConfirm: async () => {
+        await act(() => API.post('/api/flags', { paused: true, reason: 'stopped from the dashboard' }),
+          'Stopped \u2014 nothing is being sent');
+        await loadCore(); await UI.loadView();
+      },
+    });
   },
 
-  async setLive(pause) {
-    const goingLive = !pause;
-    const msg = goingLive
-      ? 'Start automatic publishing for all active accounts? Posts and approved replies can reach Instagram. Posts flagged for a source review will stay held.'
-      : 'Pause publishing? Cadence keeps planning and rendering, but nothing will be sent.';
-    if (!confirm(msg)) return;
-    await act(() => API.post('/api/flags', goingLive
-      ? { dry_run: false, autopilot: true }
-      : { dry_run: true }),
-    goingLive ? 'Automatic publishing started' : 'Preview mode — nothing will be sent');
-    await loadCore();
-    render();
+  setMode(goLive) {
+    const o = S.overview;
+    if (!o || goLive === !o.dry_run) return;
+    if (!goLive) {
+      return confirmAct({
+        title: 'Go back to rehearsing?',
+        lead: 'Cadence keeps writing, rendering and scheduling, but stops talking to Instagram.',
+        what: [
+          'Nothing publishes, including posts you have already approved.',
+          'Comment and DM auto-replies stop going out.',
+          'Reels fall back to local royalty-free audio instead of Instagram\u2019s catalogue.',
+          'Everything already published stays published \u2014 this is not an undo.',
+        ],
+        confirmLabel: 'Rehearse only',
+        onConfirm: async () => {
+          await act(() => API.post('/api/flags', { dry_run: true }),
+            'Rehearsing \u2014 nothing will be sent');
+          await loadCore(); await UI.loadView();
+        },
+      });
+    }
+    const a = account();
+    confirmAct({
+      title: 'Publish to Instagram for real?',
+      lead: `Posts will go to @${a?.handle || 'this account'}.`,
+      what: [
+        'Posts in the queue become eligible to publish to the live account.',
+        o.autopilot
+          ? 'Approvals are off, so finished posts will go out on their own schedule with no further prompt.'
+          : 'Approvals are on, so each post still waits for you before it goes out.',
+        'Approved comment and DM replies start sending to real people.',
+        'Posts flagged for a source check stay held either way.',
+        'An Instagram post cannot be withdrawn from here; you would have to delete it in the app.',
+      ],
+      confirmLabel: 'Go live',
+      danger: true,
+      onConfirm: async () => {
+        await act(() => API.post('/api/flags', { dry_run: false }), 'Live \u2014 posts can now publish');
+        await loadCore(); await UI.loadView();
+      },
+    });
   },
 
-  async enableAutopilot() {
-    if (!confirm('Enable automatic publishing for all active accounts? Safe posts already in the queue will publish on schedule; posts flagged for source review will stay held.')) return;
-    await act(() => API.post('/api/flags', { autopilot: true }), 'Autopilot enabled');
-    await loadCore();
+  setAutopilot(on) {
+    const o = S.overview;
+    if (!o || on === !!o.autopilot) return;
+    if (on) {
+      const counts = S.studio?.pipeline?.counts || {};
+      const waiting = (counts.awaiting_approval || 0) + (counts.ready || 0);
+      return confirmAct({
+        title: 'Let Cadence publish without asking?',
+        what: [
+          waiting
+            ? `${waiting} post${waiting === 1 ? '' : 's'} already finished and unflagged will be approved right now.`
+            : 'Finished posts will be approved as soon as they render.',
+          'From then on, posts publish in their scheduled slots with no prompt.',
+          'Posts that trip a health-claim or brand-wording check still wait for you \u2014 this does not wave those through.',
+          o.dry_run
+            ? 'The mode is Rehearse, so none of this reaches Instagram yet.'
+            : 'These go to the live Instagram account.',
+        ],
+        confirmLabel: 'Publish on its own',
+        danger: !o.dry_run,
+        onConfirm: async () => {
+          await act(() => API.post('/api/flags', { autopilot: true }), 'Publishing on its own');
+          await loadCore(); await UI.loadView();
+        },
+      });
+    }
+    confirmAct({
+      title: 'Turn off automatic publishing?',
+      what: [
+        'Nothing publishes until you approve it, one post at a time.',
+        'Posts keep being written, rendered and scheduled; they just wait for you.',
+        'Any per-account override is cleared too, so nothing can keep publishing behind this switch.',
+        'If you stop checking in, the queue fills to its buffer and planning pauses by itself.',
+      ],
+      confirmLabel: 'I will approve each one',
+      onConfirm: async () => {
+        await act(() => API.post('/api/flags', { autopilot: false }), 'Approvals are back on');
+        await loadCore(); await UI.loadView();
+      },
+    });
+  },
+
+  /* Pace. Dragging only previews; nothing is written until you save, because
+     the slider is easy to brush past on a phone. */
+  pacePreview(value) {
+    S.paceDraft = Math.max(1, Math.min(15, parseInt(value, 10) || 1));
+    const read = $('#pace-read');
+    if (read) read.textContent = S.paceDraft;
+    const btn = read?.closest('.ctl-act')?.querySelector('.btn');
+    if (btn) {
+      const current = Math.max(1, Math.round(Number(account()?.posts_per_day) || 10));
+      btn.disabled = S.paceDraft === current;
+      btn.classList.toggle('primary', S.paceDraft !== current);
+    }
+  },
+
+  async savePace() {
+    const want = S.paceDraft;
+    if (!S.accountId || want === null) return;
+    await act(() => API.patch(`/api/accounts/${S.accountId}`, { posts_per_day: want }),
+      `Pace set to ${want} a day`);
+    S.paceDraft = null;
+    await loadCore(); await UI.loadView();
+  },
+
+  /* Media brightness sweep. Long-running, so it polls and shows progress
+     rather than returning a bare ok and leaving you guessing. */
+  async checkDark() {
+    S.rerender = await act(() => API.post('/api/system/rerender', { check: true }));
+    toast('Measuring what is already rendered\u2026');
+    render();
+    UI.pollRerender();
+  },
+
+  rerenderDark() {
+    confirmAct({
+      title: 'Re-render anything too dark to read?',
+      lead: 'Every rendered post is measured; the queued ones below the readable floor are made again.',
+      what: [
+        'The media file of each one is replaced. Captions, schedules and approvals are untouched.',
+        'Posts that have already published are measured but never remade, so Instagram is not touched.',
+        'It renders one at a time and can take several minutes on this server; other rendering will be slower meanwhile.',
+        'A post that was approved goes back to waiting, because its media has changed.',
+      ],
+      confirmLabel: 'Re-render them',
+      onConfirm: async () => {
+        S.rerender = await act(() => API.post('/api/system/rerender', { limit: 40 }));
+        toast('Started \u2014 this page will keep you posted');
+        render();
+        UI.pollRerender();
+      },
+    });
+  },
+
+  async pollRerender() {
+    clearTimeout(UI._rrTimer);
+    const tick = async () => {
+      try { S.rerender = await API.get('/api/system/rerender'); }
+      catch { return; }
+      if (S.view === 'control') render();
+      if (S.rerender.running) { UI._rrTimer = setTimeout(tick, 2500); return; }
+      toast(S.rerender.message || 'Finished', S.rerender.phase === 'error' ? 'err' : 'ok');
+      await loadCore();
+      if (S.view === 'control') render();
+    };
+    UI._rrTimer = setTimeout(tick, 1200);
+  },
+
+  /* Approve the batch, never the flagged ones. The server enforces that too;
+     this just says so before you press it. */
+  approveAll() {
+    const held = (S.posts || []).filter((p) => p.status === 'awaiting_approval');
+    const safe = held.filter((p) => !p.review_note
+      && !String(p.error || '').startsWith('PUBLISH_UNCERTAIN:'));
+    const flagged = held.length - safe.length;
+    if (!safe.length) { toast('Nothing to approve without a source check first.', 'warn'); return; }
+    confirmAct({
+      title: `Approve ${safe.length} post${safe.length === 1 ? '' : 's'}?`,
+      what: [
+        `${safe.length} post${safe.length === 1 ? ' raised' : 's raised'} no source-check flag and will be approved.`,
+        flagged
+          ? `${flagged} flagged for a source check ${flagged === 1 ? 'is' : 'are'} left alone \u2014 you still have to read ${flagged === 1 ? 'it' : 'them'}.`
+          : 'Nothing is flagged for a source check.',
+        S.overview?.dry_run
+          ? 'The mode is Rehearse, so none of them reach Instagram.'
+          : 'They will publish in their scheduled slots on the live account.',
+      ],
+      confirmLabel: `Approve ${safe.length}`,
+      onConfirm: async () => {
+        const r = await act(() => API.post(`/api/accounts/${S.accountId}/posts/approve-all`));
+        toast(`Approved ${r.approved}`
+          + (r.held_for_review ? ` \u2014 ${r.held_for_review} still held for a source check` : ''));
+        await loadCore(); await UI.loadView();
+      },
+    });
+  },
+
+  reject(id) {
+    const p = findPost(id);
+    confirmAct({
+      title: 'Drop this post?',
+      lead: p?.title || '',
+      what: [
+        'It is marked skipped and will never publish.',
+        'It leaves the queue, which frees a slot in the rolling buffer for a new post.',
+        'Its rendered media stays on disk until housekeeping sweeps it.',
+      ],
+      confirmLabel: 'Drop it',
+      onConfirm: async () => {
+        await act(() => API.post(`/api/posts/${id}/skip`), 'Dropped');
+        await loadCore(); await UI.loadView();
+      },
+    });
+  },
+
+  /* Reschedule. A real time field, not a text box you have to format by hand,
+     plus the nudges that cover most of what you actually want. */
+  reschedule(id) {
+    const p = findPost(id);
+    if (!p) return;
+    const a = account();
+    const base = p.scheduled_at ? new Date(p.scheduled_at * 1000) : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const asInput = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+      + `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const best = (S.studio?.brain?.best_windows || [])[0];
+    modal('Reschedule',
+      `Times are in this browser\u2019s clock.${a?.timezone
+        ? ` The account\u2019s own timezone is ${esc(a.timezone)}, which is what the posting windows are measured in.`
+        : ''}`,
+      `<label class="f"><span>Publish at</span>
+         <input type="datetime-local" name="when" id="retime-at" value="${asInput(base)}" required>
+       </label>
+       <div style="display:flex;gap:7px;flex-wrap:wrap;margin:-4px 0 14px">
+         <button type="button" class="btn ghost sm" onclick="UI.retimeNudge(1)">In an hour</button>
+         <button type="button" class="btn ghost sm" onclick="UI.retimeNudge(4)">In four hours</button>
+         <button type="button" class="btn ghost sm" onclick="UI.retimeNudge(24)">Tomorrow, same time</button>
+       </div>
+       ${best ? `<div class="hint">This account\u2019s strongest window is ${esc(best.label)}
+         (${best.pct}% attention, ${esc(best.window)}). Rebalance times in Controls moves
+         everything queued onto hours like that one in a single pass.</div>` : ''}`,
+      async (d) => {
+        const ts = Date.parse(String(d.when).replace(' ', 'T'));
+        if (Number.isNaN(ts)) throw new Error('That is not a time I can read.');
+        await API.patch(`/api/posts/${id}`, { scheduled_at: Math.floor(ts / 1000) });
+        toast(`Moved to ${new Date(ts).toLocaleString()}`);
+        await loadCore(); await UI.loadView();
+      }, 'Move it');
+  },
+
+  retimeNudge(hours) {
+    const input = $('#retime-at');
+    if (!input) return;
+    const pad = (n) => String(n).padStart(2, '0');
+    const d = new Date(Date.now() + hours * 3600 * 1000);
+    input.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+      + `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  },
+
+  setTheme(name) {
+    document.documentElement.dataset.theme = name;
+    try { localStorage.setItem('cadence.theme', name); } catch { /* private mode */ }
+    const meta = document.querySelector('meta[name=theme-color]');
+    if (meta) meta.content = name === 'paper' ? '#F5F1E8' : '#14110D';
     render();
   },
 
@@ -2334,12 +3099,25 @@ const UI = {
     await loadCore(); render();
   },
 
-  async delAccount() {
+  delAccount() {
     const a = account();
-    if (!confirm(`Delete @${a.handle} and everything belonging to it? This cannot be undone.`)) return;
-    await act(() => API.del(`/api/accounts/${a.id}`), 'Deleted');
-    S.accountId = null;
-    await loadCore(); UI.go('overview');
+    if (!a) return;
+    confirmAct({
+      title: `Delete @${a.handle}?`,
+      what: [
+        'The account, its saved Instagram credentials, its content library and everything the model has learned are removed.',
+        'Every post belonging to it goes too, queued and published alike.',
+        'Posts already on Instagram stay on Instagram; only the records here are deleted.',
+        'This cannot be undone from the dashboard — only from a database backup.',
+      ],
+      confirmLabel: `Delete @${a.handle}`,
+      danger: true,
+      onConfirm: async () => {
+        await act(() => API.del(`/api/accounts/${a.id}`), 'Deleted');
+        S.accountId = null;
+        await loadCore(); UI.go('overview');
+      },
+    });
   },
 
   /* sources, links, rules */
@@ -2379,9 +3157,20 @@ const UI = {
       }, 'Create link');
   },
 
-  async delLink(id) {
-    if (!confirm('Delete this link? Anyone who has it will get a 404.')) return;
-    await act(() => API.del(`/api/links/${id}`), 'Deleted'); UI.loadView();
+  delLink(id) {
+    confirmAct({
+      title: 'Delete this link?',
+      what: [
+        'Anyone who already has the short link — in a caption, a DM or a bio — will get a 404.',
+        'Clicks and sales already recorded against it are kept.',
+      ],
+      confirmLabel: 'Delete it',
+      danger: true,
+      onConfirm: async () => {
+        await act(() => API.del(`/api/links/${id}`), 'Deleted');
+        await UI.loadView();
+      },
+    });
   },
 
   addRule() {
@@ -2428,6 +3217,8 @@ function isUserBusy() {
 
 function render() {
   renderRail();
+  renderStatusbar();
+  renderTabbar();
   renderHeader();
   const view = $('#view');
   const top = view.scrollTop;
@@ -2464,7 +3255,7 @@ async function loadCore() {
     // unsaved edits, so only the sidebar chrome refreshes here.
     if (S.view === 'settings') { renderRail(); return; }
 
-    if (S.view === 'overview' || S.view === 'brain' || S.view === 'queue' || S.view === 'analytics') await UI.loadView();
+    if (['overview', 'brain', 'queue', 'analytics'].includes(S.view)) await UI.loadView();
     else render();
   }, 30000);
 })();

@@ -1727,6 +1727,222 @@ def api_mongo_sync(force: bool = True, _: bool = Auth) -> Any:
     return mongo_sync.push_snapshot(reason="manual", force=force)
 
 
+# ── maintenance the owner can trigger ───────────────────────────────────────────────────
+# Two operations that previously existed only as CLI commands, which meant the
+# one person who actually looks at this dashboard could see a problem and do
+# nothing about it. Both report progress rather than returning a bare ok,
+# because both take minutes and a button with no feedback reads as broken.
+
+# Deliberately lower than the renderer's exposure floor, and matching
+# `python run.py rerender`: the lift is gamma-clamped, so the darkest sources
+# come up short of the floor on purpose — better dim than chalky. Detecting at
+# the floor would re-list posts that are already as bright as they will ever
+# get and re-render them on every run forever. 55 is where a frame stops being
+# readable at arm's length outdoors.
+DARK_OPENER_LUMA = 55.0
+
+# Only posts still in the queue may be re-rendered. `render_post` sets a post
+# to 'rendering' before it starts and to 'ready'/'approved' when it finishes,
+# and that final write only checks the status is still 'planned' or
+# 'rendering' — so handing it an already-published post walks that post back
+# into the publish queue and Instagram gets a second copy. The CLI sweep has
+# the same shape and gets away with it because a person chooses each run; a
+# button on a dashboard does not get that excuse.
+# 'failed' is included: a post that failed to render or publish never reached
+# Instagram, so remaking it is the repair, not a duplicate. The one exception
+# is PUBLISH_UNCERTAIN, where we genuinely do not know, and that is excluded
+# by name below. 'published' and 'publishing' are never in this list.
+_RERENDERABLE = ("planned", "rendering", "ready", "awaiting_approval",
+                 "approved", "failed")
+
+_RERENDER: dict[str, Any] = {
+    "running": False, "phase": "idle", "scanned": 0, "total": 0, "dark": 0,
+    "locked": 0, "rerendered": 0, "lifted": 0, "failed": 0, "unreadable": 0,
+    "check_only": False, "message": "", "started_at": 0, "finished_at": 0,
+}
+_RERENDER_GUARD = threading.Lock()
+
+
+def _opener_luma(media_first: str) -> float | None:
+    """Mean luminance of the first thing a viewer sees, or None if unreadable."""
+    import io
+    import os
+    import subprocess
+
+    if not media_first or not os.path.exists(media_first):
+        return None
+    try:
+        from PIL import Image, ImageStat
+
+        if media_first.lower().endswith(".mp4"):
+            probe = subprocess.run(
+                [settings().ffmpeg_bin, "-v", "error", "-ss", "0.04", "-i", media_first,
+                 "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                capture_output=True, timeout=90,
+            )
+            if not probe.stdout:
+                return None
+            img = Image.open(io.BytesIO(probe.stdout))
+        else:
+            img = Image.open(media_first)
+        return round(ImageStat.Stat(img.convert("L")).mean[0], 1)
+    except Exception:
+        return None
+
+
+def _rerender_worker(limit: int, check_only: bool) -> None:
+    try:
+        # Everything already rendered is measured, so the check tells the truth
+        # about the whole library; only queue-stage posts are remade.
+        rows = q(
+            """SELECT id, status, error, media_json FROM posts
+                WHERE media_json IS NOT NULL AND media_json NOT IN ('', '[]')
+                ORDER BY id DESC"""
+        )
+        _RERENDER.update(phase="scanning", total=len(rows))
+        stale: list[tuple[int, float]] = []
+        locked = 0
+        for row in rows:
+            media = jload(row["media_json"], [])
+            luma = _opener_luma(media[0] if media else "")
+            _RERENDER["scanned"] += 1
+            if luma is None:
+                _RERENDER["unreadable"] += 1
+                continue
+            if luma >= DARK_OPENER_LUMA:
+                continue
+            safe = (
+                str(row["status"]) in _RERENDERABLE
+                and not str(row["error"] or "").startswith("PUBLISH_UNCERTAIN:")
+            )
+            if safe:
+                stale.append((int(row["id"]), luma))
+                _RERENDER["dark"] = len(stale)
+            else:
+                locked += 1
+                _RERENDER["locked"] = locked
+
+        tail = (f" {locked} more open too dark but have already published or are "
+                f"mid-flight, so they are left alone." if locked else "")
+        if not stale:
+            _RERENDER.update(
+                phase="done",
+                message=(f"Nothing in the queue opens too dark to read "
+                         f"({len(rows)} rendered post(s) measured).{tail}"),
+            )
+            return
+        if check_only:
+            _RERENDER.update(
+                phase="done",
+                message=(f"{len(stale)} queued post(s) of {len(rows)} rendered open below "
+                         f"the readable floor.{tail} Nothing was changed — this was a check."),
+            )
+            return
+
+        if limit > 0:
+            stale = stale[:limit]
+        _RERENDER.update(phase="rendering", dark=len(stale))
+        for pid, before in stale:
+            try:
+                render_post(pid)
+            except Exception as exc:
+                _RERENDER["failed"] += 1
+                log_event(f"re-render of post {pid} failed: {exc}",
+                          level="warn", scope="render")
+                continue
+            _RERENDER["rerendered"] += 1
+            row = q1("SELECT media_json FROM posts WHERE id=?", (pid,))
+            media = jload(row["media_json"], []) if row else []
+            after = _opener_luma(media[0] if media else "")
+            if after is not None and after > before + 1:
+                _RERENDER["lifted"] += 1
+        _RERENDER.update(
+            phase="done",
+            message=(f"Re-rendered {_RERENDER['rerendered']} queued post(s); "
+                     f"{_RERENDER['lifted']} came out brighter, "
+                     f"{_RERENDER['failed']} failed.{tail}"),
+        )
+        log_event(_RERENDER["message"], scope="render")
+    except Exception as exc:
+        _RERENDER.update(phase="error", message=str(exc)[:300])
+        log_event(f"media brightness sweep failed: {exc}", level="error", scope="render")
+    finally:
+        _RERENDER.update(running=False, finished_at=now())
+
+
+@app.get("/api/system/rerender")
+def api_rerender_state(_: bool = Auth) -> Any:
+    """Progress of the media brightness sweep, for the dashboard to poll."""
+    return dict(_RERENDER)
+
+
+@app.post("/api/system/rerender")
+def api_rerender(payload: dict = Body(default={}), _: bool = Auth) -> Any:
+    """Find media whose opening frame is too dark to read, and remake it.
+
+    `check` measures and reports without changing anything, so the owner can
+    see how bad it is before committing the box to a long render run.
+
+    Only posts still in the queue are remade; see _RERENDERABLE for why.
+    """
+    body = payload or {}
+    check_only = bool(body.get("check"))
+    limit = max(0, min(200, int(body.get("limit") or 0)))
+    with _RERENDER_GUARD:
+        if _RERENDER["running"]:
+            raise HTTPException(409, "A media check is already running. Wait for it to finish.")
+        _RERENDER.update(
+            running=True, phase="starting", scanned=0, total=0, dark=0, locked=0,
+            rerendered=0, lifted=0, failed=0, unreadable=0, check_only=check_only,
+            message="", started_at=now(), finished_at=0,
+        )
+    try:
+        threading.Thread(
+            target=_rerender_worker, args=(limit, check_only),
+            daemon=True, name="cadence-rerender",
+        ).start()
+    except Exception as exc:
+        _RERENDER.update(running=False, phase="error", message=str(exc)[:200])
+        raise HTTPException(503, "The server could not start a worker for this right now.") from exc
+    return {"ok": True, **_RERENDER}
+
+
+@app.post("/api/accounts/{account_id}/posts/approve-all")
+def api_approve_all(account_id: int, _: bool = Auth) -> Any:
+    """Approve every waiting post that raised no source-check flag.
+
+    Posts carrying a review_note are left alone on purpose. Those are exactly
+    the ones a person has to read, and a bulk button must never become a way
+    to wave a health claim through without looking at it.
+    """
+    if not q1("SELECT 1 FROM accounts WHERE id=?", (account_id,)):
+        raise HTTPException(404, "no such account")
+    held = q1(
+        """SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='awaiting_approval'
+             AND COALESCE(review_note,'')!=''""",
+        (account_id,),
+    )
+    with tx() as conn:
+        approved = conn.execute(
+            """UPDATE posts SET status='approved', error=''
+                 WHERE account_id=? AND status='awaiting_approval'
+                   AND COALESCE(review_note,'')=''
+                   AND NOT (COALESCE(error,'') GLOB 'PUBLISH_UNCERTAIN:*')""",
+            (account_id,),
+        ).rowcount
+    if approved:
+        from .. import mongo_sync
+
+        mongo_sync.push_async("post_approve_all")
+        log_event(f"{approved} post(s) approved together from the dashboard",
+                  scope="review", account_id=account_id)
+    return {
+        "ok": True,
+        "approved": int(approved),
+        "held_for_review": int(held["n"]) if held else 0,
+    }
+
+
 # ── autonomous paid ads ─────────────────────────────────────────────────────
 @app.get("/api/accounts/{account_id}/ads")
 def api_ads_overview(account_id: int, _: bool = Auth) -> Any:

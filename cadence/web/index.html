@@ -1,12 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="ink">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#14110D">
 <title>Cadence</title>
-<link rel="stylesheet" href="/static/styles.css?v=studio9">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236FD8A8'/><path d='M9 20.5c2.2 0 2.2-9 4.4-9s2.2 9 4.4 9 2.2-9 4.4-9' stroke='%2306251A' stroke-width='2.6' fill='none' stroke-linecap='round'/></svg>">
+<script>
+  /* Theme before first paint. Reading it in app.js instead would flash the
+     wrong ground colour on every load, which on a phone in the dark is the
+     most noticeable thing about the whole dashboard. */
+  try {
+    var t = localStorage.getItem('cadence.theme');
+    if (t === 'paper' || t === 'ink') document.documentElement.dataset.theme = t;
+    if (t === 'paper') document.querySelector('meta[name=theme-color]').content = '#F5F1E8';
+  } catch (e) { /* private mode — the default theme stands */ }
+</script>
+<link rel="stylesheet" href="/static/styles.css?v=ink1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23E2A63E'/><path d='M8 21.5h3.4l2.1-11 2.6 11h3.2l2.7-7' stroke='%23241A06' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 </head>
 <body>
 
@@ -20,36 +30,38 @@
       </div>
     </div>
 
-    <nav class="nav" id="nav"></nav>
+    <nav class="nav" id="nav" aria-label="Sections"></nav>
 
     <div class="accounts">
-      <div class="hd">Accounts</div>
+      <div class="rail-label">Accounts</div>
       <div id="account-list"></div>
-      <button class="btn ghost sm" style="margin-top:8px" onclick="UI.newAccount()">
-        + Add account
+      <button class="btn ghost sm" style="margin-top:10px" onclick="UI.newAccount()">
+        Add account
       </button>
     </div>
 
-    <div class="rail-foot">
-      <div id="sys-pills" class="modes" style="flex-direction:column;align-items:stretch"></div>
-    </div>
+    <div class="rail-foot" id="rail-foot"></div>
   </aside>
 
   <main class="main">
-    <div class="topbar">
+    <div class="statusbar" id="statusbar"></div>
+
+    <header class="topbar">
       <div>
-        <h1 id="view-title">Overview</h1>
-        <div class="sub" id="view-sub"></div>
+        <h1 id="view-title">Home</h1>
+        <p class="sub" id="view-sub"></p>
       </div>
-      <div class="modes" id="view-actions"></div>
-    </div>
+      <div class="topbar-act" id="view-actions"></div>
+    </header>
+
     <nav class="subnav" id="view-subnav" aria-label="Section pages"></nav>
     <div id="view"></div>
   </main>
 </div>
 
-<div class="toast-wrap" id="toasts"></div>
+<nav class="tabbar" id="tabbar" aria-label="Sections"></nav>
+<div class="toast-wrap" id="toasts" role="status" aria-live="polite"></div>
 <div id="modal-root"></div>
 
-<script src="/static/app.js?v=studio9"></script></body>
+<script src="/static/app.js?v=ink1"></script></body>
 </html>

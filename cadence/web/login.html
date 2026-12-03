@@ -1,11 +1,17 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="ink">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14110D">
 <title>Cadence</title>
-<link rel="stylesheet" href="/static/styles.css">
+<script>
+  try {
+    var t = localStorage.getItem('cadence.theme');
+    if (t === 'paper' || t === 'ink') document.documentElement.dataset.theme = t;
+  } catch (e) { /* private mode — the default theme stands */ }
+</script>
+<link rel="stylesheet" href="/static/styles.css?v=ink1">
 </head>
 <body>
 <div class="login-wrap">
@@ -14,15 +20,16 @@
       <div class="mark">C</div>
       <div class="name">Cadence</div>
     </div>
+    <p class="tagline">Instagram growth, running on its own.</p>
     <div class="card">
       <form method="post" action="/login">
         <label class="f">
           <span>Dashboard password</span>
           <input type="password" name="password" autofocus autocomplete="current-password" required>
         </label>
-        <button class="btn primary" type="submit" style="width:100%">Sign in</button>
+        <button class="btn primary wide" type="submit">Sign in</button>
       </form>
-      <p class="hint" style="margin-top:14px">
+      <p class="hint" style="margin-top:16px">
         Set with <code class="mono">CADENCE_ADMIN_PASSWORD</code> in your .env file.
       </p>
     </div>
@@ -33,7 +40,7 @@
     const c = document.querySelector('.card');
     const b = document.createElement('div');
     b.className = 'banner danger';
-    b.style.margin = '0 0 14px';
+    b.style.margin = '0 0 16px';
     b.textContent = 'That password was not correct.';
     c.prepend(b);
   }
