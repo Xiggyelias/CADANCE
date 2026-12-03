@@ -919,7 +919,9 @@ def _safe_adapter(account: dict[str, Any]):
 
 
 def job_render(limit: int = 4) -> dict[str, Any]:
-    if not headroom_ok(need_mb=140):
+    has_sidecar = bool(settings().hyperframes_url.strip())
+    need_mb = 45 if has_sidecar else 120
+    if not headroom_ok(need_mb=need_mb):
         return {"rendered": 0, "deferred": True}
 
     rows = q(
@@ -932,7 +934,7 @@ def job_render(limit: int = 4) -> dict[str, Any]:
     )
     count = 0
     for row in rows:
-        if not headroom_ok(need_mb=140):
+        if not headroom_ok(need_mb=need_mb):
             break
         if render_post(int(row["id"])):
             count += 1

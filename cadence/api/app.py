@@ -463,6 +463,13 @@ def api_overview(_: bool = Auth) -> Any:
                 AND status IN ('planned','rendering','ready','awaiting_approval','approved')""",
             (aid,),
         )
+        # Same shape as engage.needs_attention: handled=0 with an intent set
+        # means the triage looked at it and deliberately left it for a person.
+        needs_reply = q1(
+            "SELECT COUNT(*) n FROM comments WHERE account_id=? AND handled=0 "
+            "AND intent != ''",
+            (aid,),
+        )
         pending = q1(
             "SELECT COUNT(*) n FROM posts WHERE account_id=? AND status='awaiting_approval'",
             (aid,),
@@ -532,6 +539,9 @@ def api_overview(_: bool = Auth) -> Any:
             "reach_28d": int(latest["reach_28d"]) if latest else 0,
             "profile_updated_at": int(latest["captured_at"] or 0) if latest else 0,
             "queued": int(queued["n"]) if queued else 0,
+            # Flagged comments had no counter anywhere, so a medical question waiting
+            # on a human sat in the Inbox with nothing to say it was there.
+            "needs_reply": int(needs_reply["n"]) if needs_reply else 0,
             "awaiting_approval": int(pending["n"]) if pending else 0,
             "published_7d": int(published_7d["n"]) if published_7d else 0,
             "published_today": effective_today,

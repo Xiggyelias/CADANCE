@@ -287,66 +287,144 @@ def resolve_visual_cues(
     }
 
 
-def _group_karaoke_phrases(word_events: list[dict[str, Any]], group_size: int = 4) -> list[dict[str, Any]]:
-    """Group WordBoundary timestamps into calm spoken subtitle phrases across beats.
+def _group_karaoke_phrases(
+    word_events: list[dict[str, Any]],
+    group_size: int = 2,
+    max_chars: int = 14,
+) -> list[dict[str, Any]]:
+    """Group WordBoundary timestamps into DgIS-YrAkxf style 1-3 word centered bursts.
 
-    Beat 0 displays the opening hook in 58px hero typography already, so skip only
-    Beat 0's initial phrase before its first pause (preventing top/bottom duplication
-    on Frame 0) while captioning every conversational bridge and Beat 1–3 point.
+    Covers every scene continuously from t=0.0 through the closing CTA, bridges
+    tiny inter-word silences so text never blinks blank between beats, and keeps
+    Phrase 0 punchy (>= 2 short words) so Frame 0 always reads cleanly.
     """
-    if not word_events:
+    cleaned = [w for w in (word_events or []) if str(w.get("text") or "").strip()]
+    if not cleaned:
         return []
+
     phrases: list[dict[str, Any]] = []
     cur: list[dict[str, Any]] = []
-    for w in word_events:
+    for w in cleaned:
+        tok = str(w.get("text") or "").strip()
         prev = cur[-1] if cur else None
-        gap = (float(w["start"]) - float(prev["end"])) if prev else 0.0
+        gap = (float(w.get("start") or 0.0) - float(prev.get("end") or 0.0)) if prev else 0.0
         same_scene = (w.get("scene") == prev.get("scene")) if prev else True
-        if cur and (len(cur) >= group_size or not same_scene or gap > 0.20):
+        cur_txt = " ".join(str(x.get("text") or "").strip() for x in cur)
+        cand_len = (len(cur_txt) + 1 + len(tok)) if cur else len(tok)
+
+        # Keep opening Frame 0 readable: never isolate a 1-word starter <= 5 chars
+        force_pair_first = (not phrases and len(cur) == 1 and len(cur_txt) <= 5 and gap < 0.45)
+
+        if cur and not force_pair_first and (
+            not same_scene
+            or gap > 0.24
+            or (len(cur) >= group_size and not (len(cur) < 3 and cand_len <= 12))
+            or cand_len > max_chars
+            or str(prev.get("text") or "").strip().endswith((".", "!", "?"))
+        ):
             phrases.append({
-                "start": float(cur[0]["start"]),
-                "end": float(cur[-1]["end"]) + 0.14,
-                "scene": int(cur[0].get("scene") or 0),
-                "words": [{"t": str(x["text"]), "s": float(x["start"]), "e": float(x["end"])} for x in cur],
+                "start": float(cur[0].get("start") or 0.0),
+                "end": float(cur[-1].get("end") or 0.0) + 0.12,
+                "words": [{"t": str(x["text"]).strip(), "s": float(x["start"]), "e": float(x["end"])} for x in cur],
             })
             cur = []
         cur.append(w)
+
     if cur:
         phrases.append({
-            "start": float(cur[0]["start"]),
-            "end": float(cur[-1]["end"]) + 0.20,
-            "scene": int(cur[0].get("scene") or 0),
-            "words": [{"t": str(x["text"]), "s": float(x["start"]), "e": float(x["end"])} for x in cur],
+            "start": float(cur[0].get("start") or 0.0),
+            "end": float(cur[-1].get("end") or 0.0) + 0.35,
+            "words": [{"t": str(x["text"]).strip(), "s": float(x["start"]), "e": float(x["end"])} for x in cur],
         })
-    # Drop the single first phrase on Beat 0 if Scene 0 has a visible hero headline echo,
-    # and suppress Beat 3 phrases so captions stay off the Book + CTA scene.
-    filtered: list[dict[str, Any]] = []
-    for i, p in enumerate(phrases):
-        sc_idx = int(p.get("scene") or 0)
-        if i == 0 and len(phrases) > 1 and sc_idx == 0:
-            continue
-        if sc_idx >= 3:
-            continue
-        p.pop("scene", None)
-        filtered.append(p)
-    return filtered
+
+    if not phrases:
+        return []
+
+    # Anchor Frame 0 cleanly and bridge sub-0.65s inter-burst gaps to eliminate flicker
+    phrases[0]["start"] = 0.0
+    for idx in range(len(phrases) - 1):
+        nxt_s = float(phrases[idx + 1]["start"])
+        cur_e = float(phrases[idx]["end"])
+        if nxt_s > cur_e and (nxt_s - cur_e) <= 0.65:
+            phrases[idx]["end"] = round(nxt_s, 3)
+        elif phrases[idx]["end"] > nxt_s:
+            phrases[idx]["end"] = round(nxt_s, 3)
+    return phrases
 
 
-# ── Unified Word-Synced Storytelling Engine ──────────────────────────────────
+def _fallback_phrases_from_slides(
+    slides: list[dict[str, Any]],
+    durs: list[float],
+) -> list[dict[str, Any]]:
+    """Synthesize evenly timed 1-2 word editorial bursts when no TTS timing is supplied."""
+    phrases: list[dict[str, Any]] = []
+    cursor = 0.0
+    for idx, (s, dur) in enumerate(zip(slides, durs)):
+        kind = str(s.get("type") or "").lower()
+        kw = str(s.get("keyword") or "").strip().upper()
+        raw = str(s.get("text") or "").strip()
+        if kind == "cta" and kw:
+            raw = f"Comment {kw} for the guide."
+        tokens = [t for t in raw.split() if t]
+        if not tokens:
+            cursor += dur
+            continue
+
+        chunks: list[list[str]] = []
+        cur: list[str] = []
+        for tok in tokens:
+            cur_s = " ".join(cur)
+            if cur and (len(cur) >= 2 or len(cur_s) + 1 + len(tok) > 14):
+                chunks.append(cur)
+                cur = []
+            cur.append(tok)
+        if cur:
+            chunks.append(cur)
+
+        step_s = max(0.28, dur / max(1, len(chunks)))
+        for ci, chunk in enumerate(chunks):
+            st = round(cursor + ci * step_s, 3)
+            en = round(cursor + (ci + 1) * step_s, 3)
+            phrases.append({
+                "start": st,
+                "end": en,
+                "words": [{"t": wd, "s": st, "e": en} for wd in chunk],
+            })
+        cursor += dur
+    if phrases:
+        phrases[0]["start"] = 0.0
+        phrases[-1]["end"] = round(max(float(phrases[-1]["end"]), sum(durs) + 0.5), 3)
+    return phrases
+
+
+def _resolve_editorial_cuts(
+    total_s: float,
+    num_cuts: int = 8,
+    phrases: list[dict[str, Any]] | None = None,
+) -> list[float]:
+    """Return *num_cuts* brisk photo-cut timestamps aligned cleanly to phrase beats."""
+    cuts = [0.0]
+    if num_cuts <= 1:
+        return cuts
+    phrase_starts = [float(p.get("start") or 0.0) for p in (phrases or []) if p.get("start") is not None]
+    step = total_s / num_cuts
+    for i in range(1, num_cuts):
+        target = i * step
+        best = target
+        if phrase_starts:
+            near = min(phrase_starts, key=lambda ps: abs(ps - target))
+            if abs(near - target) <= step * 0.42 and near > cuts[-1] + 0.45 and near < total_s - 0.55:
+                best = near
+        cuts.append(round(best, 3))
+    return cuts
+
+
+# ── Unified DgIS-YrAkxf Editorial Multi-Cut Engine ───────────────────────────
 _TIMELINE_ENGINE_JS = r"""
 (function(){
   "use strict";
   function clamp01(v){ return v < 0 ? 0 : (v > 1 ? 1 : v); }
-  function easeOutExpo(x){ return x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp01(x)); }
-  function easeOutQuart(x){ return 1 - Math.pow(1 - clamp01(x), 4); }
-  function easeOutBack(x){
-    var c1 = 1.70158, c3 = c1 + 1, u = clamp01(x);
-    return 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
-  }
-  function easeInOutCubic(x){
-    var u = clamp01(x);
-    return u < 0.5 ? 4*u*u*u : 1 - Math.pow(-2*u+2, 3)/2;
-  }
+  function easeOutCubic(x){ return 1 - Math.pow(1 - clamp01(x), 3); }
   function seg(t, a, b){
     if (b <= a) return t >= a ? 1 : 0;
     return clamp01((t - a) / (b - a));
@@ -354,17 +432,21 @@ _TIMELINE_ENGINE_JS = r"""
 
   var stage = document.getElementById("stage");
   var family = stage.getAttribute("data-family") || "story_cinema";
-  var totalDur = parseFloat(stage.getAttribute("data-duration") || "20") || 20;
-  var cues = { s1: 5.7, tTurn: 8.9, s2: 12.2, tShift2: 14.0, s3: 18.2 };
+  var totalDur = parseFloat(stage.getAttribute("data-duration") || "15") || 15;
+  var cuts = [0];
   try {
-    var rawC = stage.getAttribute("data-cues");
-    if (rawC) cues = JSON.parse(rawC);
+    var rawM = stage.getAttribute("data-cuts");
+    if (rawM) cuts = JSON.parse(rawM);
   } catch(_) {}
+  if (!cuts.length) cuts = [0];
 
+  var bgLayers = [];
+  for (var bi = 0; bi < 12; bi++){
+    var el = document.getElementById("bg-cut-" + bi);
+    if (el) bgLayers.push(el);
+  }
   var scenes = Array.prototype.slice.call(document.querySelectorAll(".scene"));
-  var progBar = document.getElementById("story-bar-fill");
   var voDock = document.getElementById("vo-karaoke");
-  var grainLayer = document.getElementById("grain-tex");
 
   var phrases = [];
   var rawPhrases = document.getElementById("vo-phrases-data");
@@ -372,226 +454,95 @@ _TIMELINE_ENGINE_JS = r"""
     try { phrases = JSON.parse(rawPhrases.textContent || "[]"); } catch(_) { phrases = []; }
   }
 
+  var phaseOffset = (family === "kinetic_poster" || family === "data_pulse") ? 1 : 0;
+
+  function renderEditorialCuts(gt){
+    var n = bgLayers.length;
+    if (!n) return;
+    var activeIdx = 0;
+    for (var i = 0; i < cuts.length && i < n; i++){
+      if (gt >= cuts[i] - 0.01) activeIdx = i;
+    }
+
+    var XFADE = 0.07;
+    for (var k = 0; k < n; k++){
+      var layer = bgLayers[k];
+      var kStart = cuts[k] !== undefined ? cuts[k] : (k * (totalDur / n));
+      var kEnd = (k + 1 < cuts.length) ? cuts[k + 1] : totalDur;
+      var inWin = (gt >= kStart - 0.02) && (gt <= kEnd + XFADE);
+      if (!inWin && k !== activeIdx) {
+        layer.style.opacity = "0";
+        layer.style.zIndex = "1";
+        continue;
+      }
+
+      var alpha = 1;
+      if (k > 0) {
+        alpha = easeOutCubic(seg(gt, kStart, kStart + XFADE));
+      }
+      if (k < n - 1 && gt > kEnd) {
+        alpha = Math.min(alpha, 1 - easeOutCubic(seg(gt, kEnd, kEnd + XFADE)));
+      }
+
+      var p = seg(gt, kStart, Math.max(kStart + 0.4, kEnd));
+      var mode = (k + phaseOffset) % 4;
+      var scale = (mode % 2 === 0) ? (1.02 + 0.07 * p) : (1.09 - 0.06 * p);
+      var tx = (mode === 0) ? (-10 * p) : (mode === 1) ? (10 * p) : (mode === 2) ? (8 - 14 * p) : (-8 + 14 * p);
+      var ty = (mode % 2 === 0) ? (-8 * p) : (6 - 12 * p);
+
+      layer.style.opacity = clamp01(alpha).toFixed(4);
+      layer.style.zIndex = String(10 + k + (k === activeIdx ? 10 : 0));
+      layer.style.transform = "translate3d(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px,0) scale(" + scale.toFixed(4) + ")";
+    }
+  }
+
   function renderCaptions(gt){
-    if (!voDock || !phrases.length || gt >= cues.s3 - 0.08) {
+    if (!voDock || !phrases.length) {
       if (voDock) voDock.style.opacity = "0";
       return;
     }
     var active = null;
     for (var i = 0; i < phrases.length; i++){
-      if (gt >= phrases[i].start - 0.04 && gt <= phrases[i].end) {
+      if (gt >= phrases[i].start - 0.02 && gt <= phrases[i].end) {
         active = phrases[i];
         break;
       }
+    }
+    if (!active && gt >= phrases[phrases.length - 1].start) {
+      active = phrases[phrases.length - 1];
     }
     if (!active) {
       voDock.style.opacity = "0";
       return;
     }
-    voDock.style.opacity = "1";
-    var html = "";
+
     var ws = active.words || [];
+    var parts = [];
     for (var j = 0; j < ws.length; j++){
-      var wd = ws[j];
-      var wt = String(wd.t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;");
-      var cls = (gt >= wd.s && gt <= wd.e + 0.08) ? "kw on" : (gt > wd.e ? "kw done" : "kw");
-      html += '<span class="' + cls + '">' + wt + '</span> ';
+      var wd = String(ws[j].t || "").trim();
+      if (wd) parts.push(wd);
     }
-    voDock.innerHTML = html.trim();
-  }
+    var txt = parts.join(" ");
+    var maxLenWord = parts.reduce(function(m, w){ return Math.max(m, w.length); }, 0);
+    if (txt.length > 13 || maxLenWord >= 10) voDock.classList.add("vo-compact");
+    else voDock.classList.remove("vo-compact");
 
-  function setLayer(el, alpha, scale, tx, ty){
-    if (!el) return;
-    el.style.opacity = clamp01(alpha).toFixed(4);
-    el.style.transform = "translate3d(" + (tx || 0).toFixed(1) + "px," + (ty || 0).toFixed(1) + "px,0) scale(" + (scale || 1).toFixed(4) + ")";
-  }
-
-  function renderFullBleedMedia(gt){
-    var bg0a = document.getElementById("bg-cut-0a");
-    var bg0b = document.getElementById("bg-cut-0b");
-    var bg1  = document.getElementById("bg-cut-1");
-    var bg2  = document.getElementById("bg-cut-2");
-    var bg3  = document.getElementById("bg-cut-3");
-
-    var cut0b = easeOutExpo(seg(gt, cues.s1 - 0.05, cues.s1 + 0.11));
-    var cut1  = easeOutExpo(seg(gt, cues.tTurn - 0.05, cues.tTurn + 0.11));
-    var cut2  = easeOutExpo(seg(gt, cues.s2 - 0.05, cues.s2 + 0.11));
-    var cut3  = easeOutExpo(seg(gt, cues.s3 - 0.05, cues.s3 + 0.11));
-
-    var p0a = seg(gt, 0, cues.s1);
-    var p0b = seg(gt, cues.s1, cues.tTurn);
-    var p1  = seg(gt, cues.tTurn, cues.s2);
-    var p2  = seg(gt, cues.s2, cues.s3);
-    var p3  = seg(gt, cues.s3, totalDur);
-
-    setLayer(bg0a, 1 - cut0b, 1.02 + 0.12 * p0a, -cut0b * 34 - 14 * p0a, -10 * p0a);
-    setLayer(bg0b, cut0b * (1 - cut1), 1.11 - 0.08 * p0b, (1 - cut0b) * 34 - cut1 * 34 + 10 * p0b, 8 * (1 - p0b));
-    setLayer(bg1,  cut1 * (1 - cut2),  1.01 + 0.11 * p1, (1 - cut1) * 34 - cut2 * 34 - 12 * p1, -12 * p1);
-    setLayer(bg2,  cut2 * (1 - cut3),  1.10 - 0.07 * p2, (1 - cut2) * 34 - cut3 * 34 + 12 * p2, 8 * p2);
-    setLayer(bg3,  cut3,               1.03 + 0.08 * p3, (1 - cut3) * 34, -8 * p3);
-
-    // Bottle ink & pen oval draw timed straight to Scene 1A ("glossy dressing on top")
-    var lbl = document.getElementById("bottle-label-ink");
-    if (lbl) {
-      lbl.style.opacity = easeOutExpo(seg(gt, cues.s1 + 0.10, cues.s1 + 0.40)).toFixed(3);
-    }
-    var hi = document.getElementById("bl-hi");
-    if (hi) {
-      hi.style.transform = "scaleX(" + easeInOutCubic(seg(gt, cues.s1 + 0.65, cues.tTurn - 0.35)).toFixed(4) + ")";
-    }
-    var oval = document.getElementById("pen-oval");
-    if (oval) {
-      oval.style.strokeDashoffset = (520 * (1 - easeInOutCubic(seg(gt, cues.s1 + 0.25, cues.tTurn - 0.30)))).toFixed(1);
-    }
-  }
-
-  function renderSplitMedia(gt){
-    var splitTop = document.getElementById("split-top");
-    var splitBot = document.getElementById("split-bot");
-    var splitRule = document.getElementById("split-rule");
-    var spTop0a = document.getElementById("sp-top-0a");
-    var spTop2  = document.getElementById("sp-top-2");
-    var spTop3  = document.getElementById("sp-top-3");
-    var spBot0b = document.getElementById("sp-bot-0b");
-    var spBot1  = document.getElementById("sp-bot-1");
-
-    var pSplit = easeInOutCubic(seg(gt, cues.s1 - 0.14, cues.s1 + 0.24));
-    var pDesk  = easeInOutCubic(seg(gt, cues.tTurn - 0.12, cues.tTurn + 0.22));
-    var pFull  = easeInOutCubic(seg(gt, cues.s2 - 0.16, cues.s2 + 0.26));
-    var pClose = easeInOutCubic(seg(gt, cues.s3 - 0.16, cues.s3 + 0.26));
-
-    // Full-bleed edge-to-edge 1080x1920 transition: 100% hero -> 50/50 split at y=900 -> full shift
-    var splitAmt = pSplit * (1 - pFull);
-    var topH = 1920 - 1020 * splitAmt;
-    var botH = 1020 * splitAmt;
-    if (splitTop) splitTop.style.height = topH.toFixed(1) + "px";
-    if (splitBot) {
-      splitBot.style.height = botH.toFixed(1) + "px";
-      splitBot.style.opacity = splitAmt.toFixed(3);
-    }
-    if (splitRule) {
-      splitRule.style.top = (topH - 1).toFixed(1) + "px";
-      splitRule.style.opacity = splitAmt.toFixed(3);
-    }
-    if (spTop0a) spTop0a.style.transform = "scale(" + (1.02 + 0.06 * seg(gt, 0, cues.s2)).toFixed(4) + ")";
-    if (spTop2)  spTop2.style.opacity = clamp01(pFull * (1 - pClose)).toFixed(3);
-    if (spTop3)  spTop3.style.opacity = clamp01(pClose).toFixed(3);
-    if (spBot0b) spBot0b.style.opacity = clamp01(1 - pDesk).toFixed(3);
-    if (spBot1)  spBot1.style.opacity = clamp01(pDesk).toFixed(3);
-  }
-
-  function renderBeatDetail(sc, idx, gt, local, sDur){
-    var norm = clamp01(local / Math.max(1, sDur));
-    if (idx === 0) {
-      var ink = sc.querySelector("#jr-ink-path");
-      if (ink) ink.style.strokeDashoffset = (440 * (1 - easeInOutCubic(seg(norm, 0.12, 0.44)))).toFixed(1);
-    }
-    if (idx === 1 && family === "story_cinema") {
-      // Split Scene 1 cleanly between 1A (bottle) and 1B (3:05 PM desk & focus wave)
-      var p1bOut = easeInOutCubic(seg(gt, cues.tTurn - 0.14, cues.tTurn + 0.02));
-      var p1bIn  = easeOutExpo(seg(gt, cues.tTurn + 0.04, cues.tTurn + 0.24));
-      var pa = sc.querySelector("#sc1-part-a");
-      var pb = sc.querySelector("#sc1-part-b");
-      if (pa) pa.style.opacity = (1 - p1bOut).toFixed(3);
-      if (pb) pb.style.opacity = p1bIn.toFixed(3);
-
-      // Wave draws synchronously as "three o'clock arrives and focus drifts"
-      var wp = easeInOutCubic(seg(gt, cues.tTurn + 0.22, cues.s2 - 0.35));
-      var wave = sc.querySelector("#fb-wave");
-      if (wave) wave.style.strokeDashoffset = (900 * (1 - wp)).toFixed(1);
-      var dot = sc.querySelector("#fb-wave-dot");
-      var dp = easeOutBack(seg(gt, cues.tTurn + 0.85, cues.s2 - 0.55));
-      if (dot) dot.style.opacity = clamp01(dp).toFixed(3);
-      var pill = sc.querySelector("#fb-curve-pill");
-      if (pill) {
-        pill.style.opacity = clamp01(dp).toFixed(3);
-        pill.style.transform = "scale(" + (0.86 + 0.14 * clamp01(dp)).toFixed(4) + ")";
-      }
-    }
-    if (idx === 2) {
-      var c0 = sc.querySelector("#fb-chip-0");
-      var c1 = sc.querySelector("#fb-chip-1");
-      var p0 = easeOutBack(seg(gt, cues.tShift2 - 0.10, cues.tShift2 + 0.35));
-      var p1 = easeOutBack(seg(gt, cues.tShift2 + 1.15, cues.tShift2 + 1.65));
-      if (c0) {
-        c0.style.opacity = clamp01(p0).toFixed(3);
-        c0.style.transform = "translateY(" + ((1 - clamp01(p0)) * 16).toFixed(1) + "px)";
-      }
-      if (c1) {
-        c1.style.opacity = clamp01(p1).toFixed(3);
-        c1.style.transform = "translateY(" + ((1 - clamp01(p1)) * 16).toFixed(1) + "px)";
-      }
-    }
-    if (idx === 3) {
-      var wrap = sc.querySelector("#book3d-wrap");
-      var cover = sc.querySelector("#book3d-cover");
-      var rightPg = sc.querySelector(".book-right");
-      var openP = easeInOutCubic(seg(norm, 0.04, 0.26));
-      var entP = easeOutExpo(seg(norm, 0.0, 0.16));
-      if (wrap) {
-        wrap.style.transform = "translateX(" + (openP * 170).toFixed(1) + "px) rotateY(" + (-6 + openP * 6).toFixed(2) + "deg) scale(" + ((0.92 + 0.08 * entP) * (1.0 - 0.08 * openP)).toFixed(4) + ")";
-      }
-      if (cover) {
-        var deg = -4 - 166 * openP;
-        cover.style.transform = "translateZ(2px) rotateY(" + deg.toFixed(2) + "deg)";
-        var fFace = cover.querySelector(".cov-front");
-        var bFace = cover.querySelector(".cov-inside-left");
-        if (fFace) fFace.style.display = (deg > -90) ? "flex" : "none";
-        if (bFace) bFace.style.display = (deg <= -90) ? "flex" : "none";
-      }
-      if (rightPg) {
-        rightPg.style.opacity = clamp01(seg(openP, 0.68, 0.96)).toFixed(3);
-      }
-      var jrCard = sc.querySelector("#jr-book-card");
-      if (jrCard) {
-        var jep = easeOutQuart(seg(norm, 0.05, 0.35));
-        jrCard.style.opacity = jep.toFixed(3);
-        jrCard.style.transform = "translateY(" + ((1 - jep) * 18).toFixed(1) + "px)";
-      }
-    }
+    voDock.style.opacity = "1";
+    voDock.textContent = txt;
   }
 
   function renderAt(t){
     var gt = ((t % totalDur) + totalDur) % totalDur;
     if (t >= totalDur) gt = totalDur;
-    if (progBar) progBar.style.transform = "scaleX(" + clamp01(gt / totalDur).toFixed(4) + ")";
 
-    if (grainLayer) {
-      var stepIdx = Math.floor(gt * 8);
-      grainLayer.style.transform = "translate(" + (((stepIdx * 37) % 14) - 7) + "%," + (((stepIdx * 53) % 14) - 7) + "%)";
-    }
-
-    if (family === "split_story") renderSplitMedia(gt);
-    else renderFullBleedMedia(gt);
-
-    var XOVER = 0.16;
+    renderEditorialCuts(gt);
     for (var i = 0; i < scenes.length; i++){
       var sc = scenes[i];
       var sStart = parseFloat(sc.getAttribute("data-start") || "0");
       var sDur = parseFloat(sc.getAttribute("data-duration") || "4");
-      var sEnd = sStart + sDur;
-      var local = gt - sStart;
-      var isFirst = (i === 0);
-      var isLast = (i === scenes.length - 1);
-
-      var visStart = isFirst ? 0 : sStart;
-      var visEnd = isLast ? totalDur + 0.05 : sEnd + XOVER;
-      if (gt < visStart - 0.01 || gt > visEnd) {
-        sc.style.opacity = "0";
-        sc.style.zIndex = "1";
-        continue;
-      }
-
-      var enterP = isFirst ? 1 : easeOutQuart(seg(local, 0.0, XOVER));
-      var exitP = isLast ? 0 : easeInOutCubic(seg(gt, sEnd, sEnd + XOVER));
-      var alpha = clamp01(enterP) * (1 - exitP);
-      sc.style.zIndex = String(20 + i);
-      sc.style.opacity = alpha.toFixed(4);
-      sc.style.transform = "translate3d(0," + ((1 - enterP) * 12).toFixed(1) + "px,0)";
-
-      renderBeatDetail(sc, i, gt, local, sDur);
+      var active = (gt >= sStart - 0.01 && gt <= sStart + sDur + 0.01);
+      sc.style.opacity = active ? "1" : "0";
     }
-
     renderCaptions(gt);
   }
 
@@ -621,7 +572,7 @@ def build_composition(
     voiceover_plan: Any | None = None,
     visual_seed: str = "",
 ) -> str:
-    """Build synchronized full-bleed HyperFrames composition with zero duplicate prose."""
+    """Build unified DgIS-YrAkxf style full-bleed multi-cut HyperFrames composition."""
     seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
     pal = pick_visual_palette(topic, seed_key=seed_key)
     arch = archetype if archetype in CREATIVE_ARCHETYPES else choose_archetype(
@@ -647,7 +598,11 @@ def build_composition(
     cues = resolve_visual_cues(durs, vo_words)
     cues_attr = _html.escape(json.dumps({k: cues[k] for k in ("s1", "tTurn", "s2", "tShift2", "s3")}), quote=True)
     total_s = round(max(4.0, sum(durs)), 2)
-    phrases_json = _html.escape(json.dumps(_group_karaoke_phrases(vo_words)) if not gif_compact else "[]", quote=False)
+
+    phrases = _group_karaoke_phrases(vo_words) if vo_words else _fallback_phrases_from_slides(trimmed, durs)
+    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=8, phrases=phrases)
+    cuts_attr = _html.escape(json.dumps(media_cuts), quote=True)
+    phrases_json = _html.escape(json.dumps(phrases), quote=False)
 
     media_html, sections_html = build_story_scenes(
         family, topic=topic, pal=pal, slides=trimmed, durs=durs,
@@ -656,393 +611,79 @@ def build_composition(
     )
 
     comp_id = f"cadence-{arch}"
-    grain_uri = (
-        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E"
-        "%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E"
-        "%3CfeColorMatrix values='0 0 0 0 0.85 0 0 0 0 0.85 0 0 0 0 0.85 0 0 0 0.04 0'/%3E%3C/filter%3E"
-        "%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E"
-    )
-
-    is_light = False
-    stage_bg = pal["dark"]
-    stage_fg = "#F8F7F2"
-    cap_color = "#F8F7F2"
-    cap_hi = pal["accent"]
-    cap_shadow = "0 4px 18px rgba(0,0,0,0.95)"
-    bar_color = pal["accent"]
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Cadence Visual Storytelling — {comp_id}</title>
+<title>Cadence Editorial Reel — {comp_id}</title>
 <style>
   * {{ margin: 0; padding: 0; box-sizing: border-box; }}
   html, body {{
     width: 1080px; height: 1920px; overflow: hidden;
-    background: {stage_bg}; color: {stage_fg};
-    font-family: "Inter", "Segoe UI", sans-serif;
+    background: #0D0F12; color: #FFFFFF;
+    font-family: "Inter", "Segoe UI", Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
   }}
-  #stage {{ position: relative; width: 1080px; height: 1920px; overflow: hidden; background: {stage_bg}; }}
+  #stage {{ position: relative; width: 1080px; height: 1920px; overflow: hidden; background: #0D0F12; }}
 
-  .grain-overlay {{ position: absolute; inset: -16%; z-index: 50; pointer-events: none; opacity: {0.35 if is_light else 0.72}; }}
-  #grain-tex {{ width: 100%; height: 100%; background-image: url("{grain_uri}"); background-size: 200px 200px; }}
-
-  .top-bar {{
-    position: absolute; left: 72px; right: 72px; top: 344px; height: 3px;
-    background: rgba(255,255,255,0.18);
-    z-index: 60; overflow: hidden; border-radius: 3px;
+  .bg-wrap {{
+    position: absolute; inset: 0; opacity: 0; pointer-events: none; overflow: hidden;
+    will-change: transform, opacity;
   }}
-  #story-bar-fill {{
-    width: 100%; height: 100%; background: {bar_color};
-    transform-origin: left center; transform: scaleX(0);
+  #bg-cut-0 {{ opacity: 1; z-index: 10; }}
+  .bg-img {{
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    filter: brightness(0.97) contrast(1.04) saturate(1.06);
   }}
-
-  .bg-wrap {{ position: absolute; inset: 0; opacity: 0; pointer-events: none; overflow: hidden; }}
-  #bg-cut-0a {{ opacity: 1; z-index: 2; }}
-  #bg-cut-0b {{ z-index: 3; }}
-  #bg-cut-1  {{ z-index: 4; }}
-  #bg-cut-2  {{ z-index: 5; }}
-  #bg-cut-3  {{ z-index: 6; }}
-  .bg-img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
-
-  .scrim-film {{
-    position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(7,9,12,0.88) 0%, rgba(7,9,12,0.72) 34%, rgba(7,9,12,0.46) 56%, rgba(7,9,12,0.22) 74%, rgba(7,9,12,0.88) 100%);
-  }}
-  .scrim-desk {{
-    position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(8,9,12,0.78) 0%, rgba(8,9,12,0.28) 38%, rgba(8,9,12,0.24) 70%, rgba(8,9,12,0.84) 100%);
-  }}
-  .scrim-savory {{
-    position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(8,9,12,0.78) 0%, rgba(8,9,12,0.08) 34%, rgba(8,9,12,0.05) 72%, rgba(8,9,12,0.80) 100%);
-  }}
-  .scrim-book {{
-    position: absolute; inset: 0;
-    background: radial-gradient(circle at 50% 42%, rgba(20,56,48,0.34) 0%, rgba(8,9,12,0.92) 72%, #07080B 100%);
+  .editorial-scrim {{
+    position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse 78% 28% at 50% 50%, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 60%, rgba(0,0,0,0.00) 100%);
   }}
 
   .scene {{ position: absolute; inset: 0; opacity: 0; z-index: 20; pointer-events: none; }}
 
-  /* ── Primary Full-Bleed Storytelling (`story_cinema`) ──────────────────── */
-  .fb-substage {{ position: absolute; inset: 0; }}
-  .fb-part-b {{ opacity: 0; }}
-  .fb-hdr {{
-    position: absolute; left: 72px; right: 72px; top: 372px;
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  }}
-  .fb-kicker, .fb-kicker-pill {{
-    display: inline-block; padding: 6px 15px; border-radius: 999px;
-    background: rgba(10,13,18,0.68); border: 1px solid rgba(246,200,68,0.38);
-    font-size: 15px; font-weight: 800; letter-spacing: 0.16em; color: {pal['accent']};
-  }}
-  .fb-kicker-emerald {{ border-color: rgba(38,208,124,0.45); color: #47DF94; }}
-  .fb-title-lock {{
-    position: absolute; left: 72px; right: 72px; top: 430px;
-    display: flex; flex-direction: column; gap: 4px;
-  }}
-  /* Keep Scene 0 cover headline bold, crisp & grid-safe across 1:1 / 3:4 / 9:16 crops */
-  #scene-0 .fb-hdr {{ top: 448px; }}
-  #scene-0 .fb-kicker-pill {{
-    padding: 7px 18px; font-size: 17px;
-    background: rgba(10,13,18,0.84); border: 1.5px solid rgba(255,214,102,0.52);
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-  }}
-  #scene-0 .fb-title-lock {{
-    top: 512px; gap: 6px;
-    padding: 26px 28px 34px;
-    margin-left: -28px; margin-right: -28px;
-    border-radius: 36px;
-    background: radial-gradient(closest-side, rgba(7,9,13,0.68) 0%, rgba(7,9,13,0.34) 58%, rgba(7,9,13,0.0) 100%);
-  }}
-  #scene-0 .fb-sans {{
-    font-size: 62px; line-height: 1.04; color: #FFFFFF;
-    text-shadow: 0 4px 22px rgba(0,0,0,0.94), 0 1px 4px rgba(0,0,0,0.96);
-  }}
-  #scene-0 .fb-serif {{
-    font-size: 68px; line-height: 1.06; color: #FFD666;
-    text-shadow: 0 4px 22px rgba(0,0,0,0.94), 0 1px 4px rgba(0,0,0,0.96);
-  }}
-  .cin-hero-sub {{ position: absolute; left: 72px; top: 690px; }}
-  .cin-step-rail {{
-    position: absolute; left: 72px; right: 72px; top: 760px;
-    display: flex; flex-direction: column; gap: 12px;
-  }}
-  .cin-step {{
-    display: flex; align-items: center; gap: 16px; padding: 14px 20px; border-radius: 14px;
-    background: rgba(10,13,18,0.62); backdrop-filter: blur(12px);
-    border: 1px solid rgba(255,255,255,0.12); opacity: 0.56;
-  }}
-  .cin-step.is-done {{ opacity: 0.88; border-color: rgba(38,208,124,0.40); }}
-  .cin-step.is-cur {{ opacity: 1; background: rgba(16,22,26,0.86); border-color: {pal['accent']}; box-shadow: 0 18px 42px rgba(0,0,0,0.48); }}
-  .cin-snum {{
-    flex: 0 0 38px; height: 38px; border-radius: 9px;
-    background: rgba(246,200,68,0.18); color: {pal['accent']};
-    display: flex; align-items: center; justify-content: center; font-size: 16px; font-weight: 900;
-  }}
-  .cin-step.is-cur .cin-snum {{ background: {pal['accent']}; color: #141210; }}
-  .cin-stxt {{ font-size: 24px; font-weight: 700; color: #F8F7F2; line-height: 1.2; }}
-  .cin-glass-card {{
-    position: absolute; left: 72px; right: 72px; top: 780px;
-    padding: 22px 26px; border-radius: 18px;
-    background: rgba(12,16,22,0.74); backdrop-filter: blur(16px);
-    border: 1px solid rgba(246,200,68,0.36); box-shadow: 0 22px 54px rgba(0,0,0,0.52);
-    display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
-  }}
-  .cin-glass-card.cin-glass-split {{ top: 960px; }}
-  .cin-glass-sage {{ border-color: rgba(38,208,124,0.48); }}
-  .cin-stat-pill {{
-    padding: 5px 14px; border-radius: 999px;
-    background: rgba(246,200,68,0.18); border: 1px solid rgba(246,200,68,0.45);
-    color: {pal['accent']}; font-size: 14px; font-weight: 800; letter-spacing: 0.14em;
-  }}
-  .cin-stat-sage {{ background: rgba(38,208,124,0.18); border-color: rgba(38,208,124,0.48); color: #5CF0A7; }}
-  .cin-glass-sub {{
-    font-size: 25px; line-height: 1.34; font-weight: 600; color: rgba(248,247,242,0.92);
-    text-shadow: 0 2px 12px rgba(0,0,0,0.65);
-  }}
-  .cin-note-line {{
-    position: absolute; left: 72px; right: 72px; top: 770px;
-    display: flex; flex-direction: column; gap: 12px;
-  }}
-  .cin-pen-svg {{ display: block; width: 320px; height: 18px; }}
-  .fb-sans {{
-    font-size: 52px; font-weight: 900; line-height: 1.06; letter-spacing: -0.025em;
-    color: #F8F7F2; text-shadow: 0 4px 18px rgba(0,0,0,0.65);
-  }}
-  .fb-serif {{
-    font-family: "Playfair Display", Georgia, serif; font-style: italic;
-    font-size: 58px; font-weight: 700; line-height: 1.08;
-    color: #F6C844; text-shadow: 0 4px 18px rgba(0,0,0,0.65);
-  }}
-  .fb-amber {{ color: #F6C844; }}
-  .fb-coral {{ color: #FF786B; }}
-  .fb-emerald {{ color: #47DF94; }}
-
-  /* Perspective ink directly on tilted cream paper bottle label inside bg-cut-0b */
-  .bottle-label-ink {{
-    position: absolute; left: 378px; top: 786px; width: 224px;
-    transform-origin: top left; transform: rotate(-16deg) skewX(3deg);
-    padding: 11px 10px 13px; color: rgba(30, 26, 21, 0.90); opacity: 0;
-    display: flex; flex-direction: column; gap: 7px;
-  }}
-  .bl-hdr {{
-    font-size: 13px; font-weight: 900; letter-spacing: 0.14em; color: #191612;
-    border-bottom: 2px solid rgba(38,34,29,0.72); padding-bottom: 4px;
-  }}
-  .bl-row {{
-    position: relative; z-index: 1; display: flex; justify-content: space-between; align-items: center;
-    font-size: 14px; font-weight: 700; padding: 3px 3px;
-    border-bottom: 1px solid rgba(38,34,29,0.22);
-  }}
-  .bl-row > span {{ position: relative; z-index: 2; }}
-  .bl-row.bl-hot {{
-    font-size: 14px; font-weight: 900; color: #A6140B; gap: 6px;
-    border-bottom: none; padding: 5px 4px; margin-top: 2px;
-  }}
-  .bl-val {{ font-variant-numeric: tabular-nums; font-weight: 800; }}
-  .bl-hi {{
-    position: absolute; inset: 0; z-index: 1 !important; border-radius: 5px;
-    background: rgba(255, 82, 71, 0.28); border: 1.5px solid rgba(181, 29, 19, 0.50);
-    transform-origin: left center; transform: scaleX(0);
-  }}
-  .bottle-pen-oval {{ position: absolute; left: 350px; top: 780px; opacity: 0; }}
-
-  /* Frameless afternoon curve synced to Scene 1B ("three o'clock arrives and focus drifts") */
-  .fb-curve-wrap {{
-    position: absolute; left: 72px; top: 515px; width: 580px; height: 245px;
-  }}
-  .fb-curve-pill {{
-    position: absolute; left: 332px; top: 186px;
-    padding: 5px 14px; border-radius: 999px;
-    background: rgba(18, 20, 26, 0.84); border: 1px solid rgba(255, 107, 91, 0.55);
-    color: #FFB2A9; font-size: 15px; font-weight: 800; letter-spacing: 0.12em;
-    opacity: 0;
-  }}
-
-  /* Scene 2 calm timed shift chips */
-  .fb-chips-row {{
-    position: absolute; left: 72px; right: 72px; top: 775px;
-    display: flex; gap: 14px; flex-wrap: wrap;
-  }}
-  .fb-chip {{
-    display: inline-flex; align-items: center; gap: 10px;
-    padding: 10px 20px; border-radius: 999px;
-    background: rgba(12, 16, 18, 0.72); border: 1px solid rgba(71, 223, 148, 0.42);
-    color: #ECFBF3; font-size: 20px; font-weight: 700; opacity: 0;
-  }}
-  .chip-dot {{ width: 9px; height: 9px; border-radius: 999px; background: #26D07C; }}
-
-  /* Scene 3 upright 3D opening hardcover book + calm CTA (captions off cleanly) */
-  .book3d-stage {{
-    position: absolute; left: 66px; right: 66px; top: 455px; height: 475px;
-    display: flex; align-items: center; justify-content: center; perspective: 1800px;
-  }}
-  .book3d-wrap {{
-    position: relative; width: 340px; height: 470px; transform-style: preserve-3d;
-  }}
-  .book3d-pages {{
-    position: relative; width: 100%; height: 100%; border-radius: 6px 14px 14px 6px;
-    background: #F6F0E4; color: #1D1916;
-    box-shadow: 0 36px 80px rgba(0,0,0,0.65); overflow: hidden;
-  }}
-  .book-pg {{
-    position: absolute; inset: 0; padding: 34px 28px;
-    display: flex; flex-direction: column; justify-content: space-between;
-  }}
-  .book-left {{ display: none; }}
-  .bk-ch-tag {{ font-size: 13px; letter-spacing: 0.18em; font-weight: 800; color: #8E331A; }}
-  .bk-title {{ font-family: "Playfair Display", Georgia, serif; font-size: 31px; line-height: 1.22; font-weight: 700; color: #1D1916; }}
-  .bk-foot {{ font-size: 18px; line-height: 1.38; color: rgba(29,25,22,0.78); }}
-  .book3d-cover {{
-    position: absolute; inset: 0; transform-origin: left center; transform-style: preserve-3d;
-  }}
-  .cov-face {{
-    position: absolute; inset: 0; border-radius: 6px 14px 14px 6px; padding: 34px 26px;
-    backface-visibility: hidden; display: flex; flex-direction: column; justify-content: space-between;
-  }}
-  .cov-front {{ color: #F7F4EC; box-shadow: inset -6px 0 18px rgba(0,0,0,0.28); }}
-  .cov-inside-left {{
-    transform: rotateY(180deg); background: #EFE7D8; color: #1D1916;
-    box-shadow: inset 8px 0 22px rgba(0,0,0,0.12), -14px 24px 54px rgba(0,0,0,0.45);
-  }}
-  .bk-pg-kicker {{ font-size: 12px; letter-spacing: 0.18em; font-weight: 800; color: #8E331A; }}
-  .bk-pg-quote {{ font-family: "Playfair Display", Georgia, serif; font-style: italic; font-size: 27px; line-height: 1.34; color: #1D1916; }}
-  .bk-pg-foot {{ font-size: 15px; font-weight: 600; color: rgba(29,25,22,0.68); }}
-  .cov-brand {{ font-size: 13px; letter-spacing: 0.18em; opacity: 0.80; font-weight: 700; }}
-  .cov-title {{ font-family: "Playfair Display", Georgia, serif; font-size: 32px; line-height: 1.2; font-weight: 700; }}
-  .cov-sub {{ font-size: 16px; color: #F6C844; font-weight: 700; letter-spacing: 0.08em; }}
-  .fb-cta-wrap {{
-    position: absolute; left: 72px; right: 72px; top: 968px;
-    display: flex; flex-direction: column; align-items: center; gap: 10px;
-  }}
-  .fb-cta-pill {{
-    display: inline-block; padding: 14px 32px; border-radius: 999px;
-    background: linear-gradient(135deg, #26D07C, #19B467);
-    color: #07140D; font-size: 26px; font-weight: 800;
-    box-shadow: 0 18px 40px rgba(38, 208, 124, 0.30);
-  }}
-  .fb-site {{ font-size: 18px; color: #F8F7F2; background: rgba(8,9,12,0.62); padding: 4px 16px; border-radius: 999px; font-weight: 600; }}
-
-  /* ── Optional Modes: paper_journal & split_story ───────────────────────── */
-  .journal-border-bg {{ position: absolute; left: 52px; right: 52px; top: 242px; bottom: 520px; border: 1px solid rgba(36,28,20,0.14); border-radius: 4px; pointer-events: none; z-index: 4; }}
-  .jr-folio {{ position: absolute; left: 82px; right: 82px; top: 274px; display: flex; justify-content: space-between; font-size: 14px; font-weight: 700; letter-spacing: 0.16em; color: rgba(29,25,22,0.74); }}
-  .journal-frame {{ position: absolute; left: 82px; right: 82px; top: 306px; height: 615px; padding: 12px; background: #FCF9F3; border-radius: 6px; z-index: 6; box-shadow: 0 22px 48px rgba(38,28,18,0.14); }}
-  .journal-mat {{ position: relative; width: 100%; height: 100%; overflow: hidden; border-radius: 3px; }}
-  .journal-margin-tag {{ position: absolute; left: 24px; top: 24px; z-index: 12; padding: 6px 14px; background: rgba(252,249,243,0.95); color: #1D1916; border: 1px solid rgba(29,25,22,0.18); border-radius: 3px; font-size: 14px; font-weight: 700; letter-spacing: 0.15em; }}
-  .jr-prose-wrap {{ position: absolute; left: 82px; right: 82px; top: 944px; }}
-  .jr-kicker {{ font-size: 14px; font-weight: 800; letter-spacing: 0.17em; color: {pal['ink_accent']}; margin-bottom: 8px; }}
-  .jr-headline {{ font-family: "Playfair Display", Georgia, serif; font-size: 35px; line-height: 1.17; font-weight: 700; color: #1D1916; }}
-  .jr-pen-svg {{ display: block; width: 320px; height: 16px; margin-top: 6px; }}
-  .jr-note-wrap {{ position: relative; min-height: 40px; margin-top: 10px; }}
-  .jr-margin-note {{ font-family: "Playfair Display", Georgia, serif; font-style: italic; font-size: 24px; line-height: 1.30; color: {pal['sage']}; }}
-  .jr-sage {{ color: {pal['sage']}; }}
-  .jr-cta-spread {{ display: flex; flex-direction: column; gap: 10px; }}
-  .jr-book-card {{ padding: 16px 24px; border-radius: 8px; color: #F7F4EC; }}
-  .jr-bk-top {{ font-size: 12px; letter-spacing: 0.18em; color: rgba(247,244,236,0.88); font-weight: 700; margin-bottom: 4px; }}
-  .jr-bk-title {{ font-family: "Playfair Display", Georgia, serif; font-size: 27px; font-weight: 700; margin-bottom: 4px; }}
-  .jr-bk-sub {{ font-size: 17px; color: rgba(247,244,236,0.92); }}
-  .jr-cta-pill {{ display: inline-block; padding: 9px 22px; border-radius: 999px; background: {pal['sage']}; color: #FCF9F3; font-size: 19px; font-weight: 600; }}
-  .jr-site {{ font-size: 16px; color: rgba(29,25,22,0.74); font-weight: 600; }}
-
-  /* ── Full-Bleed Architectural Split Diptych (`split_story`) ─────────────── */
-  .split-stage.split-fullbleed {{ position: absolute; inset: 0; z-index: 5; overflow: hidden; }}
-  .split-pane {{ position: absolute; left: 0; right: 0; overflow: hidden; }}
-  .split-top {{ top: 0; height: 1920px; }}
-  .split-bot {{ bottom: 0; height: 0; opacity: 0; border-top: 2px solid rgba(246,200,68,0.55); }}
-  .sp-fade {{ position: absolute; inset: 0; opacity: 0; }}
-  .sp-scrim {{ position: absolute; inset: 0; background: linear-gradient(180deg, rgba(8,10,14,0.68) 0%, rgba(8,10,14,0.14) 36%, rgba(8,10,14,0.74) 100%); }}
-  .sp-scrim-bot {{ background: linear-gradient(180deg, rgba(8,10,14,0.34) 0%, rgba(8,10,14,0.12) 45%, rgba(8,10,14,0.82) 100%); }}
-  .split-rule {{ position: absolute; left: 0; right: 0; top: 920px; height: 2px; background: #F6C844; z-index: 25; opacity: 0; display: flex; justify-content: center; align-items: center; }}
-  .sp-rule-badge {{ padding: 7px 22px; border-radius: 999px; background: #101318; border: 1.5px solid #F6C844; color: #F7F1E3; font-size: 16px; font-weight: 800; letter-spacing: 0.14em; box-shadow: 0 8px 24px rgba(0,0,0,0.45); }}
-  .sp-top-hdr {{ position: absolute; left: 72px; right: 72px; top: 278px; display: flex; justify-content: space-between; align-items: center; }}
-  .cin-kicker {{ font-size: 16px; font-weight: 800; letter-spacing: 0.18em; color: {pal['accent']}; }}
-  .cin-brand {{ font-size: 15px; font-weight: 700; color: rgba(248,247,242,0.82); padding: 4px 12px; border-radius: 999px; background: rgba(12,14,18,0.55); }}
-  .sp-hero-lock {{ position: absolute; left: 72px; right: 72px; top: 960px; }}
-  .sp-hero-head {{ font-size: 56px; font-weight: 900; line-height: 1.08; letter-spacing: -0.025em; color: #F8F7F2; text-shadow: 0 6px 24px rgba(0,0,0,0.75); }}
-  .sp-hero-it {{ display: block; font-family: "Playfair Display", Georgia, serif; font-style: italic; font-weight: 700; color: #F6C844; margin-top: 6px; }}
-  .sp-sand-card {{ position: absolute; left: 68px; right: 68px; top: 1004px; background: rgba(244,237,224,0.96); color: #191612; border-radius: 16px; padding: 26px 32px; display: flex; flex-direction: column; justify-content: center; gap: 10px; box-shadow: 0 24px 60px rgba(0,0,0,0.50); }}
-  .sp-sand-card.sp-sand-shift {{ border-left: 8px solid {pal['sage']}; }}
-  .sp-sand-head {{ font-family: "Playfair Display", Georgia, serif; font-size: 38px; line-height: 1.15; font-weight: 700; color: #161411; }}
-  .sp-sand-sub {{ font-size: 22px; line-height: 1.35; color: rgba(25,22,18,0.84); font-weight: 500; }}
-  .sp-book-name {{ font-family: "Playfair Display", Georgia, serif; font-size: 30px; font-weight: 700; color: #191612; }}
-  .sp-cta-pill {{ align-self: flex-start; margin-top: 4px; padding: 10px 24px; border-radius: 999px; background: {pal['sage']}; color: #F7F4EC; font-size: 20px; font-weight: 700; }}
-
-  /* ── Progressive 3-Step Blueprint Poster (`kinetic_poster`) ───────────────── */
-  .kp-arch {{ position: absolute; left: 72px; right: 72px; top: 274px; height: 470px; border-radius: 26px 26px 14px 14px; overflow: hidden; border: 1.5px solid rgba(246,200,68,0.42); box-shadow: 0 26px 64px rgba(0,0,0,0.45); z-index: 6; }}
-  .kp-arch-mat {{ position: relative; width: 100%; height: 100%; }}
-  .kp-arch-scrim {{ position: absolute; inset: 0; background: linear-gradient(180deg, rgba(10,14,16,0.20) 0%, rgba(10,14,16,0.72) 100%); }}
-  .kp-arch-badge {{ position: absolute; left: 24px; bottom: 22px; z-index: 10; padding: 7px 16px; border-radius: 999px; background: rgba(14,18,22,0.86); border: 1px solid {pal['accent']}; color: {pal['accent']}; font-size: 14px; font-weight: 800; letter-spacing: 0.16em; }}
-  .kp-top-row {{ position: absolute; left: 72px; right: 72px; top: 772px; display: flex; justify-content: space-between; align-items: center; }}
-  .kp-kicker {{ font-size: 15px; font-weight: 800; letter-spacing: 0.18em; color: {pal['accent']}; }}
-  .kp-pills {{ display: flex; gap: 8px; }}
-  .kp-pills span {{ padding: 4px 12px; border-radius: 999px; border: 1px solid rgba(248,247,242,0.25); color: rgba(248,247,242,0.52); font-size: 14px; font-weight: 800; }}
-  .kp-pills span.on {{ background: {pal['accent']}; color: #161411; border-color: {pal['accent']}; }}
-  .kp-pills span.done {{ background: rgba(38,208,124,0.22); color: #5CF0A7; border-color: rgba(38,208,124,0.55); }}
-  .kp-hero {{ position: absolute; left: 72px; right: 72px; top: 828px; }}
-  .kp-title {{ font-size: 54px; line-height: 1.08; font-weight: 900; color: #F8F7F2; letter-spacing: -0.025em; }}
-  .kp-title em {{ display: block; font-family: "Playfair Display", Georgia, serif; font-style: italic; color: {pal['accent']}; font-weight: 700; margin-top: 6px; }}
-  .kp-stack {{ position: absolute; left: 72px; right: 72px; top: 824px; display: flex; flex-direction: column; gap: 14px; }}
-  .kp-step {{ display: flex; align-items: flex-start; gap: 18px; padding: 18px 22px; border-radius: 14px; background: rgba(12,16,20,0.58); border: 1px solid rgba(255,255,255,0.12); }}
-  .kp-step.is-dim {{ opacity: 0.42; }}
-  .kp-step.is-lit {{ opacity: 0.92; border-color: rgba(38,208,124,0.38); }}
-  .kp-step.is-cur {{ opacity: 1; background: rgba(244,237,224,0.96); color: #191612; border-color: {pal['accent']}; box-shadow: 0 18px 40px rgba(0,0,0,0.38); }}
-  .kp-num {{ flex: 0 0 44px; height: 44px; border-radius: 10px; background: rgba(246,200,68,0.18); color: {pal['accent']}; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: 900; }}
-  .kp-step.is-cur .kp-num {{ background: #191612; color: {pal['accent']}; }}
-  .kp-hd {{ font-size: 25px; font-weight: 800; line-height: 1.2; }}
-  .kp-sub {{ font-size: 18px; line-height: 1.32; opacity: 0.84; margin-top: 4px; }}
-  .kp-cta-bar {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 18px; border-radius: 12px; background: rgba(12,16,20,0.78); border: 1px solid rgba(38,208,124,0.45); }}
-  .kp-bk {{ font-size: 17px; font-weight: 700; color: #F7F4EC; }}
-  .kp-cta-pill {{ padding: 8px 18px; border-radius: 999px; background: #26D07C; color: #07140D; font-size: 16px; font-weight: 800; white-space: nowrap; }}
-
-  /* ── Frosted Translucent Spotlight Card (`data_pulse`) ───────────────────── */
-  .dp-card {{ position: absolute; left: 68px; right: 68px; top: 470px; padding: 34px 36px; border-radius: 24px; background: rgba(14,18,24,0.78); backdrop-filter: blur(18px); border: 1px solid rgba(246,200,68,0.40); box-shadow: 0 32px 72px rgba(0,0,0,0.58); display: flex; flex-direction: column; gap: 16px; }}
-  .dp-card.dp-card-shift {{ border-color: rgba(38,208,124,0.52); }}
-  .dp-card.dp-card-guide {{ border-color: rgba(246,200,68,0.62); background: rgba(14,22,20,0.88); }}
-  .dp-hdr {{ display: flex; justify-content: space-between; align-items: center; }}
-  .dp-badge {{ padding: 6px 15px; border-radius: 999px; background: rgba(246,200,68,0.18); border: 1px solid {pal['accent']}; color: {pal['accent']}; font-size: 14px; font-weight: 800; letter-spacing: 0.14em; }}
-  .dp-badge.dp-warn {{ background: rgba(255,107,91,0.18); border-color: #FF786B; color: #FFB2A9; }}
-  .dp-badge.dp-sage {{ background: rgba(38,208,124,0.20); border-color: #26D07C; color: #5CF0A7; }}
-  .dp-step {{ font-size: 14px; font-weight: 700; letter-spacing: 0.14em; color: rgba(248,247,242,0.68); }}
-  .dp-kicker {{ font-size: 16px; font-weight: 800; letter-spacing: 0.16em; color: rgba(248,247,242,0.76); }}
-  .dp-title {{ font-size: 46px; line-height: 1.10; font-weight: 900; color: #F8F7F2; letter-spacing: -0.02em; }}
-  .dp-title em {{ display: block; font-family: "Playfair Display", Georgia, serif; font-style: italic; color: {pal['accent']}; font-weight: 700; margin-top: 6px; }}
-  .dp-card-shift .dp-title em {{ color: #47DF94; }}
-  .dp-note {{ font-size: 23px; line-height: 1.38; color: rgba(248,247,242,0.88); }}
-  .dp-chips {{ display: flex; gap: 10px; flex-wrap: wrap; }}
-  .dp-chips span {{ padding: 8px 16px; border-radius: 999px; background: rgba(38,208,124,0.16); border: 1px solid rgba(38,208,124,0.45); color: #DCFCE7; font-size: 18px; font-weight: 700; }}
-  .dp-meter {{ width: 100%; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.14); overflow: hidden; margin-top: 6px; }}
-  .dp-fill {{ height: 100%; background: {pal['accent']}; border-radius: 999px; }}
-  .dp-fill.dp-fill-sage {{ background: #26D07C; }}
-  .dp-cta-wrap {{ display: flex; justify-content: flex-start; margin-top: 4px; }}
-
-  /* ── Single-Track Synchronized Captions (Scenes 0-2 Only; Off on Book Scene) ── */
+  /* Centered 1-3 Word Bold White Kinetic Captions (DgIS-YrAkxf Style Pattern) */
   #vo-karaoke {{
     position: absolute;
-    left: 64px; right: 64px; top: 1475px;
+    left: 72px; right: 72px; top: 50%;
+    transform: translateY(-50%);
     text-align: center; z-index: 65; pointer-events: none;
-    padding: 12px 22px; border-radius: 18px;
-    background: rgba(8,10,14,0.66); backdrop-filter: blur(10px);
-    border: 1px solid rgba(255,255,255,0.08);
-    font-size: 40px; font-weight: 900; line-height: 1.22; letter-spacing: -0.02em;
-    color: {cap_color}; text-shadow: {cap_shadow};
-    opacity: 0;
+    font-family: "Inter", "Segoe UI", Arial, sans-serif;
+    font-size: 84px; font-weight: 800; line-height: 1.06; letter-spacing: -0.03em;
+    color: #FFFFFF;
+    text-shadow: 0 4px 22px rgba(0,0,0,0.78), 0 1px 5px rgba(0,0,0,0.94), 0 0 42px rgba(0,0,0,0.44);
+    opacity: 1;
+    word-wrap: break-word;
   }}
-  #vo-karaoke .kw {{ display: inline-block; margin: 0 5px; opacity: 0.74; }}
-  #vo-karaoke .kw.done {{ opacity: 1; }}
-  #vo-karaoke .kw.on {{ color: {cap_hi}; opacity: 1; transform: scale(1.06); }}
+  #vo-karaoke.vo-compact {{ font-size: 68px; line-height: 1.08; }}
+
+  /* The closing call to action. The rewrite kept _cta_footer_html and the
+     keyword that feeds it but dropped both the call site and this style, so
+     Reels went out with no prompt to comment — which is what the whole
+     comment-to-DM funnel waits on. Bottom-anchored, clear of the centred
+     captions, and readable over bright photography without a slab. */
+  .story-cta-pill {{
+    position: absolute; left: 90px; right: 90px; bottom: 210px;
+    z-index: 70; pointer-events: none; text-align: center;
+    font-family: "Inter", "Segoe UI", Arial, sans-serif;
+    font-size: 44px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.25;
+    color: #FFFFFF;
+    padding: 22px 34px; border-radius: 999px;
+    background: rgba(12,10,8,0.58);
+    border: 1px solid rgba(255,255,255,0.22);
+    backdrop-filter: blur(7px);
+    text-shadow: 0 2px 10px rgba(0,0,0,0.65);
+  }}
+  .story-cta-pill strong {{ font-weight: 800; }}
 </style>
 </head>
 <body>
   <div id="stage" data-composition-id="{comp_id}" data-topic="{_html.escape(topic)}"
-       data-family="{family}" data-cues="{cues_attr}" data-start="0" data-duration="{total_s:.2f}"
+       data-family="{family}" data-cues="{cues_attr}" data-cuts="{cuts_attr}"
+       data-start="0" data-duration="{total_s:.2f}"
        data-width="1080" data-height="1920" data-fps="{int(fps)}">
-    {('<div class="journal-border-bg" data-layout-ignore></div>' if is_light else '')}
     {media_html}
-    <div class="grain-overlay" data-layout-ignore><div id="grain-tex"></div></div>
-    <div class="top-bar" data-layout-ignore><div id="story-bar-fill"></div></div>
     {sections_html}
     <div id="vo-karaoke" data-layout-ignore></div>
     <script id="vo-phrases-data" type="application/json">{phrases_json}</script>

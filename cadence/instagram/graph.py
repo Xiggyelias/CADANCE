@@ -510,15 +510,20 @@ class GraphAdapter(Adapter):
                 continue
             text = str(latest.get("message") or "").strip()
             msg_id = str(latest.get("id") or "").strip()
-            if not msg_id or not text:
+            from_user = str(sender.get("username") or sender_id)
+            ts = _parse_ts(str(latest.get("created_time") or ""))
+            if not msg_id or not text or from_user.startswith("__deleted__"):
+                continue
+            # Instagram Messaging rejects replies > 24h after the user's message (code 10/2534022)
+            if ts and ts < int(time.time()) - 23 * 3600:
                 continue
             inbox.append({
                 "message_id": msg_id,
                 "conversation_id": str(conv.get("id") or ""),
                 "sender_id": sender_id,
-                "from_user": str(sender.get("username") or sender_id),
+                "from_user": from_user,
                 "text": text,
-                "ts": _parse_ts(str(latest.get("created_time") or "")),
+                "ts": ts,
             })
         return inbox
 

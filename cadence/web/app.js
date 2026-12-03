@@ -424,13 +424,23 @@ function pendingReview() {
   return (S.overview?.accounts || []).reduce((n, a) => n + (a.awaiting_approval || 0), 0);
 }
 
+function pendingReplies() {
+  return Math.max(0, Number(account()?.needs_reply) || 0);
+}
+
 function navItems() {
   const pending = pendingReview();
+  const replies = pendingReplies();
   const activeGroup = NAV_GROUPS.find((g) => g.views.includes(S.view))?.id;
   return NAV_GROUPS.map((g) => ({
     ...g,
     on: activeGroup === g.id,
-    badge: g.views.includes('queue') && pending ? pending : 0,
+    // Two different queues, two different badges. Posts counts what is
+    // waiting on an approval; Inbox counts comments the triage refused to
+    // answer — a medical question, mostly — which only a person can close.
+    badge: g.views.includes('queue') ? pending
+         : g.views.includes('funnel') ? replies
+         : 0,
   }));
 }
 

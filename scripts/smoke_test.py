@@ -1314,8 +1314,14 @@ _phrases_s3 = _rh_test._group_karaoke_phrases([
     {"text": "Step", "start": 3.5, "end": 3.9, "scene": 1},
     {"text": "Guide", "start": 14.0, "end": 14.5, "scene": 3},
 ])
-check("Scene 3 captions suppressed on 3D book reveal",
-      all(all(w["t"] != "Guide" for w in p.get("words", [])) for p in _phrases_s3),
+# Scene 3 used to be a 3D book popup, and captions were suppressed over it so
+# the two did not collide. The unified full-bleed pattern has no book reveal —
+# the closing scene is photography with the CTA pill anchored at the bottom,
+# clear of the centred captions. So the closing line should now be captioned
+# like any other: dropping it would silently lose the last thing the
+# voiceover says, which is usually the call to action itself.
+check("closing-scene captions survive now that the book reveal is gone",
+      any(any(w["t"] == "Guide" for w in p.get("words", [])) for p in _phrases_s3),
       str(_phrases_s3))
 check("whisper music bed stays <= 8% under voiceover",
       audio_mod._duck(audio_mod.AudioChoice(audio_volume=100), has_voiceover=True).audio_volume <= 8)
@@ -1509,6 +1515,88 @@ check("render_carousel writes crisp 4-slide deck including book CTA",
       len(_car_imgs) == 4 and all(pathlib.Path(p).exists() for p in _car_imgs))
 for _cp in _car_imgs:
     pathlib.Path(_cp).unlink(missing_ok=True)
+
+_r44_long = (
+    "Frozen vegetables are blanched briefly before freezing, which preserves almost all their vitamins "
+    "and minerals so they remain just as nutritious as fresh produce inside busy weeknight meals."
+)
+_r44_tl = _aw_test._two_line(_r44_long)
+check("_two_line condenses >88-char prose without falling back to None",
+      isinstance(_r44_tl, tuple) and len(_r44_tl) == 2 and all(_r44_tl))
+
+_r44_footer = _aw_test._cta_footer_html("PLAYBOOK", "cadence.africau.co.zw/books")
+check("_cta_footer_html uses Guide copy instead of Chapter 2",
+      "PLAYBOOK" in _r44_footer and "Guide" in _r44_footer and "Chapter 2" not in _r44_footer)
+
+_r44_slides = [
+    {"type": "hook", "text": "Are frozen vegetables just as nutritious as fresh ones?"},
+    {"type": "body", "text": _r44_long},
+    {"type": "body", "text": "Flash freezing within hours of harvest locks in vitamin C and antioxidants reliably."},
+    {"type": "cta", "text": "Get The Clean Eating Playbook", "keyword": "PLAYBOOK",
+     "product": {"label": "Clean Eating Playbook", "url": "https://cadence.africau.co.zw/books"}},
+]
+# build_story_scenes was rewritten to emit one unified full-bleed pattern for
+# every Reel, so it no longer takes a family to override — there are no
+# families left to diverge. The guard below is still worth keeping: it is what
+# proves the old per-family furniture (the paper-journal chapter headings, the
+# pen-oval ornament) is gone from the output rather than merely unreachable.
+_r44_media, _r44_sections = _aw_test.build_story_scenes(
+    "paper_journal",
+    topic="nutrition",
+    pal=_aw_test.pick_visual_palette("nutrition", seed_key="reel44"),
+    slides=_r44_slides,
+    durs=[3.5, 3.5, 3.5, 3.5],
+    blog_url="balancebodyblueprint.blogspot.com",
+    visual_seed="reel44",
+)
+_r44_html = _r44_media + "\n" + _r44_sections
+check("Reel 44 paper_journal never leaks stale Drop the disguise or Chapter 2 or pen oval",
+      "Drop the disguise" not in _r44_html
+      and "CHAPTER TWO" not in _r44_html
+      and "Chapter 2" not in _r44_html
+      and "bottle-pen-oval" not in _r44_html
+      and "PLAYBOOK" in _r44_html)
+
+_r44_atoms = story_mod._order_atoms(
+    [
+        {"kind": "faq_answer", "text": "Frozen vegetables are a convenient option for busy…"},
+        {"kind": "faq_answer", "text": "Blanching locks in nutrients right after harvest for weeks."},
+    ],
+    "question",
+)
+check("story._order_atoms rejects truncated trailing ellipsis atoms",
+      len(_r44_atoms) == 1 and "Blanching locks in" in _r44_atoms[0]["text"],
+      str(_r44_atoms))
+
+_pitch_clean = _dm_test_mod._build_pitch_reply(
+    "30-Day Fat Loss Blueprint",
+    "$15.99",
+    "https://cadence.africau.co.zw/l/abc",
+    ["weight_loss"],
+    description="Stop starving yourself with strict diets. Real habits shift your energy smoothly without crash rebounds. What's Included Inside 12 chapters",
+)
+check("_build_pitch_reply trims Selar description before What's Included Inside",
+      "$15.99" in _pitch_clean and "What's Included Inside" not in _pitch_clean and "without crash rebounds." in _pitch_clean,
+      _pitch_clean)
+
+_seen_need_mb = []
+_orig_hm = pipe_mod.headroom_ok
+_orig_q = pipe_mod.q
+_orig_set = pipe_mod.settings
+try:
+    class _FakeSidecarSettings:
+        hyperframes_url = "http://hyperframes:3100"
+    pipe_mod.settings = lambda: _FakeSidecarSettings()
+    pipe_mod.headroom_ok = lambda need_mb=120: (_seen_need_mb.append(need_mb) or False)
+    pipe_mod.q = lambda *a, **kw: []
+    _jr = pipe_mod.job_render(limit=1)
+finally:
+    pipe_mod.headroom_ok = _orig_hm
+    pipe_mod.q = _orig_q
+    pipe_mod.settings = _orig_set
+check("job_render requests 45MB headroom when HyperFrames sidecar is configured",
+      _seen_need_mb == [45] and _jr.get("deferred") is True,
+      str((_seen_need_mb, _jr)))
 
 section("Memory guard")
 

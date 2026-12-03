@@ -360,19 +360,14 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big") % pool_size
 
 
-def scene_broll_files(
+def scene_broll_cuts(
     topic: str,
     slides: list[dict[str, Any]] | None = None,
     *,
     seed_key: str = "",
-) -> tuple[str, str, str, str, str]:
-    """Return a 5-cut photography tuple (open_a, detail_b, turn, shift, close).
-
-    Uses word-boundary semantic refinement for broad wellbeing/general topics
-    (never hijacking an explicit fitness/skincare post on substrings like 'asking')
-    and deterministically rotates opening & resolve shots across unique topic assets
-    so back-to-back Reels never display duplicate cover photos.
-    """
+    count: int = 8,
+) -> list[str]:
+    """Return *count* unique full-bleed topic photography cuts without adjacent repeats."""
     eff_topic = str(topic or "general").strip().lower()
     if slides and eff_topic in ("wellbeing", "general"):
         blob = " ".join(
@@ -385,65 +380,95 @@ def scene_broll_files(
         elif re.search(r"\b(skin|skincare|acne|cleanser|serum|barrier|moisturiz\w*|sunscreen|humectant)\b", blob):
             eff_topic = "skincare"
 
+    scenes_dir = settings().assets_path / "scenes"
     base_pool = [
         f for f in _TOPIC_POOL.get(eff_topic, _TOPIC_POOL["general"])
-        if (settings().assets_path / "scenes" / f).exists()
+        if (scenes_dir / f).exists()
     ]
+    # Supplement from clean complementary lifestyle pools when an 8-cut Reel exceeds 6-7 images
+    if len(base_pool) < count:
+        for alt_topic in ("wellbeing", "nutrition", "energy", "fitness"):
+            if alt_topic == eff_topic:
+                continue
+            for f in _TOPIC_POOL.get(alt_topic, ()):
+                if f not in base_pool and (scenes_dir / f).exists():
+                    base_pool.append(f)
+                if len(base_pool) >= count:
+                    break
+            if len(base_pool) >= count:
+                break
+
     if base_pool and len(base_pool) >= 2:
         effective_seed = seed_key or (str(slides[0].get("text") or "") if slides else "")
-        # Render jobs pass post IDs, so adjacent posts rotate through unique
-        # openings instead of colliding after a random hash.
         idx = _visual_rotation_index(effective_seed, len(base_pool))
-        rotated = [base_pool[(idx + offset) % len(base_pool)] for offset in range(5)]
-        return (rotated[0], rotated[1], rotated[2], rotated[3], rotated[4])
+        out = [base_pool[(idx + offset) % len(base_pool)] for offset in range(max(1, count))]
+        return out
 
-    if eff_topic in SCENE_BROLL:
-        return SCENE_BROLL[eff_topic]
+    fallback = [
+        SCENE_PHOTOS.get(eff_topic, SCENE_PHOTOS["general"])[0],
+        "energy_sunrise.jpg",
+        SCENE_PHOTOS.get(eff_topic, SCENE_PHOTOS["general"])[1],
+        "wellbeing_table.jpg",
+    ]
+    return [fallback[i % len(fallback)] for i in range(max(1, count))]
 
-    derived = _derived_cuts(eff_topic)
-    if derived:
-        return derived
 
-    t, c = SCENE_PHOTOS.get(eff_topic, SCENE_PHOTOS["general"])
-    alt = "energy_sunrise.jpg" if c != "energy_sunrise.jpg" else "wellbeing_table.jpg"
-    return (t, alt, c, c, alt)
+def scene_broll_files(
+    topic: str,
+    slides: list[dict[str, Any]] | None = None,
+    *,
+    seed_key: str = "",
+) -> tuple[str, str, str, str, str]:
+    """Return a 5-cut photography tuple (open_a, detail_b, turn, shift, close)."""
+    cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=5)
+    return (cuts[0], cuts[1], cuts[2], cuts[3], cuts[4])
 
 
 def _two_line(text: str, *, max_chars: int = 44) -> tuple[str, str] | None:
-    """Split a sentence into two display lines for the big on-screen titles.
-
-    Breaks at a clause boundary where there is one — a full stop, dash or
-    comma reads as a deliberate line break — otherwise at the word nearest the
-    middle. Returns None when the text is too short or too long to carry the
-    beat, so the caller keeps its template.
-    """
-    text = " ".join(str(text or "").split())
-    if not (12 <= len(text) <= max_chars * 2):
+    """Split a sentence into two display lines cleanly without returning None on long clauses."""
+    text = " ".join(str(text or "").replace("…", " ").split()).strip(" .")
+    if not text:
         return None
 
-    for sep in (". ", " — ", " – ", "; ", ", "):
-        if sep in text:
-            head, tail = text.split(sep, 1)
-            head, tail = head.strip(" .,;—–"), tail.strip(" .,;—–")
-            if 3 <= len(head) <= max_chars and 3 <= len(tail) <= max_chars:
-                punct = "." if sep.startswith(".") else ""
-                return (head + punct, tail if tail.endswith((".", "?", "!")) else tail + ".")
+    candidates: list[str] = []
+    if len(text) <= max_chars * 2:
+        candidates.append(text)
+    else:
+        first_sent = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
+        if 12 <= len(first_sent) <= max_chars * 2:
+            candidates.append(first_sent)
+        words = text.split()
+        for limit in (12, 10, 8, 7, 6):
+            snippet = " ".join(words[:limit]).rstrip(" ,;:-—")
+            if 12 <= len(snippet) <= max_chars * 2 and snippet not in candidates:
+                candidates.append(snippet)
 
-    words = text.split()
-    if len(words) < 3:
-        return None
-    best, best_gap = 1, 10**6
-    running = 0
-    for i, w in enumerate(words[:-1]):
-        running += len(w) + 1
-        gap = abs(running - len(text) / 2)
-        if gap < best_gap:
-            best, best_gap = i + 1, gap
-    head = " ".join(words[:best]).strip(" ,;")
-    tail = " ".join(words[best:]).strip(" ,;")
-    if not (3 <= len(head) <= max_chars and 3 <= len(tail) <= max_chars):
-        return None
-    return (head, tail if tail.endswith((".", "?", "!")) else tail + ".")
+    for cand in candidates:
+        if not (12 <= len(cand) <= max_chars * 2):
+            continue
+        for sep in (". ", " — ", " – ", "; ", ", "):
+            if sep in cand:
+                head, tail = cand.split(sep, 1)
+                head, tail = head.strip(" .,;—–"), tail.strip(" .,;—–")
+                if 3 <= len(head) <= max_chars and 3 <= len(tail) <= max_chars:
+                    punct = "." if sep.startswith(".") else ""
+                    return (head + punct, tail if tail.endswith((".", "?", "!")) else tail + ".")
+
+        words = cand.split()
+        if len(words) < 3:
+            continue
+        best, best_gap = 1, 10**6
+        running = 0
+        for i, w in enumerate(words[:-1]):
+            running += len(w) + 1
+            gap = abs(running - len(cand) / 2)
+            if gap < best_gap:
+                best, best_gap = i + 1, gap
+        head = " ".join(words[:best]).strip(" ,;")
+        tail = " ".join(words[best:]).strip(" ,;")
+        if 3 <= len(head) <= max_chars and 3 <= len(tail) <= max_chars:
+            return (head, tail if tail.endswith((".", "?", "!")) else tail + ".")
+    return None
 
 
 def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
@@ -468,9 +493,13 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     for key, idx, field in _titles:
         src = slides[idx] if len(slides) > idx else {}
         val = str(src.get(field) or "")
-        if not val and key == "title1b":
+        if key == "title1b" and not val:
             val = str(src.get("text") or "")
         pair = _two_line(val)
+        if not pair and field == "text" and src.get("support"):
+            pair = _two_line(str(src.get("support") or ""))
+        if not pair and idx > 0 and slides and slides[0].get("support"):
+            pair = _two_line(str(slides[0].get("support") or ""))
         if pair:
             fb[key] = pair
     vs: dict[str, Any] = {}
@@ -532,7 +561,7 @@ def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill") 
     if keyword:
         return (
             f'<div class="{cls}" id="cta-pill">'
-            f'Reply <strong>"{_html.escape(keyword)}"</strong> for Chapter 2'
+            f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide'
             f'</div>'
         )
     return f'<div class="{cls}" id="cta-pill">{_html.escape(clean_url)}</div>'
@@ -547,152 +576,33 @@ def _build_full_bleed_cinema(
     durs: list[float],
     clean_url: str,
 ) -> tuple[str, str]:
-    """Full-bleed edge-to-edge illustrated film matched frame-for-frame to spoken audio."""
-    b_rows = sp.get("bottle_rows")
-    if b_rows:
-        rows_html = "".join(
-            f'<div class="bl-row{" bl-hot" if i == len(b_rows) - 1 else ""}">'
-            f'<span>{_html.escape(k)}</span>'
-            f'<span class="bl-val">{_html.escape(v)}</span>'
-            + ('<span class="bl-hi" id="bl-hi"></span>' if i == len(b_rows) - 1 else '')
-            + '</div>'
-            for i, (k, v) in enumerate(b_rows)
-        )
-        bottle_ink_html = (
-            f'<div class="bottle-label-ink" id="bottle-label-ink" data-layout-ignore>'
-            f'  <div class="bl-hdr">NUTRITION FACTS</div>'
-            f'  {rows_html}'
-            f'</div>'
-        )
-    else:
-        bottle_ink_html = (
-            f'<div class="bottle-pen-oval" id="bottle-label-ink" data-layout-ignore>'
-            f'  <svg viewBox="0 0 260 120" width="260" height="120" data-layout-ignore>'
-            f'    <ellipse id="pen-oval" cx="130" cy="60" rx="108" ry="42" fill="none"'
-            f'             stroke="{pal["accent"]}" stroke-width="3" stroke-dasharray="520" stroke-dashoffset="520"/>'
-            f'  </svg>'
-            f'</div>'
-        )
-
-    media_html = f"""
-    <div id="bg-cut-0a" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[0]}" alt="">
-      <div class="scrim-film"></div>
-    </div>
-    <div id="bg-cut-0b" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[1]}" alt="">
-      <div class="scrim-film"></div>
-      {bottle_ink_html}
-    </div>
-    <div id="bg-cut-1" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[2]}" alt="">
-      <div class="scrim-desk"></div>
-    </div>
-    <div id="bg-cut-2" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[3]}" alt="">
-      <div class="scrim-savory"></div>
-    </div>
-    <div id="bg-cut-3" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[4]}" alt="">
-      <div class="scrim-book"></div>
-    </div>"""
-
-    t0_a, t0_b = sp["title0"]
-    t1a_a, t1a_b = sp["title1a"]
-    t1b_a, t1b_b = sp["title1b"]
-    t2_a, t2_b = sp["title2"]
-    ch0, ch1 = sp["chips2"]
-
-    scenes_data = [
-        # Scene 0: Opening moment — green salad bowl edge-to-edge (concise visual anchor, zero duplicate prose)
-        (
-            f'<div class="fb-hdr"><span class="fb-kicker">{_html.escape(sp["kicker0"])}</span></div>'
-            f'<div class="fb-title-lock">'
-            f'  <span class="fb-sans">{_html.escape(t0_a)}</span>'
-            f'  <span class="fb-serif">{_html.escape(t0_b)}</span>'
-            f'</div>'
-        ),
-        # Scene 1: First speaks about bottle dressing (1A), then cuts right on "three o'clock" to desk curve (1B)
-        (
-            f'<div id="sc1-part-a" class="fb-substage">'
-            f'  <div class="fb-hdr"><span class="fb-kicker">{_html.escape(sp["kicker1a"])}</span></div>'
-            f'  <div class="fb-title-lock">'
-            f'    <span class="fb-sans">{_html.escape(t1a_a)}</span>'
-            f'    <span class="fb-serif fb-amber">{_html.escape(t1a_b)}</span>'
-            f'  </div>'
-            f'</div>'
-            f'<div id="sc1-part-b" class="fb-substage fb-part-b">'
-            f'  <div class="fb-hdr"><span class="fb-kicker">{_html.escape(sp["kicker1b"])}</span></div>'
-            f'  <div class="fb-title-lock">'
-            f'    <span class="fb-sans">{_html.escape(t1b_a)}</span>'
-            f'    <span class="fb-serif fb-coral">{_html.escape(t1b_b)}</span>'
-            f'  </div>'
-            f'  <div class="fb-curve-wrap" data-layout-ignore>'
-            f'    <svg viewBox="0 0 580 230" width="580" height="230" data-layout-ignore>'
-            f'      <line x1="45" y1="145" x2="545" y2="145" stroke="rgba(248,247,242,0.18)" stroke-width="2" stroke-dasharray="6 8"/>'
-            f'      <path id="fb-wave" d="{sp["curve_pts"]}" fill="none" stroke="{pal["terra"]}" stroke-width="5"'
-            f'            stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="900" stroke-dashoffset="900"/>'
-            f'      <circle id="fb-wave-dot" cx="{sp["curve_cx"]}" cy="{sp["curve_cy"]}" r="9" fill="{pal["terra"]}" opacity="0"/>'
-            f'    </svg>'
-            f'    <div class="fb-curve-pill" id="fb-curve-pill">{_html.escape(sp["curve_lbl"])}</div>'
-            f'  </div>'
-            f'</div>'
-        ),
-        # Scene 2: Sunlit savory salmon bowl + 2 clean timed story chips
-        (
-            f'<div class="fb-hdr"><span class="fb-kicker fb-emerald">{_html.escape(sp["kicker2"])}</span></div>'
-            f'<div class="fb-title-lock">'
-            f'  <span class="fb-sans">{_html.escape(t2_a)}</span>'
-            f'  <span class="fb-serif fb-emerald">{_html.escape(t2_b)}</span>'
-            f'</div>'
-            f'<div class="fb-chips-row">'
-            f'  <div class="fb-chip" id="fb-chip-0"><span class="chip-dot"></span>{_html.escape(ch0)}</div>'
-            f'  <div class="fb-chip" id="fb-chip-1"><span class="chip-dot"></span>{_html.escape(ch1)}</div>'
-            f'</div>'
-        ),
-        # Scene 3: Upright 3D Hardcover Book Swinging Smoothly Open + calm CTA (captions fade off cleanly!)
-        (
-            f'<div class="fb-hdr"><span class="fb-kicker">CHAPTER TWO</span></div>'
-            f'<div class="book3d-stage" data-layout-allow-overlap>'
-            f'  <div class="book3d-wrap" id="book3d-wrap" data-layout-allow-overlap>'
-            f'    <div class="book3d-pages" data-layout-allow-overlap data-layout-allow-occlusion>'
-            f'      <div class="book-pg book-left">'
-            f'        <div class="bk-pg-kicker">NOTES</div>'
-            f'        <div class="bk-pg-quote">“{_html.escape(sp["margin_quote"])}”</div>'
-            f'      </div>'
-            f'      <div class="book-pg book-right">'
-            f'        <div class="bk-ch-tag">CHAPTER TWO</div>'
-            f'        <div class="bk-title">{_html.escape(sp["book_title"])}</div>'
-            f'        <div class="bk-foot">{_html.escape(sp["cta_text"])}</div>'
-            f'      </div>'
+    """Unified full-bleed multi-cut editorial canvas matching the DgIS-YrAkxf style pattern."""
+    media_layers: list[str] = []
+    for idx_cut, uri in enumerate(uris):
+        media_layers.append(
+            f'    <div id="bg-cut-{idx_cut}" class="bg-wrap bg-full" data-layout-ignore>\n'
+            f'      <img class="bg-img" src="{uri}" alt="">\n'
+            f'      <div class="editorial-scrim"></div>\n'
             f'    </div>'
-            f'    <div class="book3d-cover" id="book3d-cover" data-layout-allow-overflow>'
-            f'      <div class="cov-face cov-front" style="background:{pal["book_bg"]};">'
-            f'        <div class="cov-brand">BALANCE BODY BLUEPRINT</div>'
-            f'        <div class="cov-title">{_html.escape(sp["book_title"])}</div>'
-            f'        <div class="cov-sub">Chapter Two Inside</div>'
-            f'      </div>'
-            f'      <div class="cov-face cov-inside-left" style="border-left: 10px solid {pal["book_bg"]};">'
-            f'        <div class="bk-pg-kicker">NOTES · CHAPTER 02</div>'
-            f'        <div class="bk-pg-quote">“{_html.escape(sp["margin_quote"])}”</div>'
-            f'        <div class="bk-pg-foot">Story-led everyday habits</div>'
-            f'      </div>'
-            f'    </div>'
-            f'  </div>'
-            f'</div>'
-            f'<div class="fb-cta-wrap">'
-            f'  {_cta_footer_html(sp["keyword"], clean_url, "fb-cta-pill")}'
-            f'  <div class="fb-site">{_html.escape(clean_url)}</div>'
-            f'</div>'
-        ),
-    ]
+        )
+    media_html = "\n" + "\n".join(media_layers)
+
+    # The closing scene carries the call to action. Without it the Reel never
+    # tells anyone to comment the keyword, and the comment-to-DM funnel — the
+    # best-converting thing in the system, and the reason the keyword is
+    # resolved in _spec_for at all — has no prompt to act on. The pill is the
+    # only chrome left in this pattern, so it is deliberately small and sits
+    # clear of the centred captions.
+    cta_html = _cta_footer_html(str(sp.get("keyword") or ""), clean_url)
 
     cursor = 0.0
-    sections = []
-    for idx, (inner, dur) in enumerate(zip(scenes_data, durs[:4])):
+    sections: list[str] = []
+    last = len(durs[:4]) - 1
+    for idx, dur in enumerate(durs[:4]):
+        body = cta_html if idx == last else ""
         sections.append(
             f'<section class="scene clip" id="scene-{idx}" data-start="{cursor:.2f}" '
-            f'data-duration="{dur:.2f}" data-track-index="{idx}">{inner}</section>'
+            f'data-duration="{dur:.2f}" data-track-index="{idx}">{body}</section>'
         )
         cursor += dur
     return media_html, "\n    ".join(sections)
@@ -708,254 +618,41 @@ def build_story_scenes(
     blog_url: str = "",
     visual_seed: str = "",
 ) -> tuple[str, str]:
-    """Unified Full-Bleed 9:16 Cinema Storytelling across every creative variant.
+    """Unified Full-Bleed Editorial Multi-Cut Pattern across every Reel.
 
-    Every Reel shares the exact same cohesive full-bleed 1080x1920 cinematography,
-    safe-zone typography hierarchy, dark vignettes, and 3D hardcover book resolve
-    so quality is uniform across the entire feed — with subtle architectural
-    overlays (`story_cinema`, `paper_journal`, `split_story`, `kinetic_poster`,
-    `data_pulse`) adding visual freshness without broken templates.
+    Every video follows one clean, cohesive visual grammar inspired by crisp
+    overhead/lifestyle creator reels: 8 bright full-bleed photography cuts with
+    smooth alternating organic motion and zero UI boxes, paper borders, doodles,
+    split frames, or 3D book popups — letting the centered kinetic word bursts
+    carry attention cleanly over vibrant topic photography.
     """
     from urllib.parse import urlsplit
 
     sp = _spec_for(topic, slides)
-    raw_b = (blog_url or "balancebodyblueprint.blogspot.com").strip()
-    if "://" not in raw_b:
-        raw_b = "https://" + raw_b
-    parsed_b = urlsplit(raw_b)
-    clean_url = (parsed_b.netloc or raw_b.split("/")[0] or "balancebodyblueprint.blogspot.com").strip()
+    pub_raw = (settings().public_url or "").strip()
+    if pub_raw and "localhost" not in pub_raw and "127.0.0.1" not in pub_raw:
+        clean_url = (urlsplit(pub_raw).netloc + "/books").strip("/")
+    else:
+        raw_b = (blog_url or "balancebodyblueprint.blogspot.com").strip()
+        if "://" not in raw_b:
+            raw_b = "https://" + raw_b
+        parsed_b = urlsplit(raw_b)
+        clean_url = (parsed_b.netloc or raw_b.split("/")[0] or "balancebodyblueprint.blogspot.com").strip()
+
     seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
     pal = pick_visual_palette(topic, seed_key=seed_key)
-    f0a, f0b, f1, f2, f3 = scene_broll_files(topic, slides, seed_key=seed_key)
-    uris = [load_scene_data_uri(f) for f in (f0a, f0b, f1, f2, f3)]
+    cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=8)
+    uris = [load_scene_data_uri(f) for f in cuts]
 
     trimmed = list(durs[:4])
     while len(trimmed) < 4:
         trimmed.append(3.5)
 
-    t0_a, t0_b = sp["title0"]
-    t1a_a, t1a_b = sp["title1a"]
-    t1b_a, t1b_b = sp["title1b"]
-    t2_a, t2_b = sp["title2"]
-    ch0, ch1 = sp["chips2"]
-    steps = sp.get("step_cards") or []
-
-    b_rows = sp.get("bottle_rows")
-    if b_rows:
-        rows_html = "".join(
-            f'<div class="bl-row{" bl-hot" if i == len(b_rows) - 1 else ""}">'
-            f'<span>{_html.escape(k)}</span>'
-            f'<span class="bl-val">{_html.escape(v)}</span>'
-            + ('<span class="bl-hi" id="bl-hi"></span>' if i == len(b_rows) - 1 else '')
-            + '</div>'
-            for i, (k, v) in enumerate(b_rows)
-        )
-        bottle_ink_html = (
-            f'<div class="bottle-label-ink" id="bottle-label-ink" data-layout-ignore>'
-            f'  <div class="bl-hdr">NUTRITION FACTS</div>'
-            f'  {rows_html}'
-            f'</div>'
-        )
-    else:
-        bottle_ink_html = (
-            f'<div class="bottle-pen-oval" id="bottle-label-ink" data-layout-ignore>'
-            f'  <svg viewBox="0 0 260 120" width="260" height="120" data-layout-ignore>'
-            f'    <ellipse id="pen-oval" cx="130" cy="60" rx="108" ry="42" fill="none"'
-            f'             stroke="{pal["accent"]}" stroke-width="3" stroke-dasharray="520" stroke-dashoffset="520"/>'
-            f'  </svg>'
-            f'</div>'
-        )
-
-    if family == "split_story":
-        media_html = f"""
-    <div id="split-stage" class="split-stage split-fullbleed" data-layout-ignore>
-      <div id="split-top" class="split-pane split-top">
-        <img id="sp-top-0a" class="bg-img" src="{uris[0]}" alt="">
-        <img id="sp-top-2"  class="bg-img sp-fade" src="{uris[3]}" alt="">
-        <img id="sp-top-3"  class="bg-img sp-fade" src="{uris[4]}" alt="">
-        <div class="scrim-film"></div>
-      </div>
-      <div id="split-rule" class="split-rule">
-        <span class="sp-rule-badge" id="sp-rule-lbl">{_html.escape(sp['time_a'])}  →  {_html.escape(sp['time_b'])}</span>
-      </div>
-      <div id="split-bot" class="split-pane split-bot">
-        <img id="sp-bot-0b" class="bg-img" src="{uris[1]}" alt="">
-        <img id="sp-bot-1"  class="bg-img sp-fade" src="{uris[2]}" alt="">
-        <div class="scrim-savory"></div>
-      </div>
-    </div>"""
-    else:
-        media_html = f"""
-    <div id="bg-cut-0a" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[0]}" alt="">
-      <div class="scrim-film"></div>
-    </div>
-    <div id="bg-cut-0b" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[1]}" alt="">
-      <div class="scrim-film"></div>
-      {bottle_ink_html}
-    </div>
-    <div id="bg-cut-1" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[2]}" alt="">
-      <div class="scrim-desk"></div>
-    </div>
-    <div id="bg-cut-2" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[3]}" alt="">
-      <div class="scrim-savory"></div>
-    </div>
-    <div id="bg-cut-3" class="bg-wrap bg-full" data-layout-ignore>
-      <img class="bg-img" src="{uris[4]}" alt="">
-      <div class="scrim-book"></div>
-    </div>"""
-
-    def _glass_steps(active_idx: int) -> str:
-        items_html = []
-        for idx_s in range(3):
-            num, hd, _sub = steps[idx_s] if idx_s < len(steps) else (f"0{idx_s+1}", "Key shift", "")
-            cls = "cin-step is-cur" if idx_s == active_idx else ("cin-step is-done" if idx_s < active_idx else "cin-step")
-            items_html.append(
-                f'<div class="{cls}"><span class="cin-snum">{_html.escape(num)}</span>'
-                f'<span class="cin-stxt">{_html.escape(hd)}</span></div>'
-            )
-        return f'<div class="cin-step-rail">{"".join(items_html)}</div>'
-
-    if family == "kinetic_poster":
-        s1_extra = _glass_steps(0)
-        s2_extra = _glass_steps(1)
-    elif family == "data_pulse":
-        s1_extra = (
-            f'<div class="cin-glass-card">'
-            f'  <span class="cin-stat-pill">{_html.escape(sp["hero_stat"])}</span>'
-            f'  <p class="cin-glass-sub">{_html.escape(sp["bottle_note"])}</p>'
-            f'</div>'
-        )
-        s2_extra = (
-            f'<div class="cin-glass-card cin-glass-sage">'
-            f'  <span class="cin-stat-pill cin-stat-sage">{_html.escape(sp["time_b"])}</span>'
-            f'  <p class="cin-glass-sub">“{_html.escape(sp["margin_quote"])}”</p>'
-            f'</div>'
-        )
-    elif family == "paper_journal":
-        s1_extra = (
-            f'<div class="cin-note-line">'
-            f'  <svg class="cin-pen-svg" viewBox="0 0 420 20" preserveAspectRatio="none" data-layout-ignore>'
-            f'    <path id="jr-ink-path" d="M 6 13 C 120 5, 290 16, 412 8" fill="none" stroke="{pal["accent"]}"'
-            f'          stroke-width="4" stroke-linecap="round" stroke-dasharray="440" stroke-dashoffset="440"/>'
-            f'  </svg>'
-            f'  <p class="cin-glass-sub">“{_html.escape(sp["bottle_note"])}”</p>'
-            f'</div>'
-        )
-        s2_extra = (
-            f'<div class="fb-chips-row">'
-            f'  <div class="fb-chip" id="fb-chip-0"><span class="chip-dot"></span>{_html.escape(ch0)}</div>'
-            f'  <div class="fb-chip" id="fb-chip-1"><span class="chip-dot"></span>{_html.escape(ch1)}</div>'
-            f'</div>'
-        )
-    elif family == "split_story":
-        s1_extra = (
-            f'<div class="cin-glass-card cin-glass-split">'
-            f'  <span class="cin-stat-pill">{_html.escape(sp["time_a"])}</span>'
-            f'  <p class="cin-glass-sub">{_html.escape(sp["bottle_note"])}</p>'
-            f'</div>'
-        )
-        s2_extra = (
-            f'<div class="cin-glass-card cin-glass-sage">'
-            f'  <span class="cin-stat-pill cin-stat-sage">{_html.escape(sp["time_b"])}</span>'
-            f'  <p class="cin-glass-sub">“{_html.escape(sp["margin_quote"])}”</p>'
-            f'</div>'
-        )
-    else:
-        s1_extra = (
-            f'<div class="cin-note-line">'
-            f'  <p class="cin-glass-sub">{_html.escape(sp["bottle_note"])}</p>'
-            f'</div>'
-        )
-        s2_extra = (
-            f'<div class="fb-chips-row">'
-            f'  <div class="fb-chip" id="fb-chip-0"><span class="chip-dot"></span>{_html.escape(ch0)}</div>'
-            f'  <div class="fb-chip" id="fb-chip-1"><span class="chip-dot"></span>{_html.escape(ch1)}</div>'
-            f'</div>'
-        )
-
-    scenes_data = [
-        # Scene 0: Unified Full-Bleed Cinema Opener (clean top safe-zone, crisp two-tone headline)
-        (
-            f'<div class="fb-hdr">'
-            f'  <span class="fb-kicker-pill">{_html.escape(sp["kicker0"])}</span>'
-            + (
-                f'<span class="cin-stat-pill">{_html.escape(sp["hero_stat"])}</span>'
-                if sp.get("hero_stat")
-                and str(sp["hero_stat"]).upper() not in str(sp["kicker0"]).upper()
-                and family in ("data_pulse", "kinetic_poster")
-                else ""
-            )
-            + f'</div>'
-            f'<div class="fb-title-lock">'
-            f'  <span class="fb-sans">{_html.escape(t0_a)}</span>'
-            f'  <span class="fb-serif">{_html.escape(t0_b)}</span>'
-            f'</div>'
-        ),
-        # Scene 1: Cause / Pattern Beat
-        (
-            f'<div class="fb-hdr"><span class="fb-kicker-pill">{_html.escape(sp["kicker1a"])}</span></div>'
-            f'<div class="fb-title-lock">'
-            f'  <span class="fb-sans">{_html.escape(t1b_a)}</span>'
-            f'  <span class="fb-serif fb-amber">{_html.escape(t1b_b)}</span>'
-            f'</div>'
-            f'{s1_extra}'
-        ),
-        # Scene 2: Practical Shift Beat
-        (
-            f'<div class="fb-hdr"><span class="fb-kicker-pill fb-kicker-emerald">{_html.escape(sp["kicker2"])}</span></div>'
-            f'<div class="fb-title-lock">'
-            f'  <span class="fb-sans">{_html.escape(t2_a)}</span>'
-            f'  <span class="fb-serif fb-emerald">{_html.escape(t2_b)}</span>'
-            f'</div>'
-            f'{s2_extra}'
-        ),
-        # Scene 3: Signature Unified 3D Hardcover Book Opening & CTA
-        (
-            f'<div class="fb-hdr"><span class="fb-kicker-pill">BALANCE BODY BLUEPRINT</span></div>'
-            f'<div class="book3d-stage" data-layout-allow-overlap>'
-            f'  <div class="book3d-wrap" id="book3d-wrap" data-layout-allow-overlap>'
-            f'    <div class="book3d-pages" data-layout-allow-overlap data-layout-allow-occlusion>'
-            f'      <div class="book-pg book-left">'
-            f'        <div class="bk-pg-kicker">NOTES</div>'
-            f'        <div class="bk-pg-quote">“{_html.escape(sp["margin_quote"])}”</div>'
-            f'      </div>'
-            f'      <div class="book-pg book-right">'
-            f'        <div class="bk-ch-tag">FULL GUIDE</div>'
-            f'        <div class="bk-title">{_html.escape(sp["book_title"])}</div>'
-            f'        <div class="bk-foot">{_html.escape(sp["cta_text"])}</div>'
-            f'      </div>'
-            f'    </div>'
-            f'    <div class="book3d-cover" id="book3d-cover" data-layout-allow-overflow>'
-            f'      <div class="cov-face cov-front" style="background:{pal["book_bg"]};">'
-            f'        <div class="cov-brand">BALANCE BODY BLUEPRINT</div>'
-            f'        <div class="cov-title">{_html.escape(sp["book_title"])}</div>'
-            f'        <div class="cov-sub">Inside This Guide</div>'
-            f'      </div>'
-            f'      <div class="cov-face cov-inside-left" style="border-left: 10px solid {pal["book_bg"]};">'
-            f'        <div class="bk-pg-kicker">KEY TAKEAWAY</div>'
-            f'        <div class="bk-pg-quote">“{_html.escape(sp["margin_quote"])}”</div>'
-            f'        <div class="bk-pg-foot">Story-led everyday habits</div>'
-            f'      </div>'
-            f'    </div>'
-            f'  </div>'
-            f'</div>'
-            f'<div class="fb-cta-wrap">'
-            f'  {_cta_footer_html(sp["keyword"], clean_url, "fb-cta-pill")}'
-            f'  <div class="fb-site">{_html.escape(clean_url)}</div>'
-            f'</div>'
-        ),
-    ]
-
-    cursor = 0.0
-    sec_html: list[str] = []
-    for idx, (inner, dur) in enumerate(zip(scenes_data, trimmed)):
-        sec_html.append(
-            f'<section class="scene clip" id="scene-{idx}" data-start="{cursor:.2f}" '
-            f'data-duration="{dur:.2f}" data-track-index="{idx}">{inner}</section>'
-        )
-        cursor += dur
-    return media_html, "\n    ".join(sec_html)
+    return _build_full_bleed_cinema(
+        topic=topic,
+        pal=pal,
+        sp=sp,
+        uris=uris,
+        durs=trimmed,
+        clean_url=clean_url,
+    )

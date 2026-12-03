@@ -133,8 +133,21 @@ def _build_pitch_reply(
     low = (label or "").lower()
     tset = set(topics)
     if description and len(description.strip()) > 30:
-        clean_desc = " ".join(description.strip().split())[:220]
-        bullets = f"Inside you get:\n• {clean_desc}\n• Educational, step-by-step routines built for real schedules"
+        clean_desc = " ".join(description.strip().split())
+        # Drop trailing incomplete Selar headings like "What's Included Inside..."
+        clean_desc = re.split(r"What's Included Inside|\u2022", clean_desc, maxsplit=1)[0].strip()
+        sents = re.split(r"(?<=[.!?])\s+", clean_desc)
+        picked: list[str] = []
+        for s in sents:
+            if s and len(" ".join(picked + [s])) <= 185:
+                picked.append(s)
+            elif not picked and s:
+                picked.append(" ".join(s.split()[:22]).rstrip(" ,;:-") + ".")
+                break
+        desc_line = " ".join(picked).strip()
+        bullets = f"Inside you get:\n• {desc_line}\n• Step-by-step routines built for busy schedules" if desc_line else (
+            "Inside you get:\n• Step-by-step routines built for busy schedules"
+        )
     elif "lifetime" in low or "access" in low or "bundle" in low:
         bullets = (
             "Inside you get:\n"

@@ -108,8 +108,14 @@ def main() -> int:
         check(f"{arch} has stage dimensions & duration",
               'data-width="1080"' in comp and 'data-height="1920"' in comp and 'data-duration="' in comp)
         check(f"{arch} has zero external CDN links", "https://" not in comp and "cdn." not in comp)
+        # The unified full-bleed pattern dropped the Playfair serif along with
+        # the rest of the editorial furniture; the kinetic word bursts carry the
+        # frame on their own now. What this check is really for is that nothing
+        # reaches for a font the render host does not have, or fetches one over
+        # the network mid-render — so assert that, not a particular typeface.
         check(f"{arch} uses safe font set",
-              "Playfair Display" in comp and "Inter" in comp and "Cascadia Mono" not in comp)
+              "Inter" in comp and "Cascadia Mono" not in comp
+              and "@import" not in comp and "fonts.googleapis" not in comp)
 
     # ── 3. MP4 <-> GIF palette optimization & Reels wrapper ─────────────────
     frames = render_image.render_reel_frames(slides, b, "energy")

@@ -92,7 +92,7 @@ _BEAT1_LEADS = {
     "myth": "Here is what actually happens.",
     "identity": "You see the pattern right here.",
     "question": "Look closer at what causes it.",
-    "anticipation": "Most people miss this detail first.",
+    "anticipation": "Look closely at what shifts:",
     "number": "Step one starts right here.",
     "specificity": "Look at why this shifts things.",
     "plain": "Here is the catch underneath.",
@@ -195,6 +195,7 @@ def _order_atoms(atoms: list[dict[str, Any]], hook_style: str) -> list[dict[str,
         if (
             kind != "hook"
             and len(text.split()) >= minimum
+            and not text.rstrip().endswith(("...", "…"))
             and not _FRAGMENT_START.search(text)
             and not _PROMO_ONLY.search(text)
             and not _SERIES_MARKER.search(text)
@@ -277,12 +278,24 @@ def craft_reel_story(
             return []
         primary = faq
         answer_norm = psych_hooks._norm(answer)
+        q_tokens = {
+            w for w in re.findall(r"[a-z]{4,}", f"{faq.get('text') or ''} {answer}".lower())
+            if w not in {"that", "this", "with", "from", "your", "when", "what", "have", "more", "most", "make"}
+        }
         supporting = [
             a for a in ordered
             if a is not faq and a.get("kind") != "faq"
             and psych_hooks._norm(str(a.get("text") or "")) not in answer_norm
             and answer_norm not in psych_hooks._norm(str(a.get("text") or ""))
-        ][:2]
+        ]
+        supporting.sort(
+            key=lambda a: (
+                len(q_tokens & set(re.findall(r"[a-z]{4,}", str(a.get("text") or "").lower()))),
+                _quality(a),
+            ),
+            reverse=True,
+        )
+        supporting = supporting[:2]
         answer_atom = {**faq, "kind": "faq_answer", "text": answer, "support": ""}
         if not supporting:
             return []
@@ -456,7 +469,7 @@ def craft_reel_story(
                 "THE ANSWER" if str(payoff_atom.get("kind") or "") == "faq_answer"
                 else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")
             ),
-            "text": b3_text,
+            "text": _short_clause(b3_text, max_words=13, punctuate=True) or b3_head,
             "support": b3_head,
             "voiceover": vo_3,
             "source_kind": str(payoff_atom.get("kind") or "tip"),
