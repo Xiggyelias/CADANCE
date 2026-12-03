@@ -170,6 +170,42 @@ check("a missing track falls back to the stills rather than failing the post",
 check("slides are long enough to read", rcv.SLIDE_SECONDS >= 4.0)
 check("clips are sized for upload, not for archival", rcv.CRF >= 20)
 
+# ── opening frame ───────────────────────────────────────────────────────────
+section("Opening frame")
+
+from cadence.content import virality  # noqa: E402
+
+HOOK = "Three habits that clear acne faster than any serum"
+
+
+def hook_score(**frames):
+    return virality.score_hook(HOOK, frames=frames)
+
+
+photo = dict(contrast=0.70, ink=0.38, texture=0.60, motion=0.04)
+card = dict(contrast=0.42, ink=0.11, texture=0.29, motion=0.01)
+empty = dict(contrast=0.12, ink=0.003, texture=0.02, motion=0.02)
+
+s_photo, _ = hook_score(**photo)
+s_card, w_card = hook_score(**card)
+check("a frame showing a real scene beats one showing only type",
+      s_photo > s_card, f"photo {s_photo} vs caption card {s_card}")
+check("a caption card is named as one",
+      any("caption card" in w.issue for w in w_card),
+      "high ink over flat fill is the scroll-past pattern")
+
+_, w_empty = hook_score(**empty)
+check("an empty frame is not also charged for being flat",
+      not any("caption card" in w.issue for w in w_empty),
+      "it is already caught for being empty; charging twice would rank it "
+      "below a card that at least says something")
+
+# Without the measurement the scorer must not invent one.
+s_blind, w_blind = virality.score_hook(HOOK, frames={"contrast": 0.42, "ink": 0.11})
+check("a missing texture reading is silence, not a penalty",
+      not any("caption card" in w.issue for w in w_blind),
+      "ffmpeg failing to produce a frame is not evidence about the frame")
+
 print(f"\n{'=' * 64}")
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:

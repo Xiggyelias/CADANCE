@@ -226,6 +226,25 @@ def _apply_frame_evidence(score: int, f: dict[str, float]
     if motion > 0.05:
         score += 4
 
+    # The scroll-past pattern, and the one the other measures are blind to: a
+    # frame that reads perfectly and shows nothing. High ink over flat fill is
+    # a caption card, and a caption card announces itself as marketing before
+    # a single word has been read — which is the decision the viewer is
+    # actually making in that first quarter second. Only penalised when the
+    # frame is carrying real type (ink), because an empty frame is already
+    # caught above and should not be charged twice.
+    texture = f.get("texture")
+    if texture is not None:
+        if texture < 0.35 and ink >= 0.02:
+            score -= 10
+            out.append(Weakness("hook", "the opening is a caption card — it "
+                                        "reads cleanly but there is nothing "
+                                        "behind the words to look at",
+                                "open on the scene photograph, full bleed, and "
+                                "let the line arrive over it", 10))
+        elif texture > 0.55:
+            score += 7
+
     return score, out
 
 
@@ -383,6 +402,28 @@ def measure_frames(video_path: str) -> dict[str, float]:
     px = list(frames[0].getdata())
     bg = stat.median[0] if stat.median else 0
     out["ink"] = sum(1 for v in px if abs(v - bg) > 60) / max(1, len(px))
+
+    # Photographic detail, which `ink` and `contrast` between them cannot see.
+    # A caption card — flat fills, a dark panel, big type — is nearly identical
+    # to a blurred copy of itself. A photograph is not. Both can score high ink
+    # and good contrast, so by the existing measures a typography card looks
+    # like a strong opening; on a phone it looks like an advert, and the thumb
+    # keeps going.
+    #
+    # Calibrated on this account's own output: a synthetic flat caption card
+    # measures 0.021 raw, rendered slides carrying a real scene 0.043-0.062,
+    # and two of three sampled reels opened at or below the flat card — one at
+    # 0.0013, which is a frame with essentially nothing in it. Scaled by 16 so
+    # that a flat card lands near a third and a photographic frame near one.
+    try:
+        from PIL import ImageFilter
+        blurred = frames[0].filter(ImageFilter.GaussianBlur(2))
+        bp = list(blurred.getdata())
+        raw = sum(abs(x - y) for x, y in zip(px, bp)) / (len(px) * 255.0)
+        out["texture"] = min(1.0, raw * 16.0)
+        blurred.close()
+    except Exception:
+        pass
 
     if len(frames) > 1:
         a, b = list(frames[0].getdata()), list(frames[1].getdata())
