@@ -296,6 +296,48 @@ check("a missing texture reading is silence, not a penalty",
       not any("caption card" in w.issue for w in w_blind),
       "ffmpeg failing to produce a frame is not evidence about the frame")
 
+# -- the planned -> ready jam ------------------------------------------------
+section("Render headroom")
+
+from cadence import memory as _mem                  # noqa: E402
+from cadence.config import settings as _settings    # noqa: E402
+
+_real_rss, _real_sys = _mem.rss_mb, _mem.system_memory
+_ceiling = _settings().max_rss_mb
+
+
+def _headroom(rss, available):
+    _mem.rss_mb = lambda: rss
+    _mem.system_memory = (lambda: {}) if available is None else (lambda: {"available_mb": available})
+    return _mem.headroom_ok(140)
+
+
+try:
+    # The jam: RSS on a long-lived CPython process is a high-water mark, so one
+    # spike parked it above the ceiling and every later render tick was refused.
+    # The queue filled to hundreds of 'planned' with nothing 'ready', and only a
+    # restart cleared it. A host with memory to spare has to win that argument.
+    check("a stale RSS high-water mark does not wedge the renderer",
+          _headroom(_ceiling + 50, 4096) is True,
+          "over the ceiling but 4 GB free on the host - refusing here is the jam")
+
+    # The guard still has to do the job it was written for.
+    check("a genuinely short host still defers",
+          _headroom(50, 120) is False,
+          "120 MB free cannot absorb a 140 MB render")
+    check("room on both counts passes",
+          _headroom(60, 4096) is True)
+    check("over the ceiling on a tight host still defers",
+          _headroom(_ceiling + 50, 300) is False,
+          "300 MB is under the 4x margin that overrides the ceiling")
+    check("a host it cannot read keeps the ceiling authoritative",
+          _headroom(_ceiling + 50, None) is False,
+          "blind and over the ceiling is the one case to stay cautious")
+finally:
+    _mem.rss_mb, _mem.system_memory = _real_rss, _real_sys
+
+
+
 print(f"\n{'=' * 64}")
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:

@@ -54,35 +54,65 @@ def system_memory() -> dict[str, float]:
 
 
 def headroom_ok(need_mb: int = 60) -> bool:
-    """Is it safe to start a job that may allocate `need_mb`?"""
+    """Is it safe to start a job that may allocate `need_mb`?
+
+    The host's free memory decides this, not our own RSS. RSS on a long-lived
+    CPython process is a high-water mark: memory freed after a reel render
+    stays in the allocator's arenas instead of going back to the OS, so RSS
+    rises across the process's life and effectively never falls. Treating it
+    as a hard stop meant one spike wedged the renderer *permanently* — every
+    tick deferred, nothing moved from 'planned' to 'ready', the planner kept
+    topping the queue up, and only a restart cleared it. The ceiling still
+    guards against our own runaway growth, but it cannot veto work on a host
+    that demonstrably has room.
+    """
     global _warned_at
+    import time
+
     ceiling = settings().max_rss_mb
-    current = rss_mb()
-
-    if current + need_mb > ceiling:
-        gc.collect()
-        current = rss_mb()
-        if current + need_mb > ceiling:
-            import time
-
-            if time.time() - _warned_at > 300:
-                _warned_at = time.time()
-                log_event(
-                    f"deferring work: RSS {current:.0f} MB + {need_mb} MB would pass "
-                    f"the {ceiling} MB ceiling",
-                    level="warn", scope="memory",
-                )
-            return False
-
     sysmem = system_memory()
-    if sysmem and sysmem.get("available_mb", 10_000) < need_mb * 1.5:
-        log_event(
-            f"deferring work: only {sysmem['available_mb']:.0f} MB free on the host",
-            level="warn", scope="memory",
-        )
+    available = sysmem.get("available_mb") if sysmem else None
+
+    # The host is genuinely short. Refuse whatever our own RSS says — this is
+    # the case the guard exists for, and deferring really is safe here.
+    if available is not None and available < need_mb * 1.5:
+        if time.time() - _warned_at > 300:
+            _warned_at = time.time()
+            log_event(
+                f"deferring work: only {available:.0f} MB free on the host",
+                level="warn", scope="memory",
+            )
         return False
 
-    return True
+    current = rss_mb()
+    if current + need_mb <= ceiling:
+        return True
+
+    reclaim()  # drop rebuildable caches, not just a bare gc.collect()
+    current = rss_mb()
+    if current + need_mb <= ceiling:
+        return True
+
+    # Over our own ceiling. Proceed anyway when the host has room to spare,
+    # rather than stall the queue forever on a number that cannot come down.
+    if available is not None and available >= need_mb * 4:
+        if time.time() - _warned_at > 300:
+            _warned_at = time.time()
+            log_event(
+                f"over the {ceiling} MB ceiling at {current:.0f} MB, but the host has "
+                f"{available:.0f} MB free — proceeding rather than stalling the queue",
+                level="warn", scope="memory",
+            )
+        return True
+
+    if time.time() - _warned_at > 300:
+        _warned_at = time.time()
+        log_event(
+            f"deferring work: RSS {current:.0f} MB + {need_mb} MB would pass "
+            f"the {ceiling} MB ceiling",
+            level="warn", scope="memory",
+        )
+    return False
 
 
 def reclaim() -> float:
