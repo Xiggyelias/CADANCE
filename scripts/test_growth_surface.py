@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Checks for the three things an account owner actually looks at.
+
+Kept apart from smoke_test.py deliberately: these cover the dashboard's
+movement figures, carousel audio, and cover typography — surfaces that are
+easy to break without any other test noticing, because nothing downstream
+depends on them being *right*, only on them existing.
+
+A movement figure is the riskiest of the three. A number that says "+21 this
+week" when the baseline is three weeks old is worse than no number at all,
+so most of what follows is about refusing to report rather than reporting.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+_tmp = tempfile.mkdtemp(prefix="cadence-growth-")
+os.environ["CADENCE_DB_PATH"] = str(pathlib.Path(_tmp) / "t.db")
+os.environ["CADENCE_MEDIA_DIR"] = str(pathlib.Path(_tmp) / "media")
+os.environ["CADENCE_DRY_RUN"] = "true"
+
+from cadence import movement                                  # noqa: E402
+from cadence.db import ex, init_db, now, q1                    # noqa: E402
+
+PASS = FAIL = 0
+FAILURES: list[str] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if condition:
+        PASS += 1
+        print(f"  ok    {name}")
+    else:
+        FAIL += 1
+        FAILURES.append(name)
+        print(f"  FAIL  {name}" + (f" — {detail}" if detail else ""))
+
+
+def section(title: str) -> None:
+    print(f"\n{title}")
+
+
+DAY = 86400
+init_db()
+ex("INSERT INTO accounts(id,handle,adapter,created_at) VALUES(1,'t','mock',?)", (now(),))
+
+
+def reading(days_ago: float, followers: int, reach: int) -> None:
+    ex("""INSERT INTO account_metrics(account_id,captured_at,followers,following,
+              media_count,reach_28d) VALUES(1,?,?,0,0,?)""",
+       (int(now() - days_ago * DAY), followers, reach))
+
+
+# ── movement ────────────────────────────────────────────────────────────────
+section("Dashboard movement")
+
+m = movement.account_movement(1)
+check("no readings means no change, not zero change",
+      m["followers"]["change"] is None and m["followers"]["direction"] == "unknown",
+      f"got {m['followers']}")
+
+reading(0, 38, 121)
+m = movement.account_movement(1)
+check("a single reading still reports no baseline",
+      m["followers"]["change"] is None,
+      "one point cannot describe a trend")
+
+ex("DELETE FROM account_metrics")
+for d, f, r in [(9, 35, 0), (7, 35, 100), (3, 36, 106), (1, 38, 120), (0, 38, 121)]:
+    reading(d, f, r)
+
+m = movement.account_movement(1)
+check("followers report the weekly change", m["followers"]["change"] == 3,
+      f"got {m['followers']['change']}")
+check("followers carry the window they describe",
+      "day" in m["followers"]["label"] or "week" in m["followers"]["label"],
+      f"got {m['followers']['label']!r}")
+check("reach prefers the week over the day",
+      m["reach_28d"]["change"] == 21,
+      f"got {m['reach_28d']['change']} — a +1 daily wobble is not the trend")
+check("reach says what a rolling window means",
+      "rolling" in (m["reach_28d"].get("note") or ""),
+      "a 28-day window moving is not 21 new people")
+check("direction is derived, not guessed", m["reach_28d"]["direction"] == "up")
+
+# A stale baseline is the failure that makes a number actively misleading.
+ex("DELETE FROM account_metrics")
+reading(40, 10, 10)
+reading(0, 38, 121)
+m = movement.account_movement(1)
+check("a 40-day-old baseline is refused for a weekly figure",
+      m["followers"]["change"] is None,
+      f"got +{m['followers']['change']} attributed to a week it did not cover")
+
+ex("DELETE FROM account_metrics")
+for d, f, r in [(8, 50, 300), (0, 44, 240)]:
+    reading(d, f, r)
+m = movement.account_movement(1)
+check("a fall is reported as a fall", m["followers"]["change"] == -6
+      and m["followers"]["direction"] == "down", f"got {m['followers']}")
+
+# ── publishing pace ─────────────────────────────────────────────────────────
+section("Publishing pace")
+
+pace = movement.publishing_movement(1)
+check("no publishing history reports no comparison", pace["change"] is None)
+
+for days_ago in (12, 11, 10):
+    ex("""INSERT INTO posts(account_id,format,topic,status,scheduled_at,
+              published_at,created_at) VALUES(1,'reel','x','published',?,?,?)""",
+       (now(), int(now() - days_ago * DAY), now()))
+for days_ago in (5, 4, 3, 2, 1):
+    ex("""INSERT INTO posts(account_id,format,topic,status,scheduled_at,
+              published_at,created_at) VALUES(1,'reel','x','published',?,?,?)""",
+       (now(), int(now() - days_ago * DAY), now()))
+pace = movement.publishing_movement(1)
+check("pace compares this week with the one before",
+      pace["value"] == 5 and pace["change"] == 2, f"got {pace}")
+
+# ── cover typography ────────────────────────────────────────────────────────
+section("Cover typography")
+
+from cadence.content.render_image import cover_display_text  # noqa: E402
+
+long_title = "Back Acne (‘Bacne’): Why Pimples Pop Up and How to Prevent and Get Rid of Them"
+out = cover_display_text(long_title)
+check("an over-long title is cut at its clause boundary",
+      out.startswith("Why Pimples") and len(out) <= 72, f"got {out!r}")
+check("the trim keeps the claim, not the label",
+      "Pimples" in out, "the half after the colon is the headline")
+
+short = "How long does it take to repair a damaged skin barrier?"
+check("a title that already reads well is untouched",
+      cover_display_text(short) == short)
+
+check("no ellipsis is appended", "…" not in out and not out.endswith("..."),
+      "a cover is a statement, not a truncated sentence")
+
+dangling = ("Choose oil-free or non-comedogenic moisturizers that feel light "
+            "on the skin and")
+trimmed = cover_display_text(dangling)
+check("a trim never ends on a dangling conjunction",
+      not trimmed.lower().split()[-1] in {"and", "or", "the", "to", "of", "on"},
+      f"got {trimmed!r}")
+
+# ── carousel audio ──────────────────────────────────────────────────────────
+section("Carousel soundtrack")
+
+from cadence.content import render_carousel_video as rcv  # noqa: E402
+
+res = rcv.render([], bed_path="", name="x")
+check("no slides is handled, not crashed", not res.ok and res.error == "no slides")
+
+res = rcv.render(["a.png", "b.png"], bed_path="/nope/missing.mp3", name="x")
+check("a missing track falls back to the stills rather than failing the post",
+      res.files == ["a.png", "b.png"] and "licensed" in res.error,
+      f"got {res}")
+
+check("slides are long enough to read", rcv.SLIDE_SECONDS >= 4.0)
+check("clips are sized for upload, not for archival", rcv.CRF >= 20)
+
+print(f"\n{'=' * 64}")
+print(f"  {PASS} passed, {FAIL} failed")
+if FAILURES:
+    print("\n  Failures:")
+    for f in FAILURES:
+        print(f"    · {f}")
+print(f"{'=' * 64}\n")
+
+import shutil   # noqa: E402
+shutil.rmtree(_tmp, ignore_errors=True)
+sys.exit(1 if FAIL else 0)

@@ -535,6 +535,9 @@ def _render_post_locked(post_id: int) -> bool:
             media = render_image.render_carousel(
                 slides, brand, topic, visual_seed=post_id,
             )
+            media, carousel_audio = _carousel_soundtrack(
+                media, account=dict(account), topic=topic, post_id=post_id,
+            )
         elif fmt == "image":
             s = slides[0]
             media = [render_image.render_single(
@@ -749,6 +752,60 @@ def _render_post_locked(post_id: int) -> bool:
         scope="pipeline",
     )
     return True
+
+
+def _carousel_soundtrack(images: list[str], *, account: dict[str, Any],
+                         topic: str, post_id: int) -> tuple[list[str], dict[str, Any]]:
+    """Put music under a carousel, by making its slides into clips.
+
+    Instagram's own catalogue cannot reach a carousel: `audio_configuration`
+    is a REELS-only parameter and the API refuses it on a CAROUSEL container.
+    What a carousel *can* hold is VIDEO children, and those play their own
+    audio — so the music has to be inside the files we upload.
+
+    That restricts the source absolutely. Baking a track into a file we
+    distribute is redistribution, so only the local royalty-free library
+    qualifies; Instagram's licensed audio is cleared for playback through
+    Instagram, not for us to encode. If no local track is available the
+    carousel ships silent, exactly as before, rather than borrowing something
+    we have no right to.
+    """
+    if len(images) < 2:
+        return images, {}
+    if not bool(account.get("carousel_audio", 1)):
+        return images, {}
+
+    from .content import render_carousel_video
+
+    choice = audio.pick_local_audio(topic=topic,
+                                    min_duration_s=render_carousel_video.SLIDE_SECONDS)
+    if not choice or not choice.local_path:
+        log_event("carousel stays silent — no local licensed track in the library "
+                  "(Instagram's catalogue cannot be attached to a carousel)",
+                  level="info", scope="render", post_id=post_id)
+        return images, {}
+
+    title = choice.title or ""
+    if choice.artist:
+        title = f"{title} — {choice.artist}" if title else choice.artist
+
+    result = render_carousel_video.render(
+        images, bed_path=choice.local_path, name=f"car{post_id}",
+        bed_title=title,
+    )
+    if not result.ok:
+        log_event(f"carousel stays silent — {result.error}",
+                  level="warn", scope="render", post_id=post_id)
+        return images, {}
+
+    log_event(f"carousel has sound: {len(result.files)} clips under "
+              f"“{title or 'a local track'}”",
+              scope="render", post_id=post_id)
+    return result.files, {
+        "source": "local_baked", "title": title,
+        "licence": choice.licence, "attribution": choice.attribution,
+        "seconds_each": result.seconds_each,
+    }
 
 
 def _rescore_rendered(post_id: int, post: dict[str, Any],

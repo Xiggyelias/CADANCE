@@ -642,6 +642,14 @@ def _add_virality_columns(conn) -> None:
     if "series_episode" not in cols:
         conn.execute("ALTER TABLE posts ADD COLUMN series_episode INTEGER DEFAULT 0")
 
+    # Carousels ship as video clips with a licensed bed under them by default.
+    # It is a column rather than a constant because it is a real trade-off:
+    # clips upload slower than stills, and an account on a thin connection may
+    # rightly want them silent.
+    acols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
+    if "carousel_audio" not in acols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN carousel_audio INTEGER DEFAULT 1")
+
 
 def _enforce_story_uniqueness(conn: sqlite3.Connection) -> None:
     """Make "no duplicate stories" a database guarantee, not a convention.

@@ -30,7 +30,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from .. import flags, memory, pipeline, scheduler
+from .. import flags, memory, movement, pipeline, scheduler
 from ..config import MAX_POSTS_PER_DAY, encrypt, settings
 from ..content import atomizer, audio, captions, hashtags, ingest, strategy
 from ..content.brand import PALETTES, Brand
@@ -548,6 +548,12 @@ def api_overview(_: bool = Auth) -> Any:
                 "publish_burst": shield["publish_3h"],
                 "publish_day": shield["publish_24h"],
             },
+            # The direction of travel, not just where it stands. A growth
+            # account's owner is asking "is this working", and a bare total
+            # cannot answer that — reach sat on screen as "121" for days
+            # while it climbed from 106.
+            "movement": movement.account_movement(aid),
+            "pace": movement.publishing_movement(aid),
             "library": atomizer.library_stats(aid),
             "revenue": flinks.revenue_summary(aid),
             "capabilities": effective_capabilities(a),

@@ -909,6 +909,7 @@ def cmd_test() -> int:
     suites = [
         root / "scripts" / "smoke_test.py",
         root / "scripts" / "test_ads_gif_hyperframes.py",
+        root / "scripts" / "test_growth_surface.py",
     ]
     for suite in suites:
         print(f"\n==> Running {suite.name}\n")

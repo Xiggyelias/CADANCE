@@ -516,6 +516,53 @@ def _dark_photo_palette(pal: Palette) -> Palette:
     )
 
 
+# A cover line has to be readable from a thumbnail in a feed, not merely fit
+# in the frame. fit_text will happily shrink to 40px to make anything fit, and
+# at that size a long article title becomes a grey block nobody reads.
+COVER_MAX_CHARS = 72
+
+# Where a title can be cut without losing the claim. An article headline
+# usually carries the subject before the punctuation and the actual promise
+# after it: "Back Acne ('Bacne'): Why Pimples Pop Up and How to Get Rid of
+# Them" is two headlines, and the second one is the one worth showing.
+_SPLITS = (": ", " — ", " – ", " - ", "? ", ". ")
+
+
+def cover_display_text(text: str, limit: int = COVER_MAX_CHARS) -> str:
+    """Shorten an over-long cover line without mangling it.
+
+    Trims at a clause boundary and keeps the half that carries the claim;
+    only falls back to cutting at a word if no boundary helps. Never adds an
+    ellipsis — a cover is a statement, and trailing dots read as a cut-off
+    sentence rather than a deliberate one.
+    """
+    t = " ".join(str(text or "").split())
+    if len(t) <= limit:
+        return t
+
+    for sep in _SPLITS:
+        if sep in t:
+            head, _, tail = t.partition(sep)
+            keep_tail = sep in (": ", " — ", " – ", " - ")
+            # Prefer the promise over the label, but only if it stands alone.
+            for candidate in ((tail, head) if keep_tail else (head, tail)):
+                c = candidate.strip(" -–—:")
+                if 18 <= len(c) <= limit:
+                    return c[0].upper() + c[1:] if c else c
+
+    words = t.split()
+    out: list[str] = []
+    for word in words:
+        if len(" ".join(out + [word])) > limit:
+            break
+        out.append(word)
+    # Never end on a word that leaves the line dangling.
+    while out and out[-1].lower() in {"and", "or", "but", "the", "a", "an",
+                                      "to", "of", "for", "with", "in", "on"}:
+        out.pop()
+    return " ".join(out) if len(out) >= 3 else t[:limit].rstrip()
+
+
 def render_cover(
     text: str, brand: Brand, topic: str, *, size=FEED, kicker: str = "",
     subtitle: str = "", page: tuple[int, int] | None = None,
@@ -555,7 +602,8 @@ def render_cover(
     head_budget = region[1] - kicker_h - gap_after_kicker - sub_budget - 40
 
     font, lines, lh = fit_text(
-        draw, text, (inner, head_budget), weight="bold", max_size=114, min_size=40
+        draw, cover_display_text(text), (inner, head_budget),
+        weight="bold", max_size=114, min_size=40
     )
     head_h = len(lines) * lh
 

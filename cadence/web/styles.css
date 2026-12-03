@@ -273,6 +273,10 @@ h1 { font-size: 23px; font-weight: 640; letter-spacing: -0.028em; }
 /* ── cards & grid ───────────────────────────────────────────────────────── */
 .grid { display: grid; gap: 14px; }
 .grid.c4 { grid-template-columns: repeat(4, 1fr); }
+/* The home stats row grew a fifth card (Followers), and a fixed four-column
+   track pushed it onto a lonely second row. Auto-fit keeps the row honest at
+   any count and any width without another breakpoint. */
+.grid.home-stats { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .grid.c3 { grid-template-columns: repeat(3, 1fr); }
 .grid.c2 { grid-template-columns: repeat(2, 1fr); }
 
@@ -378,6 +382,26 @@ h1 { font-size: 23px; font-weight: 640; letter-spacing: -0.028em; }
 }
 .stat .d.up { color: var(--sage); }
 .stat .d.down { color: var(--danger); }
+
+/* The movement chip. Sits directly under the figure, because the change is
+   read together with the total and not as an afterthought. The window stays
+   attached to the number: "+21" alone is the kind of figure that misleads. */
+.stat .move {
+  display: inline-flex; align-items: baseline; gap: 6px;
+  margin-top: 8px; padding: 3px 9px 3px 7px;
+  border-radius: 999px; font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface-3); border: 1px solid var(--line);
+  color: var(--muted);
+}
+.stat .move .arrow { font-size: 9px; line-height: 1; }
+.stat .move b { font-weight: 640; letter-spacing: -0.01em; }
+.stat .move .win { color: var(--faint); font-size: 11.5px; }
+.stat .move.up   { background: var(--sage-dim);   border-color: rgba(111,216,168,.22); color: var(--sage); }
+.stat .move.down { background: var(--danger-dim); border-color: rgba(232,121,94,.22); color: var(--danger); }
+.stat .move.flat { color: var(--muted); }
+/* No baseline is not the same as no change, and must not look like success. */
+.stat .move.none { background: transparent; border-style: dashed; color: var(--faint); }
 
 /* ── table ──────────────────────────────────────────────────────────────── */
 /* Tables scroll sideways instead of being clipped.
@@ -776,7 +800,7 @@ select { cursor: pointer; }
   box-shadow: 0 18px 38px rgba(0,0,0,0.44), 0 0 0 1px rgba(111,216,168,0.20);
 }
 .studio-card .stage {
-  position: relative; aspect-ratio: 9/16; background: #07090C;
+  position: relative; aspect-ratio: 4/5; background: #07090C;
   overflow: hidden; border-bottom: 1px solid var(--line);
 }
 .studio-card .stage::after {
@@ -784,10 +808,25 @@ select { cursor: pointer; }
   background: linear-gradient(180deg, transparent 0%, rgba(7,9,12,0.72) 100%);
   pointer-events: none;
 }
-.studio-card .stage img,
-.studio-card .stage video {
-  width: 100%; height: 100%; object-fit: cover; display: block;
+/* Every tile is 4:5, and every creative is shown whole inside it.
+   `cover` used to crop a carousel's headline off at both edges and a reel's
+   at top and bottom; `contain` shows all of it, and the blurred copy behind
+   fills the leftover space so the tile still reads as a solid block of art
+   rather than a picture floating on a grey card. */
+.studio-card .stage .art {
+  position: relative; z-index: 1;
+  width: 100%; height: 100%; object-fit: contain; display: block;
 }
+.studio-card .stage .backdrop {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; display: block;
+  filter: blur(26px) saturate(1.25) brightness(0.55);
+  transform: scale(1.18);
+  z-index: 0;
+}
+/* A video has no cheap blurred twin, so it fills the tile as before. Reel
+   covers put the hook in the middle third, which survives this crop. */
+.studio-card .stage video.art { object-fit: cover; }
 .studio-card .stage-ph {
   height: 100%; padding: 14px; display: flex; flex-direction: column;
   justify-content: space-between;

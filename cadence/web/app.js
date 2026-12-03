@@ -327,13 +327,34 @@ function setupStrip(o) {
   </div>`;
 }
 
-const statCard = (k, v, d, cls = '', extra = '') => `
+const statCard = (k, v, d, cls = '', extra = '', move = null) => `
   <div class="card stat">
     <div class="k">${esc(k)}</div>
     <div class="v ${cls}">${v}</div>
+    ${move ? moveChip(move) : ''}
     ${extra}
     ${d ? `<div class="d ${d.startsWith('+') ? 'up' : d.startsWith('-') ? 'down' : ''}">${esc(d)}</div>` : ''}
   </div>`;
+
+/* The number behind the number. A total says where the account stands; this
+   says which way it is going, which is the only thing the owner is really
+   asking. "—" when there is no baseline yet: a missing comparison must read
+   as unknown, never as zero change, or a flat week looks like a measured one. */
+function moveChip(m) {
+  if (!m) return '';
+  if (m.change === null || m.change === undefined) {
+    return `<div class="move none" title="${esc(m.label || '')}">— no baseline yet</div>`;
+  }
+  const dir = m.change > 0 ? 'up' : m.change < 0 ? 'down' : 'flat';
+  const arrow = dir === 'up' ? '▲' : dir === 'down' ? '▼' : '•';
+  const sign = m.change > 0 ? '+' : '';
+  const title = m.note ? `${m.label} — ${m.note}` : (m.label || '');
+  return `<div class="move ${dir}" title="${esc(title)}">
+    <span class="arrow">${arrow}</span>
+    <b>${sign}${fmt(m.change)}</b>
+    <span class="win">${esc(m.label || '')}</span>
+  </div>`;
+}
 
 /* ── shell rendering ──────────────────────────────────────────────────── */
 function account() {
@@ -586,11 +607,15 @@ function filmstripCard(p) {
   let stage;
   if (vid) {
     const coverVid = `${vid}${String(vid).includes('#') ? '' : '#t=0.05'}`;
-    stage = `<video src="${esc(coverVid)}" muted loop playsinline preload="metadata"
+    stage = `<video class="art" src="${esc(coverVid)}" muted loop playsinline preload="metadata"
       onmouseenter="this.play().catch(()=>{})" onmouseleave="this.pause();try{this.currentTime=0.05}catch{}"></video>
       <span class="stage-play">&#9654; Preview</span>`;
   } else if (img) {
-    stage = `<img src="${esc(img)}" alt="" loading="lazy">
+    // Two copies of the same file: one blurred to fill the tile, one shown
+    // whole on top. Tiles then share a shape without any creative being
+    // cropped — a 4:5 carousel and a 9:16 reel both arrive intact.
+    stage = `<img class="backdrop" src="${esc(img)}" alt="" aria-hidden="true" loading="lazy">
+      <img class="art" src="${esc(img)}" alt="" loading="lazy">
       <span class="stage-play">${p.slides?.length > 1 ? `${p.slides.length} slides` : 'Preview'}</span>`;
   } else {
     const hook = p.slides?.[0]?.headline || p.slides?.[0]?.text || p.title || '';
@@ -693,11 +718,17 @@ V.overview = () => {
   }</div>`;
   const todaySub = `${a.ig_synced_today ? '● IG Live Synced · ' : ''}${a.timezone || 'Local time'}`;
   html += `<div class="grid c4 home-stats">
-    ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`, todaySub, 'sage', quotaBar)}
+    ${statCard('Published today', `${fmt(today)} / ${fmt(perDay)}`, todaySub, 'sage', quotaBar,
+      a.pace)}
     ${statCard('28d Reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
-      a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync')}
+      a.profile_updated_at ? `Updated ${when(a.profile_updated_at)}` : 'Pending sync',
+      '', '', a.movement?.reach_28d)}
+    ${statCard('Followers', a.profile_updated_at ? fmt(a.followers) : '—',
+      a.movement?.readings ? `${a.movement.readings} readings` : 'Pending sync',
+      '', '', a.movement?.followers)}
     ${statCard('Reel Views', a.measured_reels ? fmt(reelPlays) : '—',
-      a.metrics_updated_at ? `${a.measured_reels || 0} tracked` : 'Pending insights', 'sage')}
+      a.metrics_updated_at ? `${a.measured_reels || 0} tracked` : 'Pending insights', 'sage',
+      '', a.movement?.reel_plays)}
     ${statCard('Next Upload', nextUploadValue(a), nextUploadDetail(a))}
   </div>`;
 
