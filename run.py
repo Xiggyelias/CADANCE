@@ -22,6 +22,7 @@
   python run.py style                  show or set the palette and layout
   python run.py preview <id>           render one post and show where the files went
   python run.py rerender               remake posts whose opening frame is too dark (--check, --limit N)
+  python run.py reach-audit            is reach restricted, or is it the creative? (--limit N)
 """
 from __future__ import annotations
 
@@ -994,6 +995,19 @@ def cmd_generate_carousels(
     return 0
 
 
+def cmd_reach_audit(handle: str = "", limit: int = 25) -> int:
+    from cadence.instagram import reach_audit
+
+    init_db()
+    acct = _pick_account_row(handle)
+    if not acct:
+        print("  No account configured yet.")
+        return 1
+    out = reach_audit.audit(int(acct["id"]), limit=limit)
+    print(reach_audit.render(out))
+    return 0
+
+
 def cmd_report(handle: str = "", save: bool = False) -> int:
     from cadence import report as rpt
 
@@ -1075,6 +1089,19 @@ def main() -> int:
             print("  usage: python run.py preview <post_id>")
             return 1
         return cmd_preview(int(sys.argv[2]))
+    if cmd == "reach-audit":
+        rest = sys.argv[2:]
+        n = 25
+        h = ""
+        for i, a in enumerate(rest):
+            if a == "--limit" and i + 1 < len(rest):
+                try:
+                    n = int(rest[i + 1])
+                except ValueError:
+                    pass
+            elif not a.startswith("--") and (i == 0 or rest[i - 1] != "--limit"):
+                h = a
+        return cmd_reach_audit(h, n)
     if cmd == "rerender":
         rest = sys.argv[2:]
         n = 0

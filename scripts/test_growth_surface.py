@@ -296,6 +296,62 @@ check("a missing texture reading is silence, not a penalty",
       not any("caption card" in w.issue for w in w_blind),
       "ffmpeg failing to produce a frame is not evidence about the frame")
 
+# -- reach restriction vs weak creative ------------------------------------
+section("Reach audit")
+
+from cadence.instagram import reach_audit as _ra       # noqa: E402
+
+
+def _audit(reach_series, *, nf_share=None, skip=None, watch=2.0):
+    a = _ra.Audit(handle="t", followers=38)
+    for i, r in enumerate(reach_series):
+        p = _ra.PostReach(post_id=i, media_id=str(i), published_at=1_700_000_000 + i * 86400,
+                          format="reel", title="t")
+        p.reach, p.views, p.watch_s, p.skip_rate = r, r, watch, skip
+        if nf_share is not None and r > 0:
+            p.breakdown_ok = True
+            p.nonfollower_reach = int(r * nf_share)
+            p.follower_reach = r - p.nonfollower_reach
+        a.posts.append(p)
+    _ra._interpret(a)
+    return a
+
+
+# The account's own shape: ~1000 views down to ~2, and nothing reaching
+# non-followers any more. That is Instagram not recommending the account, and
+# no amount of redesign puts those views back.
+_cliff = _audit([1000, 940, 1100, 880, 6, 3, 2, 2], nf_share=0.02)
+check("a reach cliff with no non-follower reach reads as restricted",
+      "restricted" in _cliff.verdict.lower() and _cliff.confidence == "high",
+      f"got {_cliff.confidence}: {_cliff.verdict[:70]}")
+check("the restricted verdict says a redesign will not fix it",
+      "not recover" in _cliff.verdict or "not being shown" in _cliff.verdict,
+      "that is the whole point of running this before rebuilding")
+
+# Small accounts often get no breakdown at all. An absent number is not a zero,
+# so the verdict has to soften rather than assert.
+_blind = _audit([1000, 940, 1100, 880, 6, 3, 2, 2], nf_share=None)
+check("a missing breakdown lowers confidence instead of guessing",
+      _blind.confidence == "medium" and "not confirmed" in _blind.verdict,
+      f"got {_blind.confidence}: {_blind.verdict[:70]}")
+
+# The opposite case, which is the one a redesign actually fixes.
+_skip = _audit([400, 420, 390, 410, 380, 400, 395, 405], nf_share=0.55, skip=0.86)
+check("intact reach with viewers bailing reads as a creative problem",
+      "creative" in _skip.verdict.lower() and "opening frame" in _skip.verdict,
+      f"got {_skip.verdict[:70]}")
+
+_ok = _audit([300, 320, 290, 310, 305, 315, 300, 295], nf_share=0.5, skip=0.4)
+check("ordinary numbers are not called a restriction",
+      "restriction" not in _ok.verdict.lower() or "No restriction" in _ok.verdict,
+      f"got {_ok.verdict[:70]}")
+
+check("too little history refuses to call it either way",
+      _audit([100, 2], nf_share=0.5).confidence == "low",
+      "two posts is not a trend")
+
+
+
 # -- the planned -> ready jam ------------------------------------------------
 section("Render headroom")
 
