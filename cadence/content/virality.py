@@ -236,12 +236,28 @@ def _apply_frame_evidence(score: int, f: dict[str, float]
     texture = f.get("texture")
     if texture is not None:
         if texture < 0.35 and ink >= 0.02:
-            score -= 10
-            out.append(Weakness("hook", "the opening is a caption card — it "
-                                        "reads cleanly but there is nothing "
-                                        "behind the words to look at",
-                                "open on the scene photograph, full bleed, and "
-                                "let the line arrive over it", 10))
+            # Flat for one of two opposite reasons, and saying the wrong one
+            # sends the fix in the wrong direction. Measured across this
+            # account's reels, the ones that fail here are almost all real
+            # photographs shot at a mean luminance under 0.18 — not caption
+            # cards at all. Telling the renderer to "use a photograph" when it
+            # already is one is how a metric starts lying.
+            if f.get("lum", 1.0) < 0.22:
+                score -= 10
+                out.append(Weakness("hook", "the opening is too dark to "
+                                            "register — there is a real scene "
+                                            "there and none of it reads on a "
+                                            "phone held outdoors",
+                                    "lift the scene exposure before the type "
+                                    "goes on", 10))
+            else:
+                score -= 10
+                out.append(Weakness("hook", "the opening is a caption card — "
+                                            "it reads cleanly but there is "
+                                            "nothing behind the words to look "
+                                            "at",
+                                    "open on the scene photograph, full bleed, "
+                                    "and let the line arrive over it", 10))
         elif texture > 0.55:
             score += 7
 
@@ -396,6 +412,11 @@ def measure_frames(video_path: str) -> dict[str, float]:
     stat = ImageStat.Stat(frames[0])
     # Luminance spread, normalised. A frame of flat mid-grey scores near zero.
     out["contrast"] = min(1.0, (stat.stddev[0] if stat.stddev else 0) / 80.0)
+
+    # Overall brightness, which decides whether a flat frame is flat because it
+    # carries no picture or because the picture is too dark to see. Those need
+    # opposite fixes, so the two must not be reported as one fault.
+    out["lum"] = (stat.mean[0] if stat.mean else 0) / 255.0
 
     # Ink: how much of the frame is far from the background level. Text on a
     # backdrop reads as a small, high-deviation minority of pixels.

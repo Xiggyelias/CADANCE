@@ -182,9 +182,10 @@ def hook_score(**frames):
     return virality.score_hook(HOOK, frames=frames)
 
 
-photo = dict(contrast=0.70, ink=0.38, texture=0.60, motion=0.04)
-card = dict(contrast=0.42, ink=0.11, texture=0.29, motion=0.01)
-empty = dict(contrast=0.12, ink=0.003, texture=0.02, motion=0.02)
+photo = dict(contrast=0.70, ink=0.38, texture=0.60, motion=0.04, lum=0.50)
+card = dict(contrast=0.42, ink=0.11, texture=0.29, motion=0.01, lum=0.60)
+dark = dict(contrast=0.42, ink=0.13, texture=0.31, motion=0.01, lum=0.15)
+empty = dict(contrast=0.12, ink=0.003, texture=0.02, motion=0.02, lum=0.90)
 
 s_photo, _ = hook_score(**photo)
 s_card, w_card = hook_score(**card)
@@ -193,6 +194,18 @@ check("a frame showing a real scene beats one showing only type",
 check("a caption card is named as one",
       any("caption card" in w.issue for w in w_card),
       "high ink over flat fill is the scroll-past pattern")
+
+# The two ways a frame can be flat need opposite fixes, so they must not be
+# reported as one fault: most of this account's failures are real photographs
+# shot too dark, and telling the renderer to "use a photograph" wastes the note.
+_, w_dark = hook_score(**dark)
+check("a dark photograph is not called a caption card",
+      not any("caption card" in w.issue for w in w_dark)
+      and any("too dark" in w.issue for w in w_dark),
+      f"got {[w.issue[:40] for w in w_dark]}")
+check("the dark-frame fix is about exposure, not about using a photo",
+      any("exposure" in w.fix for w in w_dark),
+      "there is already a photograph there")
 
 _, w_empty = hook_score(**empty)
 check("an empty frame is not also charged for being flat",

@@ -291,10 +291,37 @@ _TOPIC_FALLBACKS: dict[str, dict[str, Any]] = {
 
 @lru_cache(maxsize=24)
 def load_scene_data_uri(filename: str) -> str:
-    """Embed a bundled 9:16 lifestyle scene JPEG directly into standalone HTML."""
+    """Embed a bundled 9:16 lifestyle scene JPEG directly into standalone HTML.
+
+    Exposure is corrected on the way in. The library is inconsistent enough
+    that the same renderer produces one reel opening on warm, legible food and
+    another on a night kitchen at a mean luminance of 37 — a frame that is
+    simply blank on a phone outdoors. Reels went through here without ever
+    meeting the correction the stills get, which is why the two surfaces did
+    not look like the same account.
+    """
     p = settings().assets_path / "scenes" / filename
     if not p.exists():
         return ""
+    try:
+        import io
+
+        from PIL import Image
+
+        from .render_image import EXPOSURE_FLOOR, normalise_exposure
+
+        with Image.open(p) as src:
+            img = src.convert("RGB")
+        lifted = normalise_exposure(img, EXPOSURE_FLOOR)
+        if lifted is not img:
+            buf = io.BytesIO()
+            lifted.save(buf, format="JPEG", quality=88, optimize=True)
+            raw = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/jpeg;base64,{raw}"
+    except Exception:
+        # A photograph that will not open or lift is still better embedded as
+        # it is than dropped — the reel keeps its scene.
+        pass
     raw = base64.b64encode(p.read_bytes()).decode("ascii")
     return f"data:image/jpeg;base64,{raw}"
 
