@@ -320,8 +320,13 @@ def job_ingest() -> dict[str, Any]:
         res = ingest.poll_all(account_id)
         report["polled"] += res["sources"]
         report["articles"] += res["added"]
-        if res["added"]:
-            report["announced"] += _announce_new_article(account_id, int(res["added"]))
+        # Every pass, not only when the feed brought something in. The link
+        # has to exist before it can be pasted into a Story sticker, and on an
+        # account whose blog has not published since deploy there is no 'new article'
+        # moment to create it on — so it never appeared and /l/latest 404'd.
+        # The call is idempotent: it no-ops when the link already points at the
+        # newest post, and only announces when the destination actually moves.
+        report["announced"] += _announce_new_article(account_id, int(res["added"]))
         report["atoms"] += atomizer.atomise_pending(account_id, limit=6)
         try:
             atomizer.enrich_with_llm(account_id, batch=8)
@@ -357,6 +362,14 @@ def _announce_new_article(account_id: int, added: int) -> int:
         link = flinks.point_latest_link(
             account_id, url=str(article["url"]), title=str(article.get("title") or ""),
         )
+
+        # Creating the link for the first time is setup, not news: point_latest_link
+        # logs that itself. Shouting “New on the blog” here as well would announce
+        # whatever happened to be the newest post at deploy time, however old, and
+        # the dashboard would raise an alert for it. Announce a *move*.
+        if before is None:
+            return 0
+
         log_event(
             f"New on the blog: {str(article.get('title') or 'Untitled')[:180]}",
             level="info", scope="blog", account_id=account_id,
