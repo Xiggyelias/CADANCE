@@ -81,6 +81,108 @@ def create_rule(
     )
 
 
+# --- Story -> Reel -------------------------------------------------------
+#
+# A Story teaser cannot carry a tappable link. Meta's Graph API publishes a
+# Story as an image or a video and nothing else: there is no field for a link
+# sticker, a poll or a location, so the only link a published Story can offer
+# is one the owner pastes in by hand, which then rots.
+#
+# What the API *does* give is the reply. A reply to a Story arrives as an
+# ordinary inbound DM, and a DM may contain a link that opens in the app. So
+# the loop is closed the other way round: the Story asks for a one-word reply,
+# and the reply is answered with the Reel.
+#
+# The keyword is stable so the wording never has to change, and the rule it
+# points at is repointed every time a Reel publishes — the same trick as the
+# always-newest blog link.
+REEL_KEYWORD_CHOICES = ("WATCH", "REELS", "VIDEO")
+_REEL_RULE_META = "reel_dm_rule:{account_id}"
+
+
+def _reel_rule(account_id: int) -> dict[str, Any] | None:
+    """The rule that answers a Story reply with the newest Reel, if it exists."""
+    row = q1("SELECT value FROM meta WHERE key=?", (_REEL_RULE_META.format(account_id=account_id),))
+    if not row or not row["value"]:
+        return None
+    rule = q1(
+        "SELECT * FROM dm_rules WHERE id=? AND account_id=?",
+        (int(row["value"]), account_id),
+    )
+    if not rule:
+        # Deleted from the dashboard. Forget the pointer rather than
+        # resurrecting something the owner removed on purpose.
+        ex("DELETE FROM meta WHERE key=?", (_REEL_RULE_META.format(account_id=account_id),))
+        return None
+    return dict(rule)
+
+
+def reel_keyword(account_id: int) -> str:
+    """The word a Story should ask for. Stable once chosen."""
+    rule = _reel_rule(account_id)
+    if rule:
+        return str(rule.get("keyword") or "").upper()
+    taken = {
+        str(r["keyword"] or "").upper()
+        for r in q("SELECT keyword FROM dm_rules WHERE account_id=?", (account_id,))
+    }
+    return next((k for k in REEL_KEYWORD_CHOICES if k not in taken), REEL_KEYWORD_CHOICES[0])
+
+
+def reel_rule_is_ready(account_id: int) -> bool:
+    """True when a Story reply would actually be answered with a Reel link.
+
+    Checked before a Story prints "reply WATCH", because a Story promising a
+    link that nothing answers is worse than one that says nothing.
+    """
+    rule = _reel_rule(account_id)
+    if not rule or not int(rule.get("active") or 0):
+        return False
+    return "http" in str(rule.get("reply_text") or "")
+
+
+def point_reel_rule(account_id: int, *, permalink: str, title: str = "") -> int:
+    """Aim the Story-reply rule at this Reel. Returns the rule id, or 0.
+
+    The permalink goes in raw rather than through a tracked redirect. A
+    /l/ hop opens the phone's browser, which then has to hand the Reel back
+    to the app and often loses it; the point of this DM is that the tap
+    lands on the video. Instagram's own insights already attribute the view.
+    """
+    permalink = str(permalink or "").strip()
+    if not permalink.startswith(("http://", "https://")):
+        return 0
+
+    headline = str(title or "").strip().rstrip(".")[:90]
+    opener = f"Here it is — {headline}:" if headline else "Here it is:"
+    body = f"{opener}\n{permalink}"
+
+    existing = _reel_rule(account_id)
+    if existing:
+        ex(
+            "UPDATE dm_rules SET reply_text=?, active=1 WHERE id=?",
+            (body, existing["id"]),
+        )
+        return int(existing["id"])
+
+    keyword = reel_keyword(account_id)
+    rule_id = create_rule(
+        account_id, keyword,
+        reply_text=body,
+        public_reply="Sent it over — check your DMs ✅",
+    )
+    ex(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+        (_REEL_RULE_META.format(account_id=account_id), str(rule_id)),
+    )
+    log_event(
+        f"replying to “{keyword}” with the newest Reel from now on — "
+        "Story teasers ask for that word, and a Story reply arrives as a DM",
+        scope="dm", account_id=account_id,
+    )
+    return int(rule_id)
+
+
 TOPIC_KEYWORD = {
     "skincare": "RESET", "energy": "ENERGY", "weight_loss": "BLUEPRINT",
     "nutrition": "MEALS", "fitness": "WORKOUT", "wellbeing": "ROUTINE",

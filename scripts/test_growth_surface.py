@@ -394,6 +394,82 @@ finally:
 
 
 
+section("Story to Reel")
+
+# A Story published through the Graph API cannot carry a tappable link, so the
+# loop runs the other way: the Story asks for a one-word reply, and the reply
+# arrives as a DM that *can* carry one. These checks cover the two ways that
+# goes wrong - promising a link nothing answers, and answering with the wrong
+# Reel after a newer one publishes.
+from cadence.growth import dm as _dm                          # noqa: E402
+
+REEL_A = "https://www.instagram.com/reel/AAAAAAAAAAA/"
+REEL_B = "https://www.instagram.com/reel/BBBBBBBBBBB/"
+_acct = {"id": 1, "handle": "t", "status": "active"}
+
+check("with no rule yet, a Story is not allowed to promise a link",
+      _dm.reel_rule_is_ready(1) is False,
+      "a Story saying 'reply WATCH' that nothing answers is worse than silence")
+
+check("a permalink that is not a URL is refused",
+      _dm.point_reel_rule(1, permalink="pending", title="x") == 0
+      and _dm.reel_rule_is_ready(1) is False)
+
+_rule_id = _dm.point_reel_rule(1, permalink=REEL_A, title="Three signs you are dehydrated.")
+check("publishing a Reel arms the Story-reply keyword",
+      _rule_id > 0 and _dm.reel_rule_is_ready(1) is True)
+check("the keyword is one a viewer can remember and type",
+      _dm.reel_keyword(1) == "WATCH")
+
+_body, _matched = _dm.build_book_catalog_dm(_acct, "WATCH")
+check("replying with the keyword returns the Reel itself",
+      REEL_A in _body,
+      f"got: {_body[:80]!r}")
+check("the reply names which Reel it is sending",
+      "dehydrated" in _body.lower())
+check("the link is raw, not a tracked redirect that opens a browser",
+      "/l/" not in _body.split(REEL_A)[0])
+
+_dm.point_reel_rule(1, permalink=REEL_B, title="Two minutes before bed.")
+_body2, _ = _dm.build_book_catalog_dm(_acct, "WATCH")
+check("a newer Reel repoints the same keyword rather than adding another",
+      REEL_B in _body2 and REEL_A not in _body2)
+check("repointing keeps the keyword stable",
+      _dm.reel_keyword(1) == "WATCH"
+      and q1("SELECT COUNT(*) n FROM dm_rules WHERE account_id=1 "
+             "AND keyword IN ('WATCH','REELS','VIDEO')")["n"] == 1)
+
+check("a reply that merely contains the word is not a request",
+      _dm._matches("WATCH", "still watching it, thanks") is False,
+      "word-boundary matching is what keeps this from firing on chatter")
+
+# A second account whose book already claimed WATCH must not collide.
+ex("INSERT INTO accounts(id,handle,adapter,created_at) VALUES(2,'u','mock',?)", (now(),))
+_dm.create_rule(2, "WATCH", reply_text="an existing offer")
+check("a keyword already in use is stepped over, not overwritten",
+      _dm.reel_keyword(2) == "REELS")
+_dm.point_reel_rule(2, permalink=REEL_A, title="x")
+check("the pre-existing rule still says what it said",
+      str(q1("SELECT reply_text t FROM dm_rules WHERE account_id=2 "
+             "AND keyword='WATCH'")["t"]) == "an existing offer")
+
+# The teaser frame itself: every keyword pill in the Story renderer has to be
+# overridable. The default wording tells the viewer to comment on a Reel they
+# are not looking at - the dead end this change exists to remove.
+import inspect                                                # noqa: E402
+from cadence.content import render_image as _ri                # noqa: E402
+
+check("the Story renderer takes the pill wording from its caller",
+      "cta_label" in inspect.signature(_ri.render_story_frame).parameters)
+
+_src = inspect.getsource(_ri.render_story_frame)
+_hard = [ln.strip() for ln in _src.splitlines()
+         if "COMMENT {keyword" in ln and "pill or" not in ln]
+check("no Story layout still hard-codes 'comment on the Reel'",
+      not _hard,
+      f"{len(_hard)} pill(s) ignore the caller: {_hard[:1]}")
+
+
 print(f"\n{'=' * 64}")
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:

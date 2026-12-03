@@ -1038,10 +1038,19 @@ def render_single(text: str, brand: Brand, topic: str, *, support: str = "",
 
 def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = "",
                        support: str = "", visual_seed: int | str = 0,
-                       exclude_photos: tuple[str, ...] = ()) -> str:
-    """Render an Instagram Story teaser frame with rotating editorial layouts & unique imagery."""
+                       exclude_photos: tuple[str, ...] = (),
+                       cta_label: str = "") -> str:
+    """Render an Instagram Story teaser frame with rotating editorial layouts & unique imagery.
+
+    `cta_label` replaces the keyword pill's wording. The default tells the
+    viewer to comment on a Reel, which only works if they are already looking
+    at one; a Story teaser is read somewhere else entirely, so the caller
+    passes the instruction that fits where the viewer actually is.
+    """
     import re as _re
     from .anim_worlds import _visual_rotation_index
+
+    pill = cta_label.strip().upper()
 
     pal = brand.palette_for(topic)
     m_seed = _re.search(r"(\d+)", str(visual_seed or ""))
@@ -1063,7 +1072,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             img = render_cta(
                 brand, topic, size=STORY, headline=text, keyword=keyword,
                 instruction=support,
-                keyword_label=f"COMMENT {keyword.upper()} ON THE REEL",
+                keyword_label=pill or f"COMMENT {keyword.upper()} ON THE REEL",
                 visual_seed=visual_seed,
             )
         else:
@@ -1102,7 +1111,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             y = draw_lines(draw, slines, margin + 8, y, sfont, slh, draw_pal.ink_soft)
         if keyword:
             chip(draw, (margin + 8, y + 36),
-                 f"COMMENT {keyword.upper()} FOR THE GUIDE ↓", draw_pal, filled=True, size=32)
+                 pill or f"COMMENT {keyword.upper()} FOR THE GUIDE ↓", draw_pal, filled=True, size=32)
         footer(draw, STORY, brand.handle, draw_pal)
         return save(bg, _out_path("story"))
 
@@ -1136,7 +1145,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             y = draw_lines(draw, slines, margin + 8, y, sfont, slh, draw_pal.ink_soft)
         if keyword:
             chip(draw, (margin + 8, y + 36),
-                 f"COMMENT {keyword.upper()} ON THIS REEL →", draw_pal, filled=True, size=31)
+                 pill or f"COMMENT {keyword.upper()} ON THIS REEL →", draw_pal, filled=True, size=31)
         footer(draw, STORY, brand.handle, draw_pal)
         return save(bg, _out_path("story"))
 
@@ -1154,7 +1163,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             y = draw_lines(draw, slines[:3], margin + 8, y, sfont, slh, draw_pal.ink_soft)
         if keyword:
             chip(draw, (margin + 8, min(h - 370, y + 52)),
-                 f"COMMENT {keyword.upper()} BELOW ↓", draw_pal, filled=True, size=34)
+                 pill or f"COMMENT {keyword.upper()} BELOW ↓", draw_pal, filled=True, size=34)
         footer(draw, STORY, brand.handle, draw_pal)
         return save(bg, _out_path("story"))
 
@@ -1171,7 +1180,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
     if keyword:
         y += 48
         chip(draw, (margin, min(y, h - 420)),
-             f"COMMENT {keyword.upper()} ON THE REEL ↓", draw_pal, filled=True, size=34)
+             pill or f"COMMENT {keyword.upper()} ON THE REEL ↓", draw_pal, filled=True, size=34)
     footer(draw, STORY, brand.handle, draw_pal)
     return save(bg, _out_path("story"))
 

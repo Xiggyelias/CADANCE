@@ -1155,9 +1155,36 @@ def publish_post(post_id: int) -> bool:
     _sync_mongo("publish", wait=True)
     log_event(f"published post {post_id} → {result.permalink or result.media_id}",
               scope="pipeline", account_id=account_id)
-    if post["format"] == "reel" and (bool(account["autopilot"]) or flags.autopilot()):
-        _queue_reel_story_teaser(dict(account), dict(post))
+    if post["format"] == "reel":
+        # Do this before the teaser, so the word the Story prints is the word
+        # the inbox will actually answer.
+        _aim_reel_rule(account_id, post_id, str(result.permalink or ""),
+                       str(post["title"] or ""))
+        if bool(account["autopilot"]) or flags.autopilot():
+            _queue_reel_story_teaser(dict(account), dict(post))
+    elif post["format"] == "story" and post["source_post_id"]:
+        # A Story is what sends people to the inbox, so while this one is on
+        # screen the keyword must answer with the Reel *it* is teasing, not
+        # with whatever published most recently.
+        src = q1(
+            "SELECT id, title, permalink FROM posts WHERE id=? AND account_id=?",
+            (int(post["source_post_id"]), account_id),
+        )
+        if src and src["permalink"]:
+            _aim_reel_rule(account_id, int(src["id"]), str(src["permalink"]),
+                           str(src["title"] or ""))
     return True
+
+
+def _aim_reel_rule(account_id: int, post_id: int, permalink: str, title: str) -> None:
+    """Point the Story-reply keyword at one Reel. Never fatal to a publish."""
+    if not permalink:
+        return
+    try:
+        dm.point_reel_rule(account_id, permalink=permalink, title=title)
+    except Exception as exc:
+        log_event(f"could not aim the Story-reply rule at post {post_id}: {exc}",
+                  level="warn", scope="pipeline", account_id=account_id)
 
 
 def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any]) -> None:
@@ -1196,13 +1223,26 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
         headline = str(reel_post.get("title") or "New Reel just dropped").strip()[:110]
         handle = str(account.get("handle") or brand.handle or "").strip().lstrip("@")
         profile = f"@{handle}" if handle else "your profile"
-        support = f"Open {profile}'s profile and tap this Reel."
+        # A Story cannot carry a tappable link through the Graph API, and
+        # "go and find it on my profile" loses almost everyone. A reply can
+        # be answered with a link, so ask for the reply.
+        reel_kw = ""
+        if dm.reel_rule_is_ready(account_id):
+            reel_kw = dm.reel_keyword(account_id)
+        if reel_kw:
+            # The pill already carries the instruction; the line above it is
+            # for saying what they get, not for repeating the ask.
+            support = "The full breakdown is in today's Reel."
+            cta_label = f"REPLY {reel_kw} FOR THE LINK ↓"
+        else:
+            support = f"Open {profile}'s profile and tap this Reel."
+            cta_label = ""
         story_slides = [{
             "type": "cover", "text": headline, "support": support,
-            "keyword": kw,
+            "keyword": reel_kw or kw, "cta_label": cta_label,
         }]
         story_title = f"Story: {headline}"[:180]
-        fingerprint = story_content_fingerprint(story_title, story_slides, kw)
+        fingerprint = story_content_fingerprint(story_title, story_slides, reel_kw or kw)
         if not fingerprint:
             return
         existing = q1(
@@ -1223,9 +1263,10 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
             seed_key=f"reel{reel_id}",
         )[:1]
         frame = render_image.render_story_frame(
-            headline, brand, topic, keyword=kw, support=support,
+            headline, brand, topic, keyword=reel_kw or kw, support=support,
             visual_seed=f"story-{reel_id}-{topic}",
             exclude_photos=reel_open,
+            cta_label=cta_label,
         )
         ex(
             """INSERT INTO posts(account_id,article_id,format,topic,hook_style,title,
@@ -1240,7 +1281,7 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
                 "",
                 jdump(story_slides),
                 jdump([frame]),
-                kw,
+                reel_kw or kw,
                 now() + 2700,
                 now(),
                 fingerprint,
