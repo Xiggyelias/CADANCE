@@ -402,7 +402,7 @@ def craft_reel_story(
             ("02", s2_head, _short_clause(b2_text, max_words=10, punctuate=False)),
             ("03", s3_head, s3_body),
         ],
-        "hero_stat": stat_badge or topic_label,
+        "hero_stat": stat_badge or header_kicker,
     }
 
     hook_vo = _short_clause(hook, max_words=16, punctuate=True)

@@ -948,6 +948,14 @@ def cmd_generate_reels(
     res = strategy.generate_reels(aid, pipeline.brand_for(acct), count=count, days=days)
     print(f"\n  @{acct['handle']}: created {res['created']}/{res['requested']} unique Reel(s)"
           f" (skipped {res['skipped_dupes']} duplicate candidates)")
+    # "created 0/10" with no reason reads as a failure, and the usual reason is
+    # not one: the planner is holding a rolling buffer and declining to queue
+    # months of posts nobody asked for. Say so, with the numbers, so the next
+    # move is obvious instead of a guess.
+    if res.get("queue_full"):
+        print(f"  Nothing queued: {res['queued']} post(s) already waiting against a "
+              f"buffer of {res['queue_limit']} ({acct['posts_per_day']:g}/day × 3).")
+        print("  Publish or drop some of the queue before adding more.")
     for pid in res["post_ids"]:
         row = q1("SELECT title, topic FROM posts WHERE id=?", (pid,))
         if row:
