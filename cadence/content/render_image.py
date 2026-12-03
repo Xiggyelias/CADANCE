@@ -296,8 +296,14 @@ def scene_backdrop_image(
     topic: str, size: tuple[int, int], index: int = 0, *,
     total_slides: int = 4, scrim: tuple[int, int, int] = (11, 14, 18), scrim_alpha: float = 0.58,
     visual_seed: int | str = 0, exclude: tuple[str, ...] = (),
+    prefer: str = "",
 ) -> Image.Image | None:
-    """Load an editorial scene photo progressing from tension to resolution across slides."""
+    """Load an editorial scene photo progressing from tension to resolution across slides.
+
+    `prefer` pins one photograph by filename, for a caller that has to match a
+    frame somebody else already chose -- the Reel cover, which has to show the
+    same scene the video opens on.
+    """
     try:
         from .anim_worlds import SCENE_BROLL, SCENE_PHOTOS, _TOPIC_POOL, _visual_rotation_index
 
@@ -326,6 +332,10 @@ def scene_backdrop_image(
             fname = close
         else:
             fname = open_pool[(offset + index) % len(open_pool)]
+        if prefer:
+            pinned = settings().assets_path / "scenes" / prefer
+            if pinned.exists():
+                fname = prefer
         photo_p = settings().assets_path / "scenes" / fname
         if not photo_p.exists():
             return None
@@ -990,6 +1000,57 @@ def save(img: Image.Image, path: pathlib.Path, *, quality: int = 90) -> str:
              subsampling=1)
     img.close()
     return str(path)
+
+
+def render_reel_cover(
+    headline: str, brand: Brand, topic: str, *, handle: str = "",
+    photo: str = "", visual_seed: int | str = 0, kicker: str = "",
+) -> Image.Image:
+    """The still that fronts a Reel in the grid and the Reels tab.
+
+    Not a frame of the video. thumb_offset=0 takes the literal first frame,
+    and the first frame of a kinetic caption is the first two words of a
+    sentence -- "Picture your" -- which is a worse advert for the Reel than
+    the photograph alone would be. This draws the whole line, once, over the
+    same scene the video opens on.
+
+    Everything that has to be read sits in the middle of the frame, because
+    the grid crops a 9:16 cover towards its centre and anything near the top
+    or bottom edge can be cut away.
+    """
+    w, h = STORY
+    pal = brand.palette_for(topic)
+    bg = scene_backdrop_image(
+        topic, STORY, index=0, total_slides=4, scrim=(9, 12, 16),
+        scrim_alpha=0.34, visual_seed=visual_seed, prefer=photo,
+    )
+    if bg is None:
+        bg = Image.new("RGB", STORY, pal.bg)
+    draw_pal = _dark_photo_palette(pal)
+    draw = ImageDraw.Draw(bg)
+
+    inner = w - MARGIN * 2
+    kicker = (kicker or topic or "").replace("_", " ").upper()[:28]
+
+    # The safe band: the middle 60% of the frame, which survives a centre crop
+    # to 4:5 or to a square.
+    band_top, band_bottom = int(h * 0.20), int(h * 0.80)
+    font, lines, lh = fit_text(draw, headline, (inner, band_bottom - band_top - 180),
+                               weight="bold", max_size=104, min_size=44)
+    text_h = len(lines) * lh
+    chip_h = 0
+    if kicker:
+        chip_h = 86
+    block_h = text_h + chip_h
+    y = band_top + max(0, (band_bottom - band_top - block_h) // 2)
+
+    if kicker:
+        _, ch = chip(draw, (MARGIN, y), kicker, draw_pal, filled=True, size=28)
+        y += ch + 34
+    draw_lines(draw, lines, MARGIN, y, font, lh, draw_pal.ink, max_w=inner)
+
+    footer(draw, STORY, handle or brand.handle, draw_pal)
+    return bg
 
 
 def render_carousel(

@@ -526,6 +526,84 @@ check("the cover badge no longer names the strategy that produced the post",
       f"still printing: {_jargon}")
 
 
+section("Reel cover")
+
+# Instagram's default cover is thumb_offset=0 - the literal first frame. The
+# Reels now open on a kinetic caption, so frame zero is the first two words of
+# a sentence ("Picture your"), which is what the owner was seeing in the grid.
+import os as _os                                              # noqa: E402
+import pathlib as _pl                                         # noqa: E402
+from cadence.instagram.base import MediaSpec as _Spec          # noqa: E402
+from cadence.instagram.graph import GraphAdapter as _Graph     # noqa: E402
+
+_sent: dict = {}
+
+
+class _FakeGraph(_Graph):
+    def __init__(self):            # no network, no token
+        self.ig_user_id = "17841400000000000"
+
+    def _public_url(self, local_path):
+        return "https://example.test/m/" + _os.path.basename(local_path)
+
+    def post(self, _path, **params):
+        _sent.clear()
+        _sent.update(params)
+        return {"id": "container-1"}
+
+
+_cover = _pl.Path(_tmp) / "media" / "reel99_cover.jpg"
+_cover.parent.mkdir(parents=True, exist_ok=True)
+_cover.write_bytes(b"not really a jpeg, but it is on disk")
+
+_FakeGraph()._container_reel(_Spec(format="reel", files=["reel99.mp4"],
+                                   caption="c", cover_file=str(_cover)))
+check("a Reel with a drawn cover sends it as the cover",
+      _sent.get("cover_url", "").endswith("/m/reel99_cover.jpg"),
+      f"sent: {_sent.get('cover_url')!r}")
+check("thumb_offset is dropped when a cover is sent",
+      "thumb_offset" not in _sent,
+      "Meta ignores it anyway, and sending both only invites confusion")
+
+_FakeGraph()._container_reel(_Spec(format="reel", files=["reel99.mp4"], caption="c"))
+check("with no cover drawn it still falls back to the first frame",
+      _sent.get("thumb_offset") == 0 and "cover_url" not in _sent)
+
+_FakeGraph()._container_reel(_Spec(format="reel", files=["reel99.mp4"], caption="c",
+                                   cover_file=str(_cover) + ".missing"))
+check("a cover path that is not on disk is not advertised to Instagram",
+      "cover_url" not in _sent and _sent.get("thumb_offset") == 0,
+      "Meta would fetch the URL and fail the container")
+
+# The grid crops a 9:16 cover towards its centre, so the words have to live in
+# the middle of the frame.
+from cadence.content import render_image as _ri2               # noqa: E402
+from cadence.pipeline import brand_for as _brand_for           # noqa: E402
+
+_b = _brand_for({"id": 1, "handle": "t"})
+_img = _ri2.render_reel_cover("Three signs your skin barrier is gone", _b,
+                              "skincare", handle="t", visual_seed="reel7",
+                              kicker="THE ILLUSION")
+check("the cover is a full 9:16 frame", _img.size == _ri2.STORY)
+
+_px = _img.convert("L")
+_w, _h = _px.size
+
+
+def _brightest(y0: int, y1: int) -> int:
+    from PIL import ImageStat
+    return int(ImageStat.Stat(_px.crop((0, y0, _w, y1))).extrema[0][1])
+
+
+# Headline type is near-white; the photo behind it is not. A very bright pixel
+# in the outer bands means type sitting where a centre crop would cut it.
+_mid = _brightest(int(_h * 0.25), int(_h * 0.75))
+check("the headline is set in the middle of the frame",
+      _mid > 230, f"brightest pixel mid-frame is only {_mid}")
+check("nothing is set in the top band a grid crop would cut",
+      _brightest(0, int(_h * 0.14)) < 235)
+
+
 print(f"\n{'=' * 64}")
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:

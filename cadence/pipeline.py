@@ -761,6 +761,8 @@ def _render_post_locked(post_id: int) -> bool:
                 probe_info = render_video.probe(media[0])
                 if float(probe_info.get("duration_s") or 0) <= 0.5:
                     raise RuntimeError("rendered MP4 failed integrity check (missing moov atom)")
+            if fmt == "reel" and media:
+                _render_reel_cover(post_id, slides, brand, topic)
             if media and settings().generate_gif:
                 try:
                     gif_path = render_video.mp4_to_gif(
@@ -1120,10 +1122,13 @@ def publish_post(post_id: int) -> bool:
             (account_id,),
         )
         known_followers = int(latest_m["followers"] or 0) if latest_m else 0
+        cover_p = reel_cover_path(post_id)
         spec = MediaSpec(
             format=post["format"],
             files=media,
             caption=post["caption"],
+            cover_file=(str(cover_p) if post["format"] == "reel" and cover_p.exists()
+                        else None),
             share_to_feed=True,
             # Only Instagram-hosted audio goes on the container; a local or pre-baked
             # track is already mixed into the file.
@@ -1187,6 +1192,45 @@ def publish_post(post_id: int) -> bool:
             _aim_reel_rule(account_id, int(src["id"]), str(src["permalink"]),
                            str(src["title"] or ""))
     return True
+
+
+def reel_cover_path(post_id: int) -> pathlib.Path:
+    """Where a Reel's purpose-built cover lives.
+
+    A convention rather than a column: the file sits beside the Reel it
+    belongs to, is regenerated with it, and goes when it goes.
+    """
+    return settings().media_path / f"reel{post_id}_cover.jpg"
+
+
+def _render_reel_cover(post_id: int, slides: list[dict[str, Any]], brand: Brand,
+                       topic: str) -> None:
+    """Draw the still that fronts this Reel. Never fatal to the render.
+
+    Without it Instagram uses thumb_offset=0, the literal first frame -- and
+    the first frame of a kinetic caption is the opening words of a sentence,
+    which sells the Reel worse than the photograph alone would.
+    """
+    try:
+        cover = next((s for s in slides if s.get("type") == "cover"), None) or (
+            slides[0] if slides else {})
+        headline = str(cover.get("text") or "").strip()
+        if not headline:
+            return
+        from .content import anim_worlds
+        photo = anim_worlds.scene_broll_files(
+            topic, slides, seed_key=f"reel{post_id}")[0]
+        img = render_image.render_reel_cover(
+            headline, brand, topic,
+            handle=str(brand.handle or ""),
+            photo=photo,
+            visual_seed=f"reel{post_id}",
+            kicker=str(cover.get("kicker") or ""),
+        )
+        render_image.save(img, reel_cover_path(post_id), quality=92)
+    except Exception as exc:
+        log_event(f"cover not drawn for post {post_id}: {exc}",
+                  level="warn", scope="render", post_id=post_id)
 
 
 def _aim_reel_rule(account_id: int, post_id: int, permalink: str, title: str) -> None:

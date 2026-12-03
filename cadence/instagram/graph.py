@@ -254,7 +254,13 @@ class GraphAdapter(Adapter):
             "caption": spec.caption[:2200],
             "share_to_feed": "true" if spec.share_to_feed else "false",
         }
-        if spec.cover_file or params.get("media_type") == "REELS":
+        # A purpose-built cover beats a frame of the video: thumb_offset picks a
+        # moment out of a caption that is still animating, so the grid shows
+        # half a sentence. Meta takes cover_url ahead of thumb_offset when both
+        # are sent, and fetches it from our own /m/ route.
+        if spec.cover_file and os.path.exists(spec.cover_file):
+            params["cover_url"] = self._public_url(spec.cover_file)
+        else:
             params["thumb_offset"] = 0
 
         # Attach Instagram-hosted audio (Audio API, June 2026). The track is
