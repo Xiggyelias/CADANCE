@@ -763,6 +763,22 @@ REEL_PLANS: dict[str, list[str]] = {
     "plain": ["mistake", "tip", "step"],
 }
 
+def _distinct_support(support: str, headline: str) -> str:
+    """Drop a subtitle that only repeats the headline.
+
+    The atomiser sometimes stores a point's own text as its support, and the
+    cover then printed the same sentence twice, once large and once small.
+    Nothing downstream noticed, because both fields were populated.
+    """
+    def norm(t: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()
+
+    a, b = norm(support), norm(headline)
+    if not a or a == b or a in b or b in a:
+        return ""
+    return support
+
+
 CAROUSEL_PLANS: dict[str, list[str]] = {
     "anticipation": ["mistake", "myth", "tip"],
     "number": ["stat", "tip", "step"],
@@ -773,14 +789,18 @@ CAROUSEL_PLANS: dict[str, list[str]] = {
     "plain": ["tip", "step", "quote"],
 }
 
+# What the badge on the cover says. These are read by the audience, so they
+# describe what is in the deck, not which strategy produced it. The previous
+# set ("Source-backed list", "Payoff last", "Relatable moment") named our own
+# machinery on the front of the post.
 CAROUSEL_STRATEGY_LABELS = {
-    "anticipation": "Payoff last",
-    "number": "Source-backed list",
+    "anticipation": "",
+    "number": "",
     "myth": "Myth check",
-    "question": "Question to answer",
-    "specificity": "One specific detail",
-    "identity": "Relatable moment",
-    "plain": "Clear takeaway",
+    "question": "Asked a lot",
+    "specificity": "",
+    "identity": "",
+    "plain": "",
 }
 
 
@@ -1213,11 +1233,23 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
             cover_text = hook_atom["text"]
             cover_support = ("" if hook_atom.get("kind") == "faq"
                              else _clip(hook_atom.get("support", ""), 160))
+            cover_support = _distinct_support(cover_support, cover_text)
             kicker_label = actual_topic.replace("_", " ")
             if fmt == "carousel":
-                kicker_label = f"{CAROUSEL_STRATEGY_LABELS.get(hook_style, 'Clear takeaway')} · {kicker_label}"
-                if hook_style == "number":
-                    kicker_label = f"{len(body_atoms)} SOURCE POINTS · {kicker_label}"
+                # A count is worth printing because it tells the reader how
+                # long the deck is before they commit. Anything else only goes
+                # on when it says something a reader would care about.
+                # Two segments at most. Three ("2 things · Asked a lot ·
+                # skincare") sets the badge in a line long enough to compete
+                # with the headline it is supposed to introduce.
+                style_label = CAROUSEL_STRATEGY_LABELS.get(hook_style, "")
+                if style_label:
+                    lead = style_label
+                elif len(body_atoms) >= 2:
+                    lead = f"{len(body_atoms)} things"
+                else:
+                    lead = ""
+                kicker_label = f"{lead} · {kicker_label}" if lead else kicker_label
             if hook_style in psych_hooks.styles() and hook_style != "plain":
                 myth_available = (
                     hook_style != "myth" or hook_atom.get("kind") == "myth"
@@ -1238,6 +1270,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                     cover_text = built
                     cover_support = ("" if hook_atom.get("kind") == "faq"
                                      else _clip(hook_atom["text"], 160))
+                    cover_support = _distinct_support(cover_support, cover_text)
                 elif hook_style != "plain":
                     if hook_style in ("question", "anticipation"):
                         continue
@@ -1263,7 +1296,17 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                     else "detail"
                 ),
             }]
+            used_labels: set[str] = set()
             for i, atom in enumerate(body_atoms, start=1):
+                label = {"myth": "myth", "mistake": "common mistake",
+                         "stat": "by the numbers", "faq": "asked a lot",
+                         "faq_answer": "the answer"}.get(atom["kind"], "")
+                # A label is a signpost. Printed on every slide it stops being
+                # one, so each wording is used once per deck.
+                if label in used_labels:
+                    label = ""
+                elif label:
+                    used_labels.add(label)
                 slides.append({
                     "type": "quote" if atom["kind"] == "quote" else "body",
                     "text": atom["text"],
@@ -1272,9 +1315,7 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                     "source_kind": atom.get("kind", ""),
                     "source_quality": float(atom.get("quality") or 0.0),
                     "creative_strategy": hook_style,
-                    "label": {"myth": "myth", "mistake": "common mistake",
-                              "stat": "by the numbers", "faq": "asked a lot",
-                              "faq_answer": "the answer"}.get(atom["kind"], ""),
+                    "label": label,
                 })
             if fmt == "carousel":
                 cta_head = (
@@ -1480,6 +1521,16 @@ def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
     )
     if broken_promise and len(slides) > 2:
         body = slides[1:]
+        # The CTA is not part of the reading path and must not be reordered
+        # into the middle of it. Lifting it out before the shuffle and putting
+        # it back afterwards is the whole fix: without this, "move the best
+        # point last" moved it past the CTA, so the deck asked for the sale
+        # and then kept talking.
+        tail = []
+        while body and body[-1].get("type") == "cta":
+            tail.insert(0, body.pop())
+        if len(body) < 2:
+            return pred
         promised_action = bool(slides[0].get("promised_payoff_kind") == "action")
         # Prefer the extractor's source quality signal; use concreteness only
         # as a tie-breaker when older atoms have no quality metadata.
@@ -1496,7 +1547,7 @@ def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
         best = max(candidates or list(range(len(body))), key=lambda i: weight(body[i]))
         if best != len(body) - 1:
             body.append(body.pop(best))
-            slides[1:] = body
+            slides[1:] = body + tail
             pred = virality.predict(
                 slides, caption=caption, hook_style=hook_style, topic=topic,
                 fmt=fmt, cta_keyword=cta_keyword, series=series,

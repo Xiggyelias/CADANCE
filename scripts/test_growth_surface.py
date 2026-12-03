@@ -470,6 +470,62 @@ check("no Story layout still hard-codes 'comment on the Reel'",
       f"{len(_hard)} pill(s) ignore the caller: {_hard[:1]}")
 
 
+section("Carousel deck")
+
+from cadence.content import strategy as _st                   # noqa: E402
+
+# 1. The CTA is not part of the reading path. "Move the best point last" used
+#    to move it past the CTA, so the deck asked for the sale and then carried
+#    on talking - visible on post 380 in the live database.
+_deck = [
+    {"type": "cover", "text": "Three things that wreck your sleep",
+     "promised_payoff_kind": "action"},
+    {"type": "body", "text": "Caffeine has a six hour half life.",
+     "source_kind": "tip", "source_quality": 0.9, "index": 1},
+    {"type": "body", "text": "Light at night delays melatonin by hours.",
+     "source_kind": "tip", "source_quality": 0.4, "index": 2},
+    {"type": "cta", "text": "Get the guide", "keyword": "ENERGY"},
+]
+_st._grade_and_repair(_deck, caption="c", hook_style="number", topic="energy",
+                      fmt="carousel", cta_keyword="ENERGY", account_id=1)
+check("the call to action is still the last slide after a repair",
+      _deck[-1]["type"] == "cta",
+      f"order: {[s['type'] for s in _deck]}")
+check("the repair still reordered the body it was asked to reorder",
+      [s["type"] for s in _deck] == ["cover", "body", "body", "cta"])
+
+# A two-slide deck has nothing to reorder once the CTA is set aside.
+_short = [
+    {"type": "cover", "text": "One thing", "promised_payoff_kind": "action"},
+    {"type": "body", "text": "A point.", "source_kind": "tip", "index": 1},
+    {"type": "cta", "text": "Get the guide", "keyword": "ENERGY"},
+]
+_st._grade_and_repair(_short, caption="c", hook_style="number", topic="energy",
+                      fmt="carousel", cta_keyword="ENERGY", account_id=1)
+check("a deck too short to reorder is left alone",
+      [s["type"] for s in _short] == ["cover", "body", "cta"])
+
+# 2. A subtitle that only restates the headline.
+check("a subtitle that repeats the headline is dropped",
+      _st._distinct_support("Eat slowly and chew your food thoroughly.",
+                            "Eat slowly and chew your food thoroughly to aid digestion.") == "")
+check("a subtitle that adds something is kept",
+      _st._distinct_support("It takes about twenty minutes.",
+                            "Eat slowly to aid digestion.")
+      == "It takes about twenty minutes.")
+check("punctuation and case alone do not make a subtitle new",
+      _st._distinct_support("EAT SLOWLY!", "Eat slowly") == "")
+
+# 3. The cover badge is read by the audience, so it stops naming our strategy.
+_jargon = [v for v in _st.CAROUSEL_STRATEGY_LABELS.values()
+           if v and v.lower() in ("source-backed list", "payoff last",
+                                  "relatable moment", "one specific detail",
+                                  "clear takeaway")]
+check("the cover badge no longer names the strategy that produced the post",
+      not _jargon,
+      f"still printing: {_jargon}")
+
+
 print(f"\n{'=' * 64}")
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
