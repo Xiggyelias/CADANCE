@@ -567,6 +567,61 @@ def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill") 
     return f'<div class="{cls}" id="cta-pill">{_html.escape(clean_url)}</div>'
 
 
+def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
+    """The opening hook, held on frame 0.
+
+    The unified full-bleed pattern dropped every title card, so the only text in
+    the film was the karaoke caption — and its first burst is one or two words
+    of the voiceover. That made the cover frame, the single thing that has to
+    stop a scroll, read "alarm clock". `_spec_for` was still resolving title0
+    from slide 0 and nothing displayed it, exactly as it was still resolving the
+    CTA keyword that nothing displayed.
+
+    The card carries the post's own opening line, holds long enough to read, and
+    the captions stay dark underneath it (see `data-hook-until`) so the two
+    never stack on the same pixels.
+    """
+    if isinstance(title0, (tuple, list)):
+        lines_out = [str(v).strip() for v in title0]
+    else:
+        lines_out = [str(title0 or "").strip()]
+    lines_out = [l for l in lines_out if l][:2]
+    if not lines_out:
+        return ""
+    body = "".join(
+        f'<span class="hook-line">{_html.escape(l)}</span>' for l in lines_out
+    )
+    # _two_line allows up to 44 characters a line, which at the default 88px
+    # wraps and turns a two-line hook into three ragged ones. Step the type down
+    # so each line survives on one row inside the 936px safe width.
+    longest = max(len(l) for l in lines_out)
+    size = ("" if longest <= 20 else
+            " hook-md" if longest <= 26 else
+            " hook-sm" if longest <= 32 else
+            " hook-xs")
+    return (
+        f'<div class="{cls}{size}" id="hook-card" data-hook-until="{hold_s:.2f}" '
+        f'data-layout-ignore>{body}</div>'
+    )
+
+
+def _hook_hold_seconds(title0: Any, scene0_dur: float) -> float:
+    """How long to hold the hook card.
+
+    Long enough to read at 84px — roughly 2.6 words a second — but never past
+    the first cut, because the card belongs to scene 0 and the captions have to
+    get going before the second photograph lands.
+    """
+    if isinstance(title0, (tuple, list)):
+        text = " ".join(str(v) for v in title0)
+    else:
+        text = str(title0 or "")
+    words = len([w for w in text.split() if w])
+    want = 0.6 + words / 2.6
+    ceiling = max(1.2, min(float(scene0_dur or 3.5), 3.2))
+    return round(max(1.4, min(want, ceiling)), 2)
+
+
 def _build_full_bleed_cinema(
     *,
     topic: str,
@@ -595,11 +650,17 @@ def _build_full_bleed_cinema(
     # clear of the centred captions.
     cta_html = _cta_footer_html(str(sp.get("keyword") or ""), clean_url)
 
+    # The opening scene carries the hook. See _hook_card_html for why this had
+    # to come back: without it the cover frame is whatever two words of the
+    # voiceover happen to land at t=0.
+    hook_hold = _hook_hold_seconds(sp.get("title0"), durs[0] if durs else 3.5)
+    hook_html = _hook_card_html(sp.get("title0"), hook_hold)
+
     cursor = 0.0
     sections: list[str] = []
     last = len(durs[:4]) - 1
     for idx, dur in enumerate(durs[:4]):
-        body = cta_html if idx == last else ""
+        body = (hook_html if idx == 0 else "") + (cta_html if idx == last else "")
         sections.append(
             f'<section class="scene clip" id="scene-{idx}" data-start="{cursor:.2f}" '
             f'data-duration="{dur:.2f}" data-track-index="{idx}">{body}</section>'

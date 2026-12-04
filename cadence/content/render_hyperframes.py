@@ -447,6 +447,8 @@ _TIMELINE_ENGINE_JS = r"""
   }
   var scenes = Array.prototype.slice.call(document.querySelectorAll(".scene"));
   var voDock = document.getElementById("vo-karaoke");
+  var hookEl = document.getElementById("hook-card");
+  var hookUntil = hookEl ? (parseFloat(hookEl.getAttribute("data-hook-until") || "0") || 0) : 0;
 
   var phrases = [];
   var rawPhrases = document.getElementById("vo-phrases-data");
@@ -497,6 +499,12 @@ _TIMELINE_ENGINE_JS = r"""
   }
 
   function renderCaptions(gt){
+    // The hook card owns the opening beat. Letting a caption burst render
+    // underneath it is what put two words of voiceover on the cover frame.
+    if (voDock && hookUntil > 0 && gt < hookUntil) {
+      voDock.style.opacity = "0";
+      return;
+    }
     if (!voDock || !phrases.length) {
       if (voDock) voDock.style.opacity = "0";
       return;
@@ -542,6 +550,13 @@ _TIMELINE_ENGINE_JS = r"""
       var sDur = parseFloat(sc.getAttribute("data-duration") || "4");
       var active = (gt >= sStart - 0.01 && gt <= sStart + sDur + 0.01);
       sc.style.opacity = active ? "1" : "0";
+    }
+    if (hookEl) {
+      var fade = 0.3;
+      var hv = (gt <= hookUntil - fade) ? 1
+             : (gt >= hookUntil) ? 0
+             : 1 - (gt - (hookUntil - fade)) / fade;
+      hookEl.style.opacity = clamp01(hv).toFixed(3);
     }
     renderCaptions(gt);
   }
@@ -657,6 +672,27 @@ def build_composition(
     word-wrap: break-word;
   }}
   #vo-karaoke.vo-compact {{ font-size: 68px; line-height: 1.08; }}
+
+  /* The opening hook. It owns frame 0 on its own: renderCaptions holds the
+     karaoke dark until data-hook-until, so the hook and the word bursts never
+     share the same pixels. Same optical weight as the captions, so the film
+     still reads as one typographic system. */
+  .story-hook {{
+    position: absolute;
+    left: 72px; right: 72px; top: 50%;
+    transform: translateY(-50%);
+    text-align: center; z-index: 68; pointer-events: none;
+    font-family: "Inter", "Segoe UI", Arial, sans-serif;
+    font-size: 88px; font-weight: 800; line-height: 1.04; letter-spacing: -0.035em;
+    color: #FFFFFF;
+    text-shadow: 0 4px 22px rgba(0,0,0,0.78), 0 1px 5px rgba(0,0,0,0.94), 0 0 42px rgba(0,0,0,0.44);
+    word-wrap: break-word;
+  }}
+  .story-hook.hook-md {{ font-size: 72px; letter-spacing: -0.03em; }}
+  .story-hook.hook-sm {{ font-size: 60px; letter-spacing: -0.025em; line-height: 1.08; }}
+  .story-hook.hook-xs {{ font-size: 52px; letter-spacing: -0.02em; line-height: 1.12; }}
+  .story-hook .hook-line {{ display: block; }}
+  .story-hook .hook-line + .hook-line {{ opacity: 0.93; }}
 
   /* The closing call to action. The rewrite kept _cta_footer_html and the
      keyword that feeds it but dropped both the call site and this style, so

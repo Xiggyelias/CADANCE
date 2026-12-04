@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -28,7 +29,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from cadence import config, flags  # noqa: E402
 from cadence.ads import compliance, meta_ads, optimizer, planner, targeting  # noqa: E402
 from cadence.api.app import app  # noqa: E402
-from cadence.content import brand as bmod, ingest, render_hyperframes, render_image, render_video  # noqa: E402
+from cadence.content import anim_worlds, brand as bmod, ingest, render_hyperframes, render_image, render_video  # noqa: E402
 from cadence.db import connect, ex, init_db, jdump, jload, now, q, q1  # noqa: E402
 from cadence.funnel import links as flinks  # noqa: E402
 from cadence.growth import dm  # noqa: E402
@@ -116,6 +117,34 @@ def main() -> int:
         check(f"{arch} uses safe font set",
               "Inter" in comp and "Cascadia Mono" not in comp
               and "@import" not in comp and "fonts.googleapis" not in comp)
+        # Frame 0 is the cover Instagram shows in feed, so it has to carry a
+        # hook. Without the card the only text in the film is the karaoke
+        # caption, whose first burst is one or two words of the voiceover —
+        # which is how a Reel went out whose cover frame read "alarm clock".
+        # Assert both halves: the card is rendered on scene 0, and the captions
+        # are held dark while it is up so the two never stack.
+        check(f"{arch} opens on a hook card, not a caption fragment",
+              'id="hook-card"' in comp and "data-hook-until=" in comp
+              and "hookUntil > 0 && gt < hookUntil" in comp)
+        hook_words = " ".join(re.findall(
+            r'<span class="hook-line">(.*?)</span>',
+            comp.split('id="scene-1"')[0]))
+        check(f"{arch} hook card carries this post's own opening line",
+              "Consistent morning" in hook_words and "rhythm" in hook_words,
+              f"got {hook_words!r}")
+
+    # The hook is derived from slide 0, never from the topic template, and it
+    # steps its type down so a long line cannot wrap into a third row.
+    hook_sizes = {
+        anim_worlds._hook_card_html(("Hidden", "in plain sight."), 2.0).split('"')[1],
+        anim_worlds._hook_card_html(("Your alarm clock is", "not what wakes you up."), 2.0).split('"')[1],
+        anim_worlds._hook_card_html(("A very long opening line that keeps", "going past comfort."), 2.0).split('"')[1],
+    }
+    check("hook card steps type down for longer lines", len(hook_sizes) == 3, f"got {hook_sizes}")
+    check("a post with no usable opening line renders no hook card",
+          anim_worlds._hook_card_html("", 2.0) == "")
+    check("hook hold never outruns the first cut",
+          anim_worlds._hook_hold_seconds(("A long hook", "that would like more time."), 1.8) <= 1.8)
 
     # ── 3. MP4 <-> GIF palette optimization & Reels wrapper ─────────────────
     frames = render_image.render_reel_frames(slides, b, "energy")
