@@ -602,6 +602,119 @@ check("a manifest entry with no file behind it is skipped quietly",
 check("fetching without a key refuses rather than guessing a licence",
       _raises(lambda: _sl.fetch_topic("nutrition", api_key="", count=1)))
 
+
+section("Stock video b-roll")
+
+from cadence.content import anim_worlds as _aw             # noqa: E402
+from cadence.content import render_hyperframes as _rh      # noqa: E402
+from cadence.content.brand import Brand as _Brand          # noqa: E402
+
+_real_settings = _aw.settings
+
+
+class _VideoOn:
+    """The real settings with CADENCE_SCENE_VIDEO forced on."""
+
+    scene_video = True
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _with_video(fn):
+    _aw.settings = lambda: _VideoOn(_real_settings())
+    try:
+        return fn()
+    finally:
+        _aw.settings = _real_settings
+
+
+def _plant_clips(names, topic="nutrition", licence=_sl.PEXELS_LICENCE):
+    """Put clip files on disk and in the manifest, as a fetch would."""
+    _scenes.mkdir(parents=True, exist_ok=True)
+    data = {"images": []}
+    if _sl.manifest_path().exists():
+        data = _json.loads(_sl.manifest_path().read_text(encoding="utf-8"))
+    for n in names:
+        (_scenes / n).write_bytes(bytes(32))
+        data["images"].append({
+            "file": n, "topic": topic, "kind": _sl.KIND_VIDEO,
+            "licence": licence, "source": "pexels", "source_id": n.split("_")[-1],
+            "photographer": "A Name",
+        })
+    _sl.manifest_path().write_text(_json.dumps(data), encoding="utf-8")
+    return [_scenes / n for n in names]
+
+
+_slides = [
+    {"text": "Protein at breakfast changes your day", "type": "hook"},
+    {"text": "Thirty grams before ten", "type": "body"},
+    {"text": "Steadier energy by three", "type": "body"},
+    {"text": "Full breakdown on the blog", "type": "cta"},
+]
+
+_planted = _plant_clips(["nutrition_pexels_t901.mp4"])
+
+check("clips stay off until CADENCE_SCENE_VIDEO is set",
+      _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8) == [],
+      "a clip that has not buffered renders black, so this is opt-in")
+
+# The regression: with one clip in the pool the no-adjacent-repeat rule has
+# nothing else to offer, and an unguarded loop spins forever.
+_one = _with_video(
+    lambda: _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8))
+check("a pool of one clip fills every cut instead of hanging",
+      len(_one) == 8 and set(_one) == {"nutrition_pexels_t901.mp4"})
+
+_planted += _plant_clips(
+    ["nutrition_pexels_t902.mp4", "nutrition_pexels_t903.mp4"])
+_many = _with_video(
+    lambda: _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8))
+check("a larger pool never plays the same clip twice in a row",
+      len(_many) == 8 and all(a != b for a, b in zip(_many, _many[1:])))
+
+check("clips and photographs do not leak into each other's pools",
+      "nutrition_pexels_t901.mp4" in _sl.video_pool("nutrition")
+      and "nutrition_pexels_t901.mp4" not in _sl.topic_pool("nutrition"))
+
+_planted += _plant_clips(["fitness_pexels_t904.mp4"], topic="fitness", licence="")
+check("a clip with no licence recorded is refused too",
+      "fitness_pexels_t904.mp4" not in _sl.video_pool("fitness"))
+
+
+def _comp():
+    return _rh.build_composition(
+        _slides, _Brand(), "nutrition", archetype="story_cinema",
+        blog_url="https://example.invalid", visual_seed="t-seed")
+
+
+_html_off = _comp()
+check("with the flag off every cut is still a photograph",
+      "<video" not in _html_off and _html_off.count('<img class="bg-img"') >= 4)
+
+_html_on = _with_video(_comp)
+check("with the flag on the cuts become seekable clips",
+      _html_on.count('data-clip="1"') >= 4 and "<video" in _html_on,
+      "the renderer drives currentTime itself; nothing may autoplay")
+
+check("a clip is served from /m/ rather than inlined as base64",
+      "/m/nutrition_pexels_t90" in _html_on and "data:video" not in _html_on)
+
+for _f in _planted:
+    try:
+        _f.unlink()
+    except OSError:
+        pass
+for _f in (_real_settings().media_path).glob("nutrition_pexels_t90*.mp4"):
+    try:
+        _f.unlink()
+    except OSError:
+        pass
+
+
 # Clean up: this test writes into the real assets folder.
 try:
     (_scenes / _added["files"][0]).unlink()

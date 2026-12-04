@@ -492,6 +492,19 @@ _TIMELINE_ENGINE_JS = r"""
       var tx = (mode === 0) ? (-10 * p) : (mode === 1) ? (10 * p) : (mode === 2) ? (8 - 14 * p) : (-8 + 14 * p);
       var ty = (mode % 2 === 0) ? (-8 * p) : (6 - 12 * p);
 
+      // A clip layer is seeked, never played: the renderer drives time itself,
+      // so a video running on its own clock desynchronises from the cut.
+      var vid = layer.querySelector("video[data-clip]");
+      if (vid) {
+        var want = Math.max(0, gt - kStart);
+        var vdur = Number(vid.duration);
+        if (isFinite(vdur) && vdur > 0.1) want = want % vdur;
+        if (Math.abs((Number(vid.currentTime) || 0) - want) > 0.03) {
+          try { vid.currentTime = want; } catch (e) {}
+        }
+        if (!vid.paused) { try { vid.pause(); } catch (e) {} }
+      }
+
       layer.style.opacity = clamp01(alpha).toFixed(4);
       layer.style.zIndex = String(10 + k + (k === activeIdx ? 10 : 0));
       layer.style.transform = "translate3d(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px,0) scale(" + scale.toFixed(4) + ")";
@@ -688,6 +701,9 @@ def build_composition(
     text-shadow: 0 4px 22px rgba(0,0,0,0.78), 0 1px 5px rgba(0,0,0,0.94), 0 0 42px rgba(0,0,0,0.44);
     word-wrap: break-word;
   }}
+  /* A clip has to fill the frame exactly as the still it replaces does. */
+  .bg-clip {{ object-fit: cover; width: 100%; height: 100%; display: block; }}
+
   .story-hook.hook-md {{ font-size: 72px; letter-spacing: -0.03em; }}
   .story-hook.hook-sm {{ font-size: 60px; letter-spacing: -0.025em; line-height: 1.08; }}
   .story-hook.hook-xs {{ font-size: 52px; letter-spacing: -0.02em; line-height: 1.12; }}

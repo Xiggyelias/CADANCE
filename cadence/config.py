@@ -107,6 +107,12 @@ class Settings(BaseSettings):
     # Free key from pexels.com/api. Only the scene fetcher reads it; without one
     # Cadence keeps using the photographs already on disk.
     pexels_api_key: str = Field("", alias="PEXELS_API_KEY")
+
+    # Video b-roll instead of stills. Off until it has been watched coming out
+    # of the real renderer: HyperFrames composites video happily, but a clip
+    # that has not buffered renders as a black frame rather than an error, so
+    # this is not a flag to turn on blind.
+    scene_video: bool = Field(False, alias="CADENCE_SCENE_VIDEO")
     groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
 
     # media

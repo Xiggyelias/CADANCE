@@ -160,11 +160,15 @@ Until a topic holds roughly 24 images, eight cuts a Reel will still repeat.
 The built-in 27 stay outside the manifest on purpose: nobody knows where they
 came from, and that is exactly the question `is_ai_generated` turns on.
 
-**Stock video is not supported.** Every cut is a still with Ken Burns motion.
-The renderer drives a real browser, so a `<video>` layer is possible in
-principle, but frame-accurate seeking has to be coordinated with the capture
-loop, which lives in the HyperFrames sidecar — a separate TypeScript service,
-not this repo.
+**Stock video works, but nobody has watched it yet.** A cut can now be a short
+clip instead of a still: `fetch-scenes --video` fills the pool and
+`CADENCE_SCENE_VIDEO=true` turns it on. The sidecar's own media sync is
+disabled for Cadence compositions, so the renderer seeks each clip itself,
+setting `currentTime` per frame and never calling `play()`. That seeking is
+verified frame-accurate against a clip whose colour encodes its own timestamp,
+but **no finished Reel has been rendered through the real sidecar with it on**.
+A clip that has not buffered renders black rather than failing loudly, which is
+worse than a still. Render one and watch it before letting autopilot have it.
 
 **Facebook is unmeasured.** See §2.
 

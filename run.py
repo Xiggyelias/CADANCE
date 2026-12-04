@@ -7,7 +7,7 @@
   python run.py connect <token>        connect Instagram from one token (--probe to test only)
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
-  python run.py fetch-scenes           grow the licensed scene photo pool (--topic X --count N)
+  python run.py fetch-scenes           grow the licensed scene pool (--topic X --count N [--video])
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
   python run.py report [handle]        print executive Pitch & Results summary (--save)
@@ -935,10 +935,18 @@ def cmd_sync_music() -> int:
     return 0
 
 
-def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
-    """Grow the scene photograph pool, recording where every image came from."""
+def cmd_fetch_scenes(topic: str = "", count: int = 12, video: bool = False) -> int:
+    """Grow the scene pool, recording where every file came from.
+
+    Photographs by default. `--video` pulls short portrait clips instead, which
+    only do anything once CADENCE_SCENE_VIDEO is set.
+    """
     from cadence.content import scene_library
     from cadence.content.anim_worlds import _TOPIC_POOL
+
+    noun = "clip" if video else "photograph"
+    fetch = (scene_library.fetch_topic_videos if video
+             else scene_library.fetch_topic)
 
     init_db()
     topics = [topic.strip().lower()] if topic.strip() else list(scene_library.TOPIC_QUERIES)
@@ -951,7 +959,7 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
                   f"known: {', '.join(scene_library.TOPIC_QUERIES)}")
             continue
         try:
-            res = scene_library.fetch_topic(t_name, count=count)
+            res = fetch(t_name, count=count)
         except RuntimeError as exc:          # no key: say so once, plainly
             print()
             print(f"  {exc}")
@@ -965,7 +973,7 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
 
     after = scene_library.pool_sizes()
     print()
-    print(f"  {total} photograph(s) added. Pool per topic (built-in + licensed):")
+    print(f"  {total} {noun}(s) added. Pool per topic (built-in + licensed):")
     print()
     for t_name in sorted(set(list(_TOPIC_POOL) + list(after))):
         builtin = len(_TOPIC_POOL.get(t_name, ()))
@@ -975,7 +983,10 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
         print(f"    {t_name:12s} {builtin:3d} built-in + {got:3d} licensed "
               f"= {builtin + got:3d}{mark}")
     print()
-    print("  Eight cuts go into every Reel; a topic under ~24 images will still repeat.")
+    if video:
+        print("  Clips are off until CADENCE_SCENE_VIDEO=true is set in .env.")
+    else:
+        print("  Eight cuts go into every Reel; a topic under ~24 images will still repeat.")
     print()
     return 0
 
@@ -1138,7 +1149,8 @@ def main() -> int:
         return cmd_preview(int(sys.argv[2]))
     if cmd == "fetch-scenes":
         rest = sys.argv[2:]
-        topic, n = "", 12
+        topic, n = "", 0
+        want_video = "--video" in rest
         for i, a in enumerate(rest):
             if a == "--count" and i + 1 < len(rest):
                 try:
@@ -1147,7 +1159,12 @@ def main() -> int:
                     pass
             elif a == "--topic" and i + 1 < len(rest):
                 topic = rest[i + 1]
-        return cmd_fetch_scenes(topic, n)
+        # Clips are an order of magnitude heavier than stills, so asking for
+        # twelve of them per topic by default would be a rude thing to do to
+        # both the API and the disk.
+        if n <= 0:
+            n = 4 if want_video else 12
+        return cmd_fetch_scenes(topic, n, want_video)
     if cmd == "reach-audit":
         rest = sys.argv[2:]
         n = 25

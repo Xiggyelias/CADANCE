@@ -12,6 +12,8 @@ import base64
 import hashlib
 import html as _html
 import random
+import shutil
+import urllib.parse
 import re
 from functools import lru_cache
 from typing import Any
@@ -361,14 +363,35 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big") % pool_size
 
 
-def scene_broll_cuts(
-    topic: str,
-    slides: list[dict[str, Any]] | None = None,
-    *,
-    seed_key: str = "",
-    count: int = 8,
-) -> list[str]:
-    """Return *count* unique full-bleed topic photography cuts without adjacent repeats."""
+def scene_clip_src(filename: str) -> str:
+    """A URL the renderer can fetch a clip from.
+
+    Stills are inlined as data URIs. Clips cannot be: eight of them would put
+    tens of megabytes of base64 inside one HTML document. They are copied into
+    the media directory and served from the public /m/ route instead - the same
+    path Instagram already downloads the finished Reel from, and the one
+    HyperFrames localises to disk before it starts rendering.
+    """
+    src = settings().assets_path / "scenes" / filename
+    dst = settings().media_path / filename
+    try:
+        if src.exists() and (not dst.exists() or dst.stat().st_size != src.stat().st_size):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    except OSError:
+        pass
+    root = (settings().public_url or "").rstrip("/")
+    if root:
+        return f"{root}/m/{urllib.parse.quote(filename)}"
+    return dst.as_uri() if dst.exists() else ""
+
+
+def effective_topic(topic: str, slides: list[dict[str, Any]] | None = None) -> str:
+    """The topic the photography should actually come from.
+
+    A `wellbeing` or `general` post about protein is a nutrition film; reading
+    the slides keeps the pictures on the subject rather than on the label.
+    """
     eff_topic = str(topic or "general").strip().lower()
     if slides and eff_topic in ("wellbeing", "general"):
         blob = " ".join(
@@ -380,6 +403,70 @@ def scene_broll_cuts(
             eff_topic = "fitness"
         elif re.search(r"\b(skin|skincare|acne|cleanser|serum|barrier|moisturiz\w*|sunscreen|humectant)\b", blob):
             eff_topic = "skincare"
+    return eff_topic
+
+
+def scene_broll_clips(
+    topic: str,
+    slides: list[dict[str, Any]] | None = None,
+    *,
+    seed_key: str = "",
+    count: int = 8,
+) -> list[str]:
+    """Video clips for the cuts, or [] when there are none to use.
+
+    Off unless `CADENCE_SCENE_VIDEO` is set. A clip that has not buffered
+    renders as a black frame rather than an error, so this is not something
+    to switch on without watching the output first.
+    """
+    if not settings().scene_video:
+        return []
+    from . import scene_library
+
+    eff_topic = effective_topic(topic, slides)
+    scenes_dir = settings().assets_path / "scenes"
+    try:
+        pool = [f for f in scene_library.video_pool(eff_topic)
+                if (scenes_dir / f).exists()]
+    except Exception:
+        return []
+    if not pool:
+        return []
+    want = max(1, count)
+    # One clip cannot avoid following itself. Without this the "no adjacent
+    # repeat" rule below rejects the only candidate on every pass and the loop
+    # never terminates.
+    if len(pool) == 1:
+        return [pool[0]] * want
+
+    rng = random.Random(f"clip|{seed_key}|{eff_topic}|{len(pool)}")
+    shuffled = list(pool)
+    rng.shuffle(shuffled)
+    out: list[str] = []
+    while len(out) < want:
+        progressed = False
+        for name in shuffled:
+            if out and name == out[-1]:
+                continue
+            out.append(name)
+            progressed = True
+            if len(out) >= want:
+                break
+        if not progressed:        # belt and braces: never spin
+            out.append(shuffled[0])
+        rng.shuffle(shuffled)
+    return out
+
+
+def scene_broll_cuts(
+    topic: str,
+    slides: list[dict[str, Any]] | None = None,
+    *,
+    seed_key: str = "",
+    count: int = 8,
+) -> list[str]:
+    """Return *count* unique full-bleed topic photography cuts without adjacent repeats."""
+    eff_topic = effective_topic(topic, slides)
 
     scenes_dir = settings().assets_path / "scenes"
     # The built-in list first, then anything `run.py fetch-scenes` has brought
@@ -664,13 +751,25 @@ def _build_full_bleed_cinema(
     uris: list[str],
     durs: list[float],
     clean_url: str,
+    clips: list[str] | None = None,
 ) -> tuple[str, str]:
     """Unified full-bleed multi-cut editorial canvas matching the DgIS-YrAkxf style pattern."""
+    clips = list(clips or [])
     media_layers: list[str] = []
     for idx_cut, uri in enumerate(uris):
+        # A clip where the library has one, the still otherwise. Mixed is fine
+        # and deliberate: a half-stocked video pool should lift the cuts it can
+        # rather than hold the whole Reel back to stills.
+        clip = clips[idx_cut] if idx_cut < len(clips) else ""
+        clip_src = scene_clip_src(clip) if clip else ""
+        if clip_src:
+            layer = (f'      <video class="bg-img bg-clip" src="{clip_src}" '
+                     f'muted playsinline preload="auto" data-clip="1"></video>')
+        else:
+            layer = f'      <img class="bg-img" src="{uri}" alt="">'
         media_layers.append(
             f'    <div id="bg-cut-{idx_cut}" class="bg-wrap bg-full" data-layout-ignore>\n'
-            f'      <img class="bg-img" src="{uri}" alt="">\n'
+            f'{layer}\n'
             f'      <div class="editorial-scrim"></div>\n'
             f'    </div>'
         )
@@ -738,6 +837,7 @@ def build_story_scenes(
     pal = pick_visual_palette(topic, seed_key=seed_key)
     cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=8)
     uris = [load_scene_data_uri(f) for f in cuts]
+    clips = scene_broll_clips(topic, slides, seed_key=seed_key, count=8)
 
     trimmed = list(durs[:4])
     while len(trimmed) < 4:
@@ -750,4 +850,5 @@ def build_story_scenes(
         uris=uris,
         durs=trimmed,
         clean_url=clean_url,
+        clips=clips,
     )

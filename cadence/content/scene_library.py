@@ -36,6 +36,12 @@ MANIFEST_NAME = "scenes.json"
 # work you are using costs nothing and the manifest is where it belongs.
 PEXELS_LICENCE = "Pexels Licence"
 PEXELS_SEARCH = "https://api.pexels.com/v1/search"
+PEXELS_VIDEO_SEARCH = "https://api.pexels.com/videos/search"
+
+# What a manifest row is. Rows written before this existed have no `kind`, and
+# they are all photographs, so that is what the default has to be.
+KIND_IMAGE = "image"
+KIND_VIDEO = "video"
 
 # Portrait first — the stage is 1080x1920 and a landscape crop throws away most
 # of the frame.
@@ -122,13 +128,19 @@ def load_library() -> list[dict[str, Any]]:
     return out
 
 
-def topic_pool(topic: str) -> list[str]:
+def topic_pool(topic: str, kind: str = KIND_IMAGE) -> list[str]:
     """Fetched filenames for a topic, in a stable order."""
     want = str(topic or "general").strip().lower()
     return sorted(
         str(r["file"]) for r in load_library()
         if str(r.get("topic") or "").strip().lower() == want
+        and str(r.get("kind") or KIND_IMAGE) == kind
     )
+
+
+def video_pool(topic: str) -> list[str]:
+    """Clips for a topic. Empty until `run.py fetch-scenes --video` has run."""
+    return topic_pool(topic, kind=KIND_VIDEO)
 
 
 def pool_sizes() -> dict[str, int]:
@@ -210,6 +222,7 @@ def fetch_topic(
                 added.append(name)
                 data["images"].append({
                     "file": name,
+                    "kind": KIND_IMAGE,
                     "topic": str(topic).strip().lower(),
                     "licence": PEXELS_LICENCE,
                     "source": "pexels",
@@ -226,5 +239,115 @@ def fetch_topic(
 
     if added:
         log_event(f"scene library: added {len(added)} photo(s) for {topic}",
+                  scope="scenes")
+    return {"topic": topic, "added": len(added), "files": added}
+
+
+# Portrait clips only, and short ones. A cut holds the screen for two to four
+# seconds; a 30-second clip is 90% wasted bytes on a small VPS.
+_VIDEO_MAX_S = 20
+_VIDEO_MIN_H = 1000
+
+
+def _best_video_file(files: list[dict[str, Any]]) -> str:
+    """The smallest portrait rendition tall enough for a 1080x1920 stage."""
+    portrait = [
+        f for f in files
+        if int(f.get("height") or 0) > int(f.get("width") or 0)
+        and int(f.get("height") or 0) >= _VIDEO_MIN_H
+        and str(f.get("link") or "")
+    ]
+    if not portrait:
+        portrait = [f for f in files if str(f.get("link") or "")]
+    if not portrait:
+        return ""
+    portrait.sort(key=lambda f: int(f.get("height") or 0))
+    return str(portrait[0].get("link") or "")
+
+
+def fetch_topic_videos(
+    topic: str,
+    *,
+    count: int = 6,
+    api_key: str = "",
+    queries: tuple[str, ...] | None = None,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Pull up to `count` short portrait clips for `topic` into the library.
+
+    Same rule as the photographs: the manifest records the licence, the source
+    id and the photographer, and nothing is written until the file is on disk.
+    Clips are far heavier than stills, so the default count is deliberately
+    small and long clips are skipped outright.
+    """
+    key = (api_key or settings().pexels_api_key or "").strip()
+    if not key:
+        raise RuntimeError(
+            "No Pexels API key. Create a free one at pexels.com/api and set "
+            "PEXELS_API_KEY in .env — the fetcher will not guess at a licence."
+        )
+
+    data = _read_manifest()
+    have = {str(r.get("source_id")) for r in data["images"] if isinstance(r, dict)}
+    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+
+    qs = queries or TOPIC_QUERIES.get(
+        str(topic).strip().lower(), TOPIC_QUERIES["general"])
+    added: list[str] = []
+    owns_client = client is None
+    c = client or httpx.Client(timeout=180.0)
+    try:
+        for query in qs:
+            if len(added) >= count:
+                break
+            r = c.get(
+                PEXELS_VIDEO_SEARCH,
+                headers={"Authorization": key},
+                params={"query": query, "per_page": 20, "orientation": "portrait"},
+            )
+            r.raise_for_status()
+            for clip in (r.json().get("videos") or []):
+                if len(added) >= count:
+                    break
+                sid = f"v{clip.get('id')}"
+                if not clip.get("id") or sid in have:
+                    continue
+                if int(clip.get("duration") or 0) > _VIDEO_MAX_S:
+                    continue
+                url = _best_video_file(list(clip.get("video_files") or []))
+                if not url:
+                    continue
+                name = _safe_name(topic, "pexels", sid).replace(".jpg", ".mp4")
+                try:
+                    vid = c.get(url)
+                    vid.raise_for_status()
+                    (scenes_dir / name).write_bytes(vid.content)
+                except Exception as exc:
+                    log_event(f"scene clip download failed for {sid}: {exc}",
+                              level="warn", scope="scenes")
+                    continue
+                have.add(sid)
+                added.append(name)
+                data["images"].append({
+                    "file": name,
+                    "kind": KIND_VIDEO,
+                    "topic": str(topic).strip().lower(),
+                    "licence": PEXELS_LICENCE,
+                    "source": "pexels",
+                    "source_id": sid,
+                    "source_url": str(clip.get("url") or ""),
+                    "photographer": str((clip.get("user") or {}).get("name") or ""),
+                    "duration_s": int(clip.get("duration") or 0),
+                    "query": query,
+                    "fetched_at": int(time.time()),
+                })
+                _write_manifest(data)
+    finally:
+        if owns_client:
+            c.close()
+
+    if added:
+        log_event(f"scene library: added {len(added)} clip(s) for {topic}",
                   scope="scenes")
     return {"topic": topic, "added": len(added), "files": added}

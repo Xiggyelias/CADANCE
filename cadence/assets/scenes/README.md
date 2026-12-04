@@ -1,4 +1,4 @@
-# Scene photographs
+# Scene photographs and clips
 
 Every cut in a Reel is one of these. Eight go into each film.
 
@@ -44,6 +44,35 @@ again grows the pool rather than re-downloading it.
 a regular viewer will start recognising photographs between posts. The seeded
 shuffle varies the *order* every time; only volume varies the *content*.
 
+## Moving pictures (off by default)
+
+A cut can be a short clip instead of a still. It is opt-in:
+
+```
+PEXELS_API_KEY=...
+CADENCE_SCENE_VIDEO=true
+```
+
+```
+python run.py fetch-scenes --video                       # every topic, 4 each
+python run.py fetch-scenes --topic fitness --count 8 --video
+```
+
+Clips land in this same folder and this same manifest, marked `"kind": "video"`,
+under the same licence rule. They are kept to portrait, under 20 seconds and at
+least 1000px tall; anything longer or smaller is skipped at fetch time.
+
+**Why it is off.** The renderer sets `currentTime` on each clip itself, one
+frame at a time, and never calls `play()` — the frames have to match the
+timeline exactly or the film tears. A clip that has not finished buffering
+renders as a black frame rather than an error, which is worse than a still.
+Switch it on, render one Reel, and *watch it* before trusting it to autopilot.
+
+**Weight.** A still is ~300KB; a clip is several megabytes, and they are
+committed to the repository like everything else here. Four per topic is the
+default for that reason. Clips are served over the `/m/` route rather than
+inlined, because eight base64 clips in one HTML document is tens of megabytes.
+
 ## Where to run it, and why it matters
 
 This folder lives **inside the repository**, which is what the Docker image is
@@ -87,7 +116,9 @@ for this folder and a fetch step on deploy — not committing less.
 | `file` | yes | filename in this folder |
 | `topic` | yes | which pool it joins |
 | `licence` | **yes** | no licence, no use |
+| `kind` | no | `image` (default) or `video` |
 | `source`, `source_id` | for fetched | dedupes repeat runs |
 | `source_url`, `photographer` | no | credit costs nothing and belongs on record |
 
-Hand-added images are fine. Write the entry yourself, licence included.
+Clips live in the same `"images"` list, with `"kind": "video"`. Hand-added
+files are fine either way. Write the entry yourself, licence included.
