@@ -89,6 +89,55 @@ WEIGHTS = {
 }
 
 
+# A blackout needs enough readable posts behind it to mean anything. Two posts
+# at zero is a quiet week; a whole run of them is the account not being shown.
+BLACKOUT_MIN_POSTS = 3
+
+# Re-reading the blackout for all 60 posts of a learn pass is wasted work, and
+# the answer cannot change inside one pass.
+_BLACKOUT_TTL_S = 900
+_blackout_cache: dict[int, tuple[int, bool]] = {}
+
+
+def reach_blackout(account_id: int) -> bool:
+    """True when every mature post on this account has zero measured reach.
+
+    One post with no exposure is a creative failure worth learning from. *Every*
+    post at zero is not — that is distribution, and `instagram.reach_audit`
+    exists to tell the two apart. Folding it into the arms teaches the bandit
+    that every hook style, format and topic failed, when in fact nothing was
+    ever shown to anyone, and the posteriors it poisons are the only memory the
+    planner has.
+    """
+    cached = _blackout_cache.get(account_id)
+    if cached and (now() - cached[0]) < _BLACKOUT_TTL_S:
+        return cached[1]
+
+    # Two different windows on purpose. Only posts old enough to have been
+    # measured properly can *declare* a blackout, but a single post of any age
+    # that reached somebody *clears* it — otherwise an account that recovers
+    # stays paused for the two days its new posts take to mature.
+    mature = q1(
+        """SELECT COUNT(*) n FROM (
+                SELECT p.id FROM posts p JOIN metrics m ON m.post_id = p.id
+                 WHERE p.account_id=? AND p.status='published'
+                   AND p.published_at > ? AND p.published_at < ?
+                 GROUP BY p.id)""",
+        (account_id, now() - 30 * 86400, now() - 48 * 3600),
+    )
+    seen = q1(
+        """SELECT COUNT(*) n FROM posts p JOIN metrics m ON m.post_id = p.id
+            WHERE p.account_id=? AND p.status='published' AND p.published_at > ?
+              AND COALESCE(m.reach, 0) + COALESCE(m.plays, 0) > 0""",
+        (account_id, now() - 30 * 86400),
+    )
+    total = int(mature["n"] or 0) if mature else 0
+    reached = int(seen["n"] or 0) if seen else 0
+    verdict = total >= BLACKOUT_MIN_POSTS and reached == 0
+    _blackout_cache[account_id] = (now(), verdict)
+    return verdict
+
+
 def reward_for_post(post_id: int) -> float | None:
     """Composite reward in [0,1], or None if there isn't enough data yet."""
     m = q1(
@@ -100,7 +149,8 @@ def reward_for_post(post_id: int) -> float | None:
     raw_reach = int(m["reach"] or 0)
     plays = int(m["plays"] or 0)
     if raw_reach == 0 and plays == 0:
-        post = q1("SELECT published_at FROM posts WHERE id=? AND status='published'", (post_id,))
+        post = q1("SELECT published_at, account_id FROM posts WHERE id=? AND status='published'",
+                  (post_id,))
         published_at = int(post["published_at"] or 0) if post else 0
         zero_reads = q(
             """SELECT captured_at FROM metrics WHERE post_id=?
@@ -117,6 +167,12 @@ def reward_for_post(post_id: int) -> float | None:
             # low-reward trial so the learner stops repeating that treatment;
             # require two separated, mature readings so an incomplete pull is
             # not mistaken for a failed creative.
+            #
+            # Unless nothing on the account is being shown at all. Then the zero
+            # says nothing about this treatment, and recording it would punish
+            # whichever arm happened to draw the slot.
+            if post and reach_blackout(int(post["account_id"])):
+                return None
             return 0.0
         return None
     reach = max(1, raw_reach)
@@ -385,6 +441,16 @@ def sample_arm(
 
 def learn(account_id: int) -> int:
     """Fold every scoreable published post into its arm's posterior."""
+    if reach_blackout(account_id):
+        # Learning nothing is the correct outcome here, but a silent no-op would
+        # read as "the learner is fine" on a dashboard. Name the real problem.
+        log_event(
+            "learner paused: no measured reach on any mature post, so these zeroes "
+            "are about distribution, not creative. Run `python run.py reach-audit`.",
+            level="warn", scope="strategy", account_id=account_id,
+        )
+        return 0
+
     rows = q(
         """SELECT p.id, p.arm_id, p.audio_json FROM posts p
             WHERE p.account_id=? AND p.status='published' AND p.arm_id IS NOT NULL

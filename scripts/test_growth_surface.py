@@ -395,6 +395,73 @@ finally:
 
 
 print(f"\n{'=' * 64}")
+
+# -- the learner must not mistake a blackout for bad creative ---------------
+section("Learner blackout guard")
+
+from cadence.content import strategy as _st            # noqa: E402
+
+_ACC = 7
+ex("INSERT INTO accounts(id,handle,adapter,created_at) VALUES(?,'blackout','mock',?)",
+   (_ACC, now()))
+ex("""INSERT INTO arms(id,account_id,topic,format,hook_style,hour_bucket)
+      VALUES(1,?,'fitness','reel','plain',2)""", (_ACC,))
+
+
+def _dark_post(acct: int, days_ago: float, reach: int, readings: int = 3) -> int:
+    """A published post with `readings` captures, all at the same reach."""
+    published = int(now() - days_ago * DAY)
+    ex("""INSERT INTO posts(account_id,format,topic,status,scheduled_at,
+              published_at,arm_id,title,caption,slides_json,media_json,created_at)
+          VALUES(?,'reel','fitness','published',?,?,?,'t','c','[]','[]',?)""",
+       (acct, published, published, 1 if acct == 7 else 2, published))
+    pid = int(q1("SELECT MAX(id) m FROM posts")["m"])
+    for k in range(readings):
+        ex("""INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
+                  comments,saves,shares,plays,watch_s,follows,profile_taps)
+              VALUES(?,?,?,0,0,0,0,0,?,0,0,0)""",
+           (pid, published + 13 * 3600 + k * 8 * 3600, reach, reach))
+    return pid
+
+
+# Three mature posts, every reading zero: the account's whole output going
+# nowhere, which is the screenshot that prompted this guard.
+_dark = [_dark_post(_ACC, 4 + i, 0) for i in range(3)]
+_st._blackout_cache.clear()
+check("three mature posts at zero reach reads as a blackout",
+      _st.reach_blackout(_ACC) is True)
+check("a zero-reach post scores nothing during a blackout",
+      _st.reward_for_post(_dark[0]) is None,
+      "recording 0.0 here punishes whichever arm drew the slot")
+check("the learner folds nothing in rather than poisoning every arm",
+      _st.learn(_ACC) == 0)
+check("and says why, so a silent no-op is not read as health",
+      "distribution" in str(q1(
+          "SELECT message FROM events WHERE scope='strategy' "
+          "ORDER BY id DESC LIMIT 1")["message"]))
+
+# One post that reached somebody clears it at once — an account coming back
+# must not stay paused for the two days its new posts take to mature.
+_dark_post(_ACC, 0.5, 140)
+_st._blackout_cache.clear()
+check("a single post with real reach clears the blackout at once",
+      _st.reach_blackout(_ACC) is False)
+check("outside a blackout a mature zero is still a real failure signal",
+      _st.reward_for_post(_dark[0]) == 0.0,
+      "the guard must not disarm the honest-failure path")
+
+# Too little history to call it anything. Two dark posts is a quiet week.
+ex("INSERT INTO accounts(id,handle,adapter,created_at) VALUES(8,'quiet','mock',?)", (now(),))
+ex("""INSERT INTO arms(id,account_id,topic,format,hook_style,hour_bucket)
+      VALUES(2,8,'fitness','reel','plain',2)""")
+_dark_post(8, 4, 0)
+_dark_post(8, 5, 0)
+_st._blackout_cache.clear()
+check("two dark posts is not enough to declare a blackout",
+      _st.reach_blackout(8) is False,
+      f"needs {_st.BLACKOUT_MIN_POSTS}")
+
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")
