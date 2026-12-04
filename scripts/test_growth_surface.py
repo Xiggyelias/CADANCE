@@ -461,6 +461,65 @@ check("two dark posts is not enough to declare a blackout",
       _st.reach_blackout(8) is False,
       f"needs {_st.BLACKOUT_MIN_POSTS}")
 
+# -- the reward must rank on what the platform ranks on --------------------
+section("Reward signals")
+
+_ACC3 = 9
+ex("INSERT INTO accounts(id,handle,adapter,created_at) VALUES(?,'reward','mock',?)",
+   (_ACC3, now()))
+ex("""INSERT INTO arms(id,account_id,topic,format,hook_style,hour_bucket)
+      VALUES(3,?,'fitness','reel','plain',2)""", (_ACC3,))
+
+
+def _scored(*, watch: float, shares: int = 2, reach: int = 200, likes: int = 6,
+            saves: int = 4, follows: int = 1, replays: int = 0) -> float | None:
+    published = int(now() - 3 * DAY)
+    ex("""INSERT INTO posts(account_id,format,topic,status,scheduled_at,
+              published_at,arm_id,title,caption,slides_json,media_json,created_at)
+          VALUES(?,'reel','fitness','published',?,?,3,'t','c','[]','[]',?)""",
+       (_ACC3, published, published, published))
+    pid = int(q1("SELECT MAX(id) m FROM posts")["m"])
+    ex("""INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
+              comments,saves,shares,plays,watch_s,follows,profile_taps,replays)
+          VALUES(?,?,?,?,?,0,?,?,?,?,?,0,?)""",
+       (pid, published + 20 * 3600, reach, reach, likes, saves, shares,
+        reach, watch, follows, replays))
+    _st._blackout_cache.clear()
+    return _st.reward_for_post(pid)
+
+
+_finished = _scored(watch=11.5)
+_bailed = _scored(watch=1.2)
+check("a Reel people watched outscores one they bailed on",
+      _finished is not None and _bailed is not None and _finished > _bailed,
+      f"watched {_finished}, bailed {_bailed}")
+check("watch time moves the score materially, not by a rounding",
+      (_finished - _bailed) > 0.10,
+      f"gap was {_finished - _bailed:.3f}; retention is a ranking signal, not a garnish")
+
+# An account with no sales must not have a quarter of its scale permanently
+# zeroed — that capped every reward at 0.76 and banked failure on every arm.
+check("an unmonetised account can still score a clean sweep",
+      _scored(watch=20.0, shares=60, likes=40, saves=20, follows=10,
+              replays=100) > 0.99,
+      "revenue is renormalised away until a sale is actually recorded, so a "
+      "post that maxes every measurable signal is not capped below 1.0")
+
+check("sends still carry the most weight of any single signal",
+      max(_st.WEIGHTS, key=_st.WEIGHTS.get) == "send_rate")
+check("the weights are a distribution, not an accident",
+      abs(sum(_st.WEIGHTS.values()) - 1.0) < 1e-9,
+      f"sum was {sum(_st.WEIGHTS.values())}")
+
+# -- the opening must not start talking on frame 0 -------------------------
+from cadence.content import voiceover as _vo          # noqa: E402
+
+check("there is a silent beat before the first spoken word",
+      0.3 <= _vo.LEAD_IN_S <= 1.2,
+      f"got {_vo.LEAD_IN_S}s; a Reel that talks over frame 0 reads as rushed")
+
+
+
 
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:

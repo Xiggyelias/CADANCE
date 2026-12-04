@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html as _html
+import random
 import re
 from functools import lru_cache
 from typing import Any
@@ -400,8 +401,25 @@ def scene_broll_cuts(
 
     if base_pool and len(base_pool) >= 2:
         effective_seed = seed_key or (str(slides[0].get("text") or "") if slides else "")
-        idx = _visual_rotation_index(effective_seed, len(base_pool))
-        out = [base_pool[(idx + offset) % len(base_pool)] for offset in range(max(1, count))]
+        # Taking `count` consecutive images from a rotating start meant every
+        # Reel in a topic showed the same photographs in the same cyclic order —
+        # only the entry point moved. With a pool of eight and eight cuts to
+        # fill, that is the same film every time. A seeded shuffle draws a
+        # genuinely different order, and a different subset as soon as the pool
+        # is larger than the cut count.
+        rng = random.Random(f"{effective_seed}|{eff_topic}|{len(base_pool)}")
+        shuffled = list(base_pool)
+        rng.shuffle(shuffled)
+        out: list[str] = []
+        while len(out) < max(1, count):
+            for name in shuffled:
+                # Never the same photograph twice in a row across a wrap.
+                if out and name == out[-1]:
+                    continue
+                out.append(name)
+                if len(out) >= max(1, count):
+                    break
+            rng.shuffle(shuffled)
         return out
 
     fallback = [

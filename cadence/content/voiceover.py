@@ -41,6 +41,10 @@ TOPIC_VOICES: dict[str, str] = {
 
 DEFAULT_RATE = "+8%"
 PAUSE_GAP_S = 0.16
+
+# A silent beat before the first word. Long enough to read a hook, short enough
+# that nobody feels the film stall.
+LEAD_IN_S = 0.6
 BEAT_GAP_S = 0.10
 END_TAIL_S = 0.25
 
@@ -285,9 +289,13 @@ def synthesize_reel_voiceover(
     if not trimmed:
         trimmed = slides
 
-    # Synthesize each scene's sub-segments (split on `[pause]`) + measure timeline
-    timeline_cursor = 0.0
-    segments_for_ffmpeg: list[tuple[pathlib.Path | None, float]] = []  # (mp3_path or None=silence, dur_s)
+    # Synthesize each scene's sub-segments (split on `[pause]`) + measure timeline.
+    # The voice used to begin on frame 0, so the Reel started talking before the
+    # viewer had seen anything — it read as rushed, and the hook had no moment to
+    # land before words competed with it. A short silent beat first costs well
+    # under a second of a 15-second film and buys the opening frame.
+    timeline_cursor = LEAD_IN_S
+    segments_for_ffmpeg: list[tuple[pathlib.Path | None, float]] = [(None, LEAD_IN_S)]
     scene_durations: list[float] = []
     word_events: list[dict[str, Any]] = []
 
@@ -299,12 +307,14 @@ def synthesize_reel_voiceover(
                 # Fallback minimal silence so visual scene timing stays aligned
                 scene_dur = 2.4
                 segments_for_ffmpeg.append((None, scene_dur))
-                scene_durations.append(scene_dur)
+                # Scene 0 owns the lead-in, or the visual timeline runs short of
+                # the audio by exactly that beat.
+                scene_durations.append(scene_dur + (LEAD_IN_S if s_idx == 0 else 0.0))
                 timeline_cursor += scene_dur
                 continue
 
             parts = [p.strip() for p in PAUSE_RE.split(raw_vo) if p.strip()]
-            scene_start = timeline_cursor
+            scene_start = 0.0 if s_idx == 0 else timeline_cursor
             s_rate, s_pitch = _BEAT_PROSODY[min(s_idx, len(_BEAT_PROSODY) - 1)]
             for p_idx, phrase in enumerate(parts):
                 p_pitch = "-3Hz" if (s_idx == 1 and p_idx > 0) else s_pitch

@@ -77,16 +77,33 @@ TARGETS = {
     "follow_rate": 0.006,    # follows / reach
     "revenue_per_1k": 2.50,  # attributed $ per 1,000 reach
     "replay_rate": 0.250,    # (plays - reach) / reach — did the loop hold them
+    "retention": 1.0,        # watch_s against a full watch; see WATCH_FULL_S
 }
 
+# Watch time is one of the three signals Instagram has actually named, beside
+# sends per reach and likes per reach. It used to arrive here as a 15% modifier
+# applied *after* scoring, which is not the same as ranking on it: a Reel nobody
+# finished could still score well on likes and be chosen again. It is a weighted
+# term now, second only to sends.
+#
+# Revenue keeps a small weight rather than a quarter of the scale. On an account
+# with no conversions it contributed exactly zero to every post, which did not
+# change the ranking but did cap every reward at 0.76 — so every arm banked a
+# floor of failure that had nothing to do with its creative. `reward_for_post`
+# now drops it and renormalises when the account has never recorded a sale.
 WEIGHTS = {
-    "send_rate": 0.26,
-    "save_rate": 0.20,
-    "like_rate": 0.08,
+    "send_rate": 0.24,
+    "retention": 0.22,
+    "save_rate": 0.14,
     "follow_rate": 0.14,
-    "revenue_per_1k": 0.24,
-    "replay_rate": 0.08,
+    "replay_rate": 0.10,
+    "like_rate": 0.08,
+    "revenue_per_1k": 0.08,
 }
+
+# What counts as "watched it all". Reels here run 12-16s; a viewer who stays
+# twelve seconds has seen the hook, the turn and the payoff.
+WATCH_FULL_S = 12.0
 
 
 # A blackout needs enough readable posts behind it to mean anything. Two posts
@@ -138,6 +155,21 @@ def reach_blackout(account_id: int) -> bool:
     return verdict
 
 
+def _account_earns(post_id: int) -> bool:
+    """Has this account ever recorded a sale?
+
+    Until it has, `revenue_per_1k` is not a weak signal — it is no signal, and
+    letting it claim a share of the weight only shrinks the range the learner
+    has to tell good creative from bad.
+    """
+    row = q1(
+        """SELECT COUNT(*) n FROM conversions c JOIN posts p ON p.id = c.post_id
+            WHERE p.account_id = (SELECT account_id FROM posts WHERE id=?)""",
+        (post_id,),
+    )
+    return bool(row and int(row["n"] or 0) > 0)
+
+
 def reward_for_post(post_id: int) -> float | None:
     """Composite reward in [0,1], or None if there isn't enough data yet."""
     m = q1(
@@ -185,6 +217,7 @@ def reward_for_post(post_id: int) -> float | None:
     revenue = float(rev["v"]) if rev else 0.0
 
     replays = m["replays"] if "replays" in m.keys() else 0
+    watch = float(m["watch_s"] or 0)
     ratios = {
         "send_rate": (m["shares"] or 0) / reach,
         "save_rate": (m["saves"] or 0) / reach,
@@ -192,16 +225,21 @@ def reward_for_post(post_id: int) -> float | None:
         "follow_rate": (m["follows"] or 0) / reach,
         "revenue_per_1k": revenue / (reach / 1000.0),
         "replay_rate": (replays or 0) / reach,
+        "retention": min(1.0, watch / WATCH_FULL_S) if watch > 0 else 0.0,
     }
 
-    score = 0.0
-    for key, weight in WEIGHTS.items():
-        score += weight * min(1.0, ratios[key] / TARGETS[key])
+    weights = dict(WEIGHTS)
+    if watch <= 0:
+        # Instagram withholds watch time on some accounts and formats. Scoring a
+        # missing number as a zero would mark every carousel as unwatched.
+        weights.pop("retention", None)
+    if revenue <= 0 and not _account_earns(post_id):
+        weights.pop("revenue_per_1k", None)
 
-    # Watch time is a top-three signal for Reels, so fold it in as a modifier.
-    watch = float(m["watch_s"] or 0)
-    if watch > 0:
-        score = score * 0.85 + 0.15 * min(1.0, watch / 12.0)
+    total_weight = sum(weights.values()) or 1.0
+    score = 0.0
+    for key, weight in weights.items():
+        score += (weight / total_weight) * min(1.0, ratios[key] / TARGETS[key])
 
     return max(0.0, min(1.0, score))
 
