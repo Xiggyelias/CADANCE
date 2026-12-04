@@ -7,6 +7,7 @@
   python run.py connect <token>        connect Instagram from one token (--probe to test only)
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
+  python run.py fetch-scenes           grow the licensed scene photo pool (--topic X --count N)
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
   python run.py report [handle]        print executive Pitch & Results summary (--save)
@@ -934,6 +935,51 @@ def cmd_sync_music() -> int:
     return 0
 
 
+def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
+    """Grow the scene photograph pool, recording where every image came from."""
+    from cadence.content import scene_library
+    from cadence.content.anim_worlds import _TOPIC_POOL
+
+    init_db()
+    topics = [topic.strip().lower()] if topic.strip() else list(scene_library.TOPIC_QUERIES)
+    before = scene_library.pool_sizes()
+    total = 0
+    print()
+    for t_name in topics:
+        if t_name not in scene_library.TOPIC_QUERIES:
+            print(f"  ! unknown topic {t_name!r}; "
+                  f"known: {', '.join(scene_library.TOPIC_QUERIES)}")
+            continue
+        try:
+            res = scene_library.fetch_topic(t_name, count=count)
+        except RuntimeError as exc:          # no key: say so once, plainly
+            print()
+            print(f"  {exc}")
+            print()
+            return 1
+        except Exception as exc:
+            print(f"  ! {t_name}: {exc}")
+            continue
+        total += int(res["added"])
+        print(f"  {t_name:12s} +{res['added']:3d}")
+
+    after = scene_library.pool_sizes()
+    print()
+    print(f"  {total} photograph(s) added. Pool per topic (built-in + licensed):")
+    print()
+    for t_name in sorted(set(list(_TOPIC_POOL) + list(after))):
+        builtin = len(_TOPIC_POOL.get(t_name, ()))
+        got = after.get(t_name, 0)
+        grew = got - before.get(t_name, 0)
+        mark = f"  (+{grew})" if grew else ""
+        print(f"    {t_name:12s} {builtin:3d} built-in + {got:3d} licensed "
+              f"= {builtin + got:3d}{mark}")
+    print()
+    print("  Eight cuts go into every Reel; a topic under ~24 images will still repeat.")
+    print()
+    return 0
+
+
 def cmd_generate_reels(
     count: int = 15, days: int = 1, render_now: bool = False, handle: str = ""
 ) -> int:
@@ -1050,6 +1096,7 @@ COMMANDS = {
     "serve": cmd_serve, "setup": cmd_setup, "once": cmd_once, "doctor": cmd_doctor,
     "status": cmd_status, "backup": cmd_backup, "sync-catalog": cmd_sync_catalog,
     "sync-music": cmd_sync_music,
+    "fetch-scenes": cmd_fetch_scenes,
     "ads-plan": cmd_ads_plan, "ads-optimize": cmd_ads_optimize, "ads-status": cmd_ads_status,
     "test": cmd_test,
 }
@@ -1089,6 +1136,18 @@ def main() -> int:
             print("  usage: python run.py preview <post_id>")
             return 1
         return cmd_preview(int(sys.argv[2]))
+    if cmd == "fetch-scenes":
+        rest = sys.argv[2:]
+        topic, n = "", 12
+        for i, a in enumerate(rest):
+            if a == "--count" and i + 1 < len(rest):
+                try:
+                    n = int(rest[i + 1])
+                except ValueError:
+                    pass
+            elif a == "--topic" and i + 1 < len(rest):
+                topic = rest[i + 1]
+        return cmd_fetch_scenes(topic, n)
     if cmd == "reach-audit":
         rest = sys.argv[2:]
         n = 25

@@ -519,6 +519,102 @@ check("there is a silent beat before the first spoken word",
       f"got {_vo.LEAD_IN_S}s; a Reel that talks over frame 0 reads as rushed")
 
 
+def _raises(fn) -> bool:
+    try:
+        fn()
+    except Exception:
+        return True
+    return False
+
+
+# -- the scene library refuses what it cannot account for ------------------
+section("Scene library")
+
+import json as _json                                   # noqa: E402
+from cadence.content import scene_library as _sl       # noqa: E402
+from cadence.config import settings as _settings       # noqa: E402
+
+_scenes = _settings().assets_path / "scenes"
+
+
+class _FakeResponse:
+    def __init__(self, payload=None, content=b"") -> None:
+        self._payload, self.content = payload, content
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self):
+        return self._payload
+
+
+class _FakePexels:
+    """Answers one search then serves bytes for any image URL."""
+
+    def __init__(self, photos) -> None:
+        self.photos, self.downloads = photos, 0
+
+    def get(self, url, headers=None, params=None):
+        if url.startswith(_sl.PEXELS_SEARCH):
+            return _FakeResponse({"photos": self.photos})
+        self.downloads += 1
+        return _FakeResponse(content=bytes([255, 216, 255]) + b"0" * 64)
+
+
+_photo = {"id": 999001, "photographer": "A Name",
+          "url": "https://www.pexels.com/photo/999001/",
+          "src": {"portrait": "https://images.example/999001-portrait.jpg"}}
+
+_added = _sl.fetch_topic("nutrition", count=1, api_key="test-key",
+                         queries=("healthy breakfast bowl",),
+                         client=_FakePexels([_photo]))
+check("a fetched photograph lands on disk and in the manifest",
+      _added["added"] == 1 and (_scenes / _added["files"][0]).exists())
+check("its provenance is recorded, not assumed",
+      any(r["source_id"] == "999001" and r["licence"] == _sl.PEXELS_LICENCE
+          and r["photographer"] == "A Name" for r in _sl.load_library()))
+check("the fetched image joins its topic's pool",
+      _added["files"][0] in _sl.topic_pool("nutrition"))
+
+# Running it again must grow the pool, not re-download what is already held.
+_again = _sl.fetch_topic("nutrition", count=1, api_key="test-key",
+                         queries=("healthy breakfast bowl",),
+                         client=_FakePexels([_photo]))
+check("a second run skips a source id already held",
+      _again["added"] == 0)
+
+# The whole point of the manifest: an entry that cannot say why it is allowed
+# to be used does not get used.
+_mf = _json.loads(_sl.manifest_path().read_text(encoding="utf-8"))
+_mf["images"].append({"file": _added["files"][0], "topic": "fitness", "licence": ""})
+_sl.manifest_path().write_text(_json.dumps(_mf), encoding="utf-8")
+check("an entry with no licence recorded is refused",
+      _added["files"][0] not in _sl.topic_pool("fitness"),
+      "no licence, no use — the same rule the music library runs under")
+
+# A manifest entry pointing at a file that is not there is skipped, not raised.
+_mf["images"].append({"file": "ghost_pexels_1.jpg", "topic": "energy",
+                      "licence": "Pexels Licence"})
+_sl.manifest_path().write_text(_json.dumps(_mf), encoding="utf-8")
+check("a manifest entry with no file behind it is skipped quietly",
+      "ghost_pexels_1.jpg" not in _sl.topic_pool("energy"))
+
+check("fetching without a key refuses rather than guessing a licence",
+      _raises(lambda: _sl.fetch_topic("nutrition", api_key="", count=1)))
+
+# Clean up: this test writes into the real assets folder.
+try:
+    (_scenes / _added["files"][0]).unlink()
+except OSError:
+    pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
+
 
 
 print(f"  {PASS} passed, {FAIL} failed")

@@ -382,16 +382,32 @@ def scene_broll_cuts(
             eff_topic = "skincare"
 
     scenes_dir = settings().assets_path / "scenes"
+    # The built-in list first, then anything `run.py fetch-scenes` has brought
+    # in for this topic. The fetched ones carry a recorded licence in
+    # scenes.json; the built-in 27 carry nothing, which is its own problem but
+    # not one to fix by deleting the only images the pools have.
+    from . import scene_library
+
+    try:
+        fetched = scene_library.topic_pool(eff_topic)
+    except Exception:
+        fetched = []
     base_pool = [
-        f for f in _TOPIC_POOL.get(eff_topic, _TOPIC_POOL["general"])
+        f for f in list(_TOPIC_POOL.get(eff_topic, _TOPIC_POOL["general"])) + fetched
         if (scenes_dir / f).exists()
     ]
+    base_pool = list(dict.fromkeys(base_pool))
     # Supplement from clean complementary lifestyle pools when an 8-cut Reel exceeds 6-7 images
     if len(base_pool) < count:
         for alt_topic in ("wellbeing", "nutrition", "energy", "fitness"):
             if alt_topic == eff_topic:
                 continue
-            for f in _TOPIC_POOL.get(alt_topic, ()):
+            alt_pool = list(_TOPIC_POOL.get(alt_topic, ()))
+            try:
+                alt_pool += scene_library.topic_pool(alt_topic)
+            except Exception:
+                pass
+            for f in alt_pool:
                 if f not in base_pool and (scenes_dir / f).exists():
                     base_pool.append(f)
                 if len(base_pool) >= count:
