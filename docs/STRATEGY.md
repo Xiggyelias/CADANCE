@@ -148,13 +148,17 @@ In order. Do not skip ahead.
 
 ## 6. Known gaps
 
-**The asset pool is far too small.** 27 photographs, 6–8 per topic, against 8
-cuts per Reel. Every Reel in a topic draws from the same handful. The shuffle
-raised variety in ordering; it cannot invent images. This needs a fetcher
-against a free stock source with recorded provenance — the discipline already
-applied to music in `cadence/assets/music/README.md` ("no licence, no use")
-and never applied to the scene photographs, which have no provenance record at
-all.
+**The asset pool is still too small, but it can now grow.**
+`run.py fetch-scenes` pulls portrait photographs from Pexels into
+`cadence/assets/scenes/`, recording licence, source id, photographer and query
+in `scenes.json`. `scene_library.load_library` refuses any entry with no
+licence, the rule the music library has always had. Needs a free
+`PEXELS_API_KEY`; fetch locally and commit, because the folder is inside the
+Docker image.
+
+Until a topic holds roughly 24 images, eight cuts a Reel will still repeat.
+The built-in 27 stay outside the manifest on purpose: nobody knows where they
+came from, and that is exactly the question `is_ai_generated` turns on.
 
 **Stock video is not supported.** Every cut is a still with Ken Burns motion.
 The renderer drives a real browser, so a `<video>` layer is possible in
