@@ -194,7 +194,10 @@ class PrivateAdapter(Adapter):
             info = self.client.media_info(int(media_id))
             out.likes = int(getattr(info, "like_count", 0) or 0)
             out.comments = int(getattr(info, "comment_count", 0) or 0)
-            out.plays = int(getattr(info, "play_count", 0) or 0)
+            raw_plays = getattr(info, "play_count", None)
+            if raw_plays is not None:
+                out.plays = int(raw_plays or 0)
+                out.views_available = True
             out.reach = out.plays or out.likes * 12   # crude, but better than zero
             out.impressions = out.reach
         except Exception as exc:

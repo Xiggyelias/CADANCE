@@ -1168,6 +1168,14 @@ def publish_post(post_id: int) -> bool:
     _sync_mongo("publish", wait=True)
     log_event(f"published post {post_id} → {result.permalink or result.media_id}",
               scope="pipeline", account_id=account_id)
+    if post["format"] == "reel":
+        try:
+            from . import facebook
+            facebook.queue_for_post(dict(post), account)
+        except Exception as exc:
+            # A Page copy is separate from the confirmed Instagram publish.
+            log_event(f"Facebook cross-post could not be queued: {type(exc).__name__}",
+                      level="warn", scope="facebook", account_id=account_id, post_id=post_id)
     if post["format"] == "reel" and (bool(account["autopilot"]) or flags.autopilot()):
         _queue_reel_story_teaser(dict(account), dict(post))
     return True
@@ -1276,6 +1284,13 @@ def job_publish(limit: int = 2) -> dict[str, Any]:
     )
     published = sum(1 for r in rows if publish_post(int(r["id"])))
     return {"published": published}
+
+
+def job_facebook_crosspost(limit: int = 1) -> dict[str, int]:
+    """Publish eligible Reels to linked Facebook Pages in a separate worker."""
+    from . import facebook
+
+    return facebook.process_due(limit=limit)
 
 
 def job_token_health(limit: int = 10) -> dict[str, int]:
@@ -1485,10 +1500,12 @@ def job_measure(limit: int = 25) -> dict[str, Any]:
                 continue
             ex(
                 """INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
-                       comments,saves,shares,plays,watch_s,follows,profile_taps,replays,skip_rate)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       comments,saves,shares,plays,views_available,watch_s,follows,
+                       profile_taps,replays,skip_rate)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (row["id"], now(), ins.reach, ins.impressions, ins.likes,
-                 ins.comments, ins.saves, ins.shares, ins.plays, ins.watch_s,
+                 ins.comments, ins.saves, ins.shares, ins.plays,
+                 int(ins.views_available), ins.watch_s,
                  ins.follows, ins.profile_taps, ins.replays, ins.skip_rate),
             )
             captured += 1

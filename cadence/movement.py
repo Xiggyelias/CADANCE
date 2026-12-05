@@ -132,7 +132,7 @@ def account_movement(account_id: int) -> dict[str, Any]:
     r_move = _move(rows, "reach_28d", reach, (7 * DAY, 24 * 3600))
 
     plays = q1(
-        """SELECT COALESCE(SUM((SELECT m.plays FROM metrics m
+        """SELECT COALESCE(SUM((SELECT CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END FROM metrics m
                                  WHERE m.post_id=p.id
                                  ORDER BY m.captured_at DESC, m.id DESC LIMIT 1)),0) n
              FROM posts p
@@ -145,7 +145,7 @@ def account_movement(account_id: int) -> dict[str, Any]:
     # cumulative plays have no stored history, and inventing one from the
     # current total would make every reading look like growth.
     recent = q1(
-        """SELECT COALESCE(SUM((SELECT m.plays FROM metrics m
+        """SELECT COALESCE(SUM((SELECT CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END FROM metrics m
                                  WHERE m.post_id=p.id
                                  ORDER BY m.captured_at DESC, m.id DESC LIMIT 1)),0) n
              FROM posts p

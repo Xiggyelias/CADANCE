@@ -85,7 +85,8 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
                   COALESCE(SUM(m.comments), 0) comments,
                   COALESCE(SUM(m.saves), 0) saves,
                   COALESCE(SUM(m.shares), 0) shares,
-                  COALESCE(SUM(m.plays), 0) plays,
+                  COALESCE(SUM(CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END), 0) plays,
+                  COUNT(CASE WHEN p.format='reel' AND m.views_available=1 THEN 1 END) measured_reels,
                   COALESCE(SUM(m.replays), 0) replays,
                   COALESCE(AVG(NULLIF(m.watch_s, 0)), 0) avg_watch_s
              FROM posts p
@@ -190,6 +191,8 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
             "saves": int(perf_d.get("saves") or 0),
             "shares": int(perf_d.get("shares") or 0),
             "likes": int(perf_d.get("likes") or 0),
+            "plays": int(perf_d.get("plays") or 0),
+            "measured_reels": int(perf_d.get("measured_reels") or 0),
             "replays": int(perf_d.get("replays") or 0),
             "avg_watch_s": round(float(perf_d.get("avg_watch_s") or 0.0), 1),
         },

@@ -27,10 +27,10 @@ FORMATS = ("reel", "carousel", "image", "story")
 
 # Target share of output per format. The bandit reallocates inside these bands.
 FORMAT_BANDS: dict[str, tuple[float, float]] = {
-    "reel": (0.50, 0.70),
-    "carousel": (0.18, 0.32),
-    "image": (0.04, 0.15),
-    "story": (0.02, 0.12),
+    "reel": (0.90, 0.98),
+    "carousel": (0.00, 0.03),
+    "image": (0.00, 0.02),
+    "story": (0.02, 0.08),
 }
 
 # Candidate posting hours (local). A 6 AM - 10 PM window supports a steady
@@ -303,17 +303,17 @@ def _effective_format_bands(account_id: int) -> dict[str, tuple[float, float]]:
     followers = int(m["followers"] or 0) if m else 0
     if rate >= 8.0:
         return {
-            "reel": (0.80, 0.94),
-            "carousel": (0.04, 0.14),
-            "story": (0.04, 0.10),
-            "image": (0.0, 0.04),
+            "reel": (0.90, 0.98),
+            "carousel": (0.00, 0.03),
+            "story": (0.02, 0.08),
+            "image": (0.00, 0.02),
         }
     if followers < 10000 or rate >= 3.5:
         return {
-            "reel": (0.62, 0.82),
-            "carousel": (0.12, 0.24),
-            "story": (0.06, 0.14),
-            "image": (0.0, 0.05),
+            "reel": (0.85, 0.96),
+            "carousel": (0.00, 0.04),
+            "story": (0.03, 0.12),
+            "image": (0.00, 0.03),
         }
     return FORMAT_BANDS
 
@@ -1981,7 +1981,9 @@ def generate_batch(
         if mode == "carousel":
             fmts = ["carousel"]
         elif mode == "mixed":
-            fmts = ["carousel"] if (idx % 4 == 1) else ["reel"]
+            # Carousels stay as a low-volume comparison cell; the production
+            # schedule is now dominated by Reels per the owner's request.
+            fmts = ["carousel"] if (idx % 20 == 9) else ["reel"]
         else:
             fmts = ["reel"]
         if mode == "carousel":
