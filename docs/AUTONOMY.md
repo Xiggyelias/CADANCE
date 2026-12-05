@@ -59,7 +59,9 @@ Settings; Cadence keeps the same Reel, Story and Carousel mix.
   action until it is explicitly approved.
 - Automated product replies avoid invented contents and promised outcomes.
 - The configured rate is clamped in the API and scheduler; publish limits are
-  checked again immediately before sending.
+  checked again immediately before sending. When a rate limit or temporary
+  setup hold blocks a due post, Cadence moves it to the next safe slot instead
+  of retrying and logging the same hold every scheduler tick.
 
 ## What still needs an owner
 
