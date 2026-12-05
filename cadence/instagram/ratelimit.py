@@ -10,9 +10,9 @@ Two separate jobs here, often conflated:
 
 2. *Pacing* — what keeps an account healthy and the audience warm. This is
    the number that matters, and it is far below the platform cap. The daily
-    target is capped at MAX_POSTS_PER_DAY (15) and split across active hours
+    target is capped at MAX_POSTS_PER_DAY (6) and split across active hours
     with jitter, spacing and rolling burst checks; a batch is never published
-    all at once. Fifteen a day is the owner's chosen volume experiment, not a
+    all at once. Six a day is the owner's chosen operating ceiling, not a
     promise of reach; the per-account pace verdict continues to show the
     account-size recommendation.
 
@@ -39,7 +39,7 @@ LIMITS: dict[str, tuple[int, int]] = {
 
 # Short-window burst limits prevent cluster spikes that trigger spam filters.
 BURST_LIMITS: dict[str, tuple[int, int]] = {
-    # Three in three hours. At the 15/day ceiling spread over waking hours the
+    # Three in three hours. At the 6/day ceiling spread over waking hours the
     # planner never comes near this; it exists to catch a manual catch-up or a
     # retry storm, which is exactly the shape a spam filter looks for.
     "publish":       (3, 3 * 3600),
@@ -49,9 +49,9 @@ BURST_LIMITS: dict[str, tuple[int, int]] = {
 
 # Minimum human gap between two actions of the same kind, in seconds.
 MIN_GAP: dict[str, int] = {
-    # A 45-minute floor lets 15 posts fit into the 17-hour active window.
+    # 75 minutes leaves wide spacing under a six-post daily plan.
     # The 3-per-3h burst guard still blocks catch-up storms.
-    "publish": 45 * 60,
+    "publish": 75 * 60,
     "dm": 30,
     "comment_reply": 45,
     "follow": 90,
@@ -79,9 +79,8 @@ def recommended_posts_per_day(followers: int) -> float:
         a day and 13% below at four.
       * Social Media Today finds the per-post decline flattening near 1.5/day.
 
-    The volume target is configurable up to 15, but recommendation stays
-    independent so a high-volume experiment remains clearly labelled. A small
-    account sits at 2. Larger accounts get a little more room
+    The six-post operating ceiling is separate from the evidence-based
+    recommendation. A small account sits at 2. Larger accounts get a little more room
     because their audience is bigger and more segmented, and because the
     supply of worthwhile things to say scales with the audience — but never
     past 4, which is where every source that measures daily volume is already

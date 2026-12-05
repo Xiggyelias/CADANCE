@@ -2,8 +2,8 @@
 
 Cadence samples among seven meaningfully different creative treatments, then
 updates from this account's measured outcomes. The score is a ranking signal,
-not a forecast of reach or sales. Each day can prepare a batch of up to fifteen
-unique posts; publishing still uses spaced slots and account-level safeguards.
+not a forecast of reach or sales. Each day can prepare up to six unique posts;
+publishing still uses spaced slots and account-level safeguards.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from ..config import MAX_POSTS_PER_DAY
 from ..db import ex, jdump, jload, log_event, now, q, q1
-from ..instagram import ratelimit
+from ..instagram import effective_capabilities, ratelimit
 from . import atomizer, captions, hashtags, story
 from . import hooks as psych_hooks
 from . import virality
@@ -710,13 +710,22 @@ def next_slots(
     # settings or callers cannot silently put an account back on a high-volume plan.
     per_day = min(MAX_POSTS_PER_DAY, max(0.25, float(per_day)))
     tz = _account_tz(account_id)
-    rows = q(
-        """SELECT id, scheduled_at FROM posts
-            WHERE account_id=? AND status NOT IN ('published','failed','skipped')""",
-        (account_id,),
-    )
     skip_ids = ignore_post_ids or set()
-    taken = {int(r["scheduled_at"]) for r in rows if int(r["id"]) not in skip_ids}
+    existing_by_day: dict[dt.date, int] = {}
+    taken: set[int] = set()
+    for row in q(
+        """SELECT id,status,scheduled_at,published_at FROM posts
+            WHERE account_id=? AND status NOT IN ('failed','skipped')""",
+        (account_id,),
+    ):
+        if int(row["id"]) in skip_ids:
+            continue
+        ts = int(row["published_at"] or 0) if row["status"] == "published" else int(row["scheduled_at"] or 0)
+        if ts <= 0:
+            continue
+        taken.add(ts)
+        day = dt.datetime.fromtimestamp(ts, tz=tz).date()
+        existing_by_day[day] = existing_by_day.get(day, 0) + 1
 
     cooldown_until, _ = ratelimit.active_cooldown(account_id, "publish")
     local_now = dt.datetime.now(tz)
@@ -742,6 +751,7 @@ def next_slots(
     for day in range(days):
         date = (local_now + dt.timedelta(days=day)).date()
         count = whole + (1 if random.random() < frac else 0)
+        count = max(0, count - existing_by_day.get(date, 0))
         if count <= 0:
             continue
 
@@ -1736,7 +1746,7 @@ def recycle_candidates(account_id: int, limit: int = 5) -> list[dict[str, Any]]:
 
 
 def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
-                 scheduled_at: int) -> int | None:
+                 scheduled_at: int, *, format_override: str | None = None) -> int | None:
     """Re-cut a winner into a different shape.
 
     Deliberately not a repost. The format flips (a Reel that worked becomes a
@@ -1756,7 +1766,7 @@ def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
         return None
 
     flip = {"reel": "carousel", "carousel": "reel", "image": "reel", "story": "reel"}
-    new_fmt = flip.get(original["format"], "reel")
+    new_fmt = format_override or flip.get(original["format"], "reel")
 
     old_hook = original["hook_style"]
     alternatives = [h for h in HOOK_STYLES if h != old_hook]
@@ -1856,27 +1866,16 @@ def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
 
 
 def recycle_winners(account_id: int, brand: Brand, limit: int = 2) -> int:
-    """Queue re-cuts of the best old posts, if the calendar has room."""
-    candidates = recycle_candidates(account_id, limit=limit)
-    if not candidates:
+    """Fill a missing scheduled slot with a winner, without adding extra posts."""
+    account_row = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account_row:
         return 0
-
-    acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
-    slots = next_slots(account_id, days=4, per_day=rate)
-    created = 0
-    for original, slot in zip(candidates, slots):
-        if recycle_post(account_id, brand, original, slot):
-            created += 1
-    return created
-
-
-def plan_ahead(account_id: int, brand: Brand, days: int = 3,
-               per_day: float | None = None) -> int:
-    """Top the queue up to `days` of scheduled posts."""
-    acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    rate = per_day if per_day is not None else float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)
-    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(rate)))
+    account = dict(account_row)
+    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(account.get("posts_per_day") or MAX_POSTS_PER_DAY)))
+    tz = _account_tz(account_id)
+    from .. import flags
+    story_enabled = (bool(account.get("autopilot")) or flags.autopilot())
+    story_enabled = story_enabled and effective_capabilities(account).get("publish_story", False)
 
     pending = q1(
         """SELECT COUNT(*) n FROM posts
@@ -1884,24 +1883,140 @@ def plan_ahead(account_id: int, brand: Brand, days: int = 3,
               AND scheduled_at > ?""",
         (account_id, now()),
     )
-    already = int(pending["n"]) if pending else 0
-    target = max(1, int(days * rate))
-    if already >= target:
+    queue_limit = max(1, int(rate * 3 + 0.999))
+    queue_used = int(pending["n"] if pending else 0)
+    if queue_used >= queue_limit:
+        return 0
+    limit = min(limit, queue_limit - queue_used)
+
+    counts_by_day = _scheduled_format_counts(account_id, tz)
+    holes: list[tuple[int, str]] = []
+    for slot in next_slots(account_id, days=4, per_day=rate):
+        day = dt.datetime.fromtimestamp(slot, tz=tz).date()
+        counts = counts_by_day.get(day, {})
+        remaining = _remaining_daily_targets(
+            day, rate, story_enabled=story_enabled, existing=counts,
+        )
+        fmt = next((name for name in ("reel", "carousel")
+                    if remaining.get(name, 0) > 0), "")
+        if fmt:
+            holes.append((slot, fmt))
+    if not holes:
         return 0
 
+    candidates = recycle_candidates(account_id, limit=max(1, min(limit, len(holes))))
+    created = 0
+    for (slot, fmt), original in zip(holes, candidates):
+        if recycle_post(account_id, brand, original, slot, format_override=fmt):
+            created += 1
+            counts = counts_by_day.setdefault(dt.datetime.fromtimestamp(slot, tz=tz).date(), {})
+            counts[fmt] = int(counts.get(fmt, 0)) + 1
+    return created
+
+
+def _scheduled_format_counts(account_id: int, tz: dt.tzinfo) -> dict[dt.date, dict[str, int]]:
+    """Count live and scheduled content by its account-local publishing date."""
+    counts_by_day: dict[dt.date, dict[str, int]] = {}
+    for row in q(
+        """SELECT format,status,scheduled_at,published_at FROM posts
+            WHERE account_id=? AND status NOT IN ('failed','skipped')""",
+        (account_id,),
+    ):
+        ts = int(row["published_at"] or 0) if row["status"] == "published" else int(row["scheduled_at"] or 0)
+        if ts <= 0:
+            continue
+        local_day = dt.datetime.fromtimestamp(ts, tz=tz).date()
+        counts = counts_by_day.setdefault(local_day, {})
+        fmt = str(row["format"] or "")
+        counts[fmt] = counts.get(fmt, 0) + 1
+    return counts_by_day
+
+
+def _story_enabled_for(account: dict[str, Any]) -> bool:
+    from .. import flags
+    return (bool(account.get("autopilot")) or flags.autopilot()) and bool(
+        effective_capabilities(account).get("publish_story", False)
+    )
+
+
+def _remaining_daily_targets(day: dt.date, rate: float, *, story_enabled: bool,
+                             existing: dict[str, int]) -> dict[str, int]:
+    """Return remaining Reel/Carousel quotas while keeping the total at the daily cap."""
+    desired = _daily_format_targets(day, rate, story_enabled=story_enabled)
+    remaining = {fmt: max(0, target - int(existing.get(fmt, 0)))
+                 for fmt, target in desired.items()}
+    cap = max(1, min(MAX_POSTS_PER_DAY, int(float(rate) + 0.999)))
+    open_slots = max(0, cap - sum(int(count) for count in existing.values()))
+    # Preserve the planned Wednesday/Friday test slot, then spend remaining
+    # capacity on Reels. Stories already queued or published count toward cap.
+    for fmt in ("carousel", "reel"):
+        allowed = min(remaining.get(fmt, 0), open_slots)
+        remaining[fmt] = allowed
+        open_slots -= allowed
+    return remaining
+
+
+def _daily_format_targets(day: dt.date, rate: float, *, story_enabled: bool) -> dict[str, int]:
+    """Four Reels daily, one companion Story, and a Carousel on Wed/Fri."""
+    cap = max(1, min(MAX_POSTS_PER_DAY, int(float(rate) + 0.999)))
+    reserve_story = 1 if story_enabled and cap >= 2 else 0
+    main_slots = max(0, cap - reserve_story)
+    carousel = int(day.weekday() in (2, 4) and main_slots >= 5)
+    reels = min(4, max(0, main_slots - carousel))
+    return {"reel": reels, "carousel": carousel}
+
+
+def plan_ahead(account_id: int, brand: Brand, days: int = 3,
+               per_day: float | None = None) -> int:
+    """Top up the next days to four Reels and the Wednesday/Friday test slot."""
+    account_row = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    if not account_row:
+        return 0
+    account = dict(account_row)
+    rate = per_day if per_day is not None else float(account.get("posts_per_day") or MAX_POSTS_PER_DAY)
+    rate = min(MAX_POSTS_PER_DAY, max(0.25, float(rate)))
+
+    story_enabled = _story_enabled_for(account)
+
     tz = _account_tz(account_id)
+    today = dt.datetime.now(tz).date()
+    targets_by_day = {
+        day: _daily_format_targets(day, rate, story_enabled=story_enabled)
+        for day in (today + dt.timedelta(days=offset) for offset in range(max(1, int(days))))
+    }
+    target_main = sum(sum(targets.values()) for targets in targets_by_day.values())
+    pending = q1(
+        """SELECT COUNT(*) n FROM posts
+            WHERE account_id=? AND status NOT IN ('published','failed','skipped')
+              AND format!='story' AND scheduled_at > ?""",
+        (account_id, now()),
+    )
+    already = int(pending["n"]) if pending else 0
+    if already >= target_main:
+        return 0
+
+    counts_by_day = _scheduled_format_counts(account_id, tz)
+
     topics = active_topics(account_id)
     created = 0
     for slot in next_slots(account_id, days=days, per_day=rate):
-        if already + created >= target:
-            break
-        bucket = hour_bucket(
-            dt.datetime.fromtimestamp(slot, tz=tz).hour
+        local_day = dt.datetime.fromtimestamp(slot, tz=tz).date()
+        targets = targets_by_day.get(local_day)
+        if not targets:
+            continue
+        counts = counts_by_day.setdefault(local_day, {})
+        remaining = _remaining_daily_targets(
+            local_day, rate, story_enabled=story_enabled, existing=counts,
         )
-        fmts = allowed_formats(account_id)
-        arm = sample_arm(account_id, topics, fmts, bucket)
+        fmt = next((name for name in ("reel", "carousel")
+                    if remaining.get(name, 0) > 0), "")
+        if not fmt or already + created >= target_main:
+            continue
+        bucket = hour_bucket(dt.datetime.fromtimestamp(slot, tz=tz).hour)
+        arm = sample_arm(account_id, topics, [fmt], bucket)
         if build_post(account_id, brand, arm, slot):
             created += 1
+            counts[fmt] = int(counts.get(fmt, 0)) + 1
 
     return created
 
@@ -1929,11 +2044,12 @@ def generate_batch(
     """Queue up to `count` unique posts (`reel`, `carousel`, or `mixed`) with zero dupes."""
     span_days = max(1, min(31, int(days)))
     requested_target = max(1, min(MAX_POSTS_PER_DAY * span_days, int(count)))
-    acct = q1("SELECT posts_per_day FROM accounts WHERE id=?", (account_id,))
-    acct_rate = min(MAX_POSTS_PER_DAY, max(0.25, float(acct["posts_per_day"] if acct else MAX_POSTS_PER_DAY)))
-    # Keep a rolling three-day buffer, matching plan_ahead(). Explicit batch
-    # requests used to bypass that limit, so repeated clicks could create
-    # months of queued posts and make the system look stuck.
+    acct = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+    account = dict(acct) if acct else {}
+    acct_rate = min(MAX_POSTS_PER_DAY, max(0.25, float(account.get("posts_per_day") or MAX_POSTS_PER_DAY)))
+    story_enabled = _story_enabled_for(account)
+    # Manual batches, the automatic planner and recycled posts all share the
+    # same rolling three-day buffer. Repeated clicks cannot grow months of stale content.
     queue_limit = max(1, int(acct_rate * 3 + 0.999))
     pending = q1(
         """SELECT COUNT(*) n FROM posts
@@ -1942,27 +2058,22 @@ def generate_batch(
         (account_id, now()),
     )
     queued_before = int(pending["n"]) if pending else 0
-    if mode == "carousel":
-        # Allow queuing dedicated Carousels cleanly even when Reels fill the 3-day buffer
-        target = max(1, min(MAX_POSTS_PER_DAY, requested_target))
-        slot_rate = MAX_POSTS_PER_DAY
-    else:
-        target = min(requested_target, max(0, queue_limit - queued_before))
-        if target <= 0:
-            return {
-                "requested": requested_target,
-                "created": 0,
-                "skipped_dupes": 0,
-                "formats": {},
-                "strategies": [],
-                "post_ids": [],
-                "queue_full": True,
-                "queued": queued_before,
-                "queue_limit": queue_limit,
-            }
-        slot_rate = min(MAX_POSTS_PER_DAY, max(float(target) / span_days, acct_rate))
+    queue_target = min(requested_target, max(0, queue_limit - queued_before))
+    target = queue_target
+    if target <= 0:
+        return {
+            "requested": requested_target,
+            "created": 0,
+            "skipped_dupes": 0,
+            "formats": {},
+            "strategies": [],
+            "post_ids": [],
+            "queue_full": True,
+            "queued": queued_before,
+            "queue_limit": queue_limit,
+        }
     topics = active_topics(account_id) or ["nutrition"]
-    slots = next_slots(account_id, days=max(span_days + 5, 10), per_day=slot_rate)
+    slots = next_slots(account_id, days=span_days, per_day=acct_rate)
     if until_ts:
         slots = [s for s in slots if s <= int(until_ts)]
 
@@ -1972,20 +2083,57 @@ def generate_batch(
     strategies_created: list[str] = []
     carousel_strategies_attempted: set[str] = set()
     carousel_test_topic = random.choice(topics) if mode == "carousel" else None
+    counts_by_day = _scheduled_format_counts(account_id, tz)
+    planned_by_day: dict[dt.date, dict[str, int]] = {}
+    for offset in range(span_days):
+        day = (dt.datetime.now(tz) + dt.timedelta(days=offset)).date()
+        targets = _remaining_daily_targets(
+            day, acct_rate, story_enabled=story_enabled,
+            existing=counts_by_day.get(day, {}),
+        )
+        if mode == "reel":
+            targets = {"reel": min(4, targets.get("reel", 0)), "carousel": 0}
+        elif mode == "carousel":
+            targets = {"reel": 0, "carousel": targets.get("carousel", 0)}
+        elif mode != "mixed":
+            mode = "reel"
+            targets = {"reel": min(4, targets.get("reel", 0)), "carousel": 0}
+        planned_by_day[day] = {
+            fmt: int(targets.get(fmt, 0)) for fmt in ("reel", "carousel")
+        }
+    schedule_room = sum(sum(x.values()) for x in planned_by_day.values())
+    target = min(target, schedule_room)
+    if target <= 0:
+        return {
+            "requested": requested_target,
+            "created": 0,
+            "skipped_dupes": 0,
+            "formats": {},
+            "strategies": [],
+            "post_ids": [],
+            "queue_full": False,
+            "limited_by_schedule": True,
+            "queued": queued_before,
+            "queue_limit": queue_limit,
+        }
     attempts = 0
     for idx, slot in enumerate(slots):
         if len(post_ids) >= target or attempts >= max(target * 3, target + 25):
             break
+        day = dt.datetime.fromtimestamp(slot, tz=tz).date()
+        remaining = planned_by_day.get(day, {})
+        if mode == "carousel":
+            fmt_for_slot = "carousel" if remaining.get("carousel", 0) > 0 else ""
+        elif mode == "reel":
+            fmt_for_slot = "reel" if remaining.get("reel", 0) > 0 else ""
+        else:
+            fmt_for_slot = next((fmt for fmt in ("reel", "carousel")
+                                 if remaining.get(fmt, 0) > 0), "")
+        if not fmt_for_slot:
+            continue
         attempts += 1
         bucket = hour_bucket(dt.datetime.fromtimestamp(slot, tz=tz).hour)
-        if mode == "carousel":
-            fmts = ["carousel"]
-        elif mode == "mixed":
-            # Carousels stay as a low-volume comparison cell; the production
-            # schedule is now dominated by Reels per the owner's request.
-            fmts = ["carousel"] if (idx % 20 == 9) else ["reel"]
-        else:
-            fmts = ["reel"]
+        fmts = [fmt_for_slot]
         if mode == "carousel":
             # Carousel batches are controlled comparisons: use distinct
             # treatments so their later saves/shares can be compared fairly.
@@ -2032,6 +2180,7 @@ def generate_batch(
             post_ids.append(pid)
             f_used = arm["format"]
             formats_created[f_used] = formats_created.get(f_used, 0) + 1
+            planned_by_day[day][f_used] -= 1
             if mode == "carousel":
                 strategies_created.append(str(arm["hook_style"]))
 
@@ -2043,7 +2192,8 @@ def generate_batch(
         "strategies": strategies_created,
         "post_ids": post_ids,
         "queue_full": False,
-        "limited_by_queue": target < requested_target,
+        "limited_by_queue": queue_target < requested_target,
+        "limited_by_schedule": schedule_room < queue_target,
         "queued": queued_before + len(post_ids),
         "queue_limit": queue_limit,
     }

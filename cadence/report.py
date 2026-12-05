@@ -150,7 +150,7 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
 
     pitch_lines = [
         f"Cadence Autonomous Instagram & Funnel Results — @{acct_d['handle']}",
-        f"Engineered for {acct_d.get('display_name') or acct_d['handle']} ({acct_d.get('posts_per_day', 15.0):.1f} posts/day · blog-to-Reels + Carousel + Comment-to-DM funnel).",
+        f"Engineered for {acct_d.get('display_name') or acct_d['handle']} ({acct_d.get('posts_per_day', 6.0):.1f} posts/day · blog-to-Reels + Carousel + Comment-to-DM funnel).",
         "",
         f"• Content Library: {lib.get('articles', 0)} blog articles atomised into {lib.get('atoms_total', 0)} reusable hooks, tips & myth breakdowns ({lib.get('atoms_unused', 0)} untouched).",
         f"• Production Output: {fmt_counts.get('reel', 0)} Reels ({unique_reels} unique story fingerprints tracked), {fmt_counts.get('carousel', 0)} Carousels, {status_counts.get('planned', 0) + status_counts.get('awaiting_approval', 0) + status_counts.get('approved', 0)} queued/ready.",
@@ -165,7 +165,7 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
             "id": acct_d["id"],
             "handle": acct_d["handle"],
             "display_name": acct_d.get("display_name") or acct_d["handle"],
-        "posts_per_day": acct_d.get("posts_per_day", 15.0),
+        "posts_per_day": acct_d.get("posts_per_day", 6.0),
             "products_count": len(products),
         },
         "share_url": share_url,

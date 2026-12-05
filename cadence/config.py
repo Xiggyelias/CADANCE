@@ -18,13 +18,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Separate the operator's requested pace from evidence about what will perform.
-# The owner explicitly chose a 15-post daily operating target to run a volume
-# test. The pipeline spaces it across awake hours and still warns when the
-# account's own reach data does not support that pace; volume is not a view
-# guarantee. The rolling Instagram API and burst guards remain independent.
-MAX_POSTS_PER_DAY = 15
-DEFAULT_POSTS_PER_DAY = 15.0
+# The owner chose a six-publish daily ceiling to leave room for four Reels,
+# one Story and (on Wednesday/Friday) one Carousel without burst posting.
+# Organic reach is never guaranteed; rolling API and burst guards remain
+# separate safeguards.
+MAX_POSTS_PER_DAY = 6
+DEFAULT_POSTS_PER_DAY = 6.0
 
 
 class Settings(BaseSettings):

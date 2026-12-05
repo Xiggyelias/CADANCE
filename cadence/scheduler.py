@@ -89,7 +89,7 @@ def start() -> BackgroundScheduler:
     # sits in front of the publish tick, the DM funnel and comment triage —
     # and because `coalesce=True` collapses every run missed meanwhile, those
     # jobs do not catch up afterwards, they simply skip. At 1-2 posts a day
-    # nobody notices. At 10-15 a day the renderer is busy most of the time and
+    # nobody notices. At the six-post daily ceiling the renderer is busy and
     # publishing silently starves, which is exactly what "it stopped" looks
     # like from outside.
     #

@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     status            TEXT NOT NULL DEFAULT 'draft',   -- draft|active|paused|error
     autopilot         INTEGER NOT NULL DEFAULT 0,
     timezone          TEXT NOT NULL DEFAULT 'UTC',
-    posts_per_day     REAL NOT NULL DEFAULT 15.0,   -- config.DEFAULT_POSTS_PER_DAY
+    posts_per_day     REAL NOT NULL DEFAULT 6.0,   -- config.DEFAULT_POSTS_PER_DAY
     brand_json        TEXT NOT NULL DEFAULT '{}',      -- voice, palette, products, CTAs
     last_error        TEXT DEFAULT '',
     created_at        INTEGER NOT NULL

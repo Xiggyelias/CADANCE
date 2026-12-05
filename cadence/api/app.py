@@ -490,11 +490,17 @@ def api_overview(_: bool = Auth) -> Any:
         ig_sync = _pipe.reconcile_instagram_state(dict(a), force=False, max_age_s=60)
         published_today = q1(
             """SELECT COUNT(*) n FROM posts
-                WHERE account_id=? AND status='published' AND format!='story' AND published_at>=?""",
+                WHERE account_id=? AND status='published' AND published_at>=?""",
+            (aid, local_day_start),
+        )
+        stories_today = q1(
+            """SELECT COUNT(*) n FROM posts
+                WHERE account_id=? AND status='published' AND format='story' AND published_at>=?""",
             (aid, local_day_start),
         )
         db_today_n = int(published_today["n"]) if published_today else 0
-        effective_today = max(db_today_n, int(ig_sync.get("ig_today_feed") or 0))
+        stories_today_n = int(stories_today["n"]) if stories_today else 0
+        effective_today = max(db_today_n, int(ig_sync.get("ig_today_feed") or 0) + stories_today_n)
         reel_plays = q1(
             """SELECT COALESCE(SUM((SELECT CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END
                                      FROM metrics m

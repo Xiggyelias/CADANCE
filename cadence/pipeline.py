@@ -1199,7 +1199,7 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
                  AND (published_at > ? OR scheduled_at BETWEEN ? AND ?)""",
             (account_id, now() - 86400, now(), now() + 86400),
         )
-        if int(pace["n"] or 0) >= 3:
+        if int(pace["n"] or 0) >= 1:
             return
         recent = q1(
             """SELECT 1 FROM posts
@@ -1377,7 +1377,7 @@ def job_watchdog() -> dict[str, Any]:
 
     for account in active_accounts():
         account_id = int(account["id"])
-        rate = float(account["posts_per_day"] or 15.0)
+        rate = float(account["posts_per_day"] or 6.0)
 
         # Auto-heal legacy or over-flagged awaiting_approval / review_note posts on autopilot
         if bool(account.get("autopilot")) or flags.autopilot():

@@ -539,6 +539,6 @@ def library_stats(account_id: int) -> dict[str, Any]:
         "atoms_unused": unused,
         "articles": int(arts["n"]) if arts else 0,
         "by_kind": by_kind,
-        # At the default 15 posts/day using ~3 atoms each.
+        # At the six-post daily ceiling using roughly three atoms each.
         "runway_days": round(unused / 4.5, 1) if unused else 0,
     }

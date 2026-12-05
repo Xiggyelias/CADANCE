@@ -600,9 +600,7 @@ function attentionChartCard(st, compact = true) {
   </div>`;
 }
 
-// The pace ceiling and the sensible default both live in config.py and ride
-// along on /api/system. Hard-coding them here is how the old build ended up
-// offering a 15-a-day slider after the backend had stopped allowing it.
+// These values come from /api/system; fallbacks mirror the backend defaults.
 /* "New on the blog", shown wherever the owner is looking.
    Two separate facts live here and both matter: what the blog published, and
    where the one link they pasted into Instagram is currently pointing. A card
@@ -653,10 +651,10 @@ function blogCard(compact = false) {
 }
 
 function maxPPD() {
-  return Math.max(1, Number(S.system?.max_posts_per_day) || 15);
+  return Math.max(1, Number(S.system?.max_posts_per_day) || 6);
 }
 function defaultPPD() {
-  return Math.max(0.25, Number(S.system?.default_posts_per_day) || 15);
+  return Math.max(0.25, Number(S.system?.default_posts_per_day) || 6);
 }
 
 function shieldCard(st, detailed = false) {
@@ -845,6 +843,7 @@ V.overview = () => {
   const sys = systemState(o);
   const counts = st?.pipeline?.counts || {};
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
+  const reelTarget = Math.min(4, perDay);
   const today = Math.max(0, Number(a.published_today) || 0);
   const readyNow = (counts.ready || 0) + (counts.approved || 0);
   const review = counts.awaiting_approval || 0;
@@ -906,6 +905,7 @@ V.overview = () => {
         <div class="k" style="font:600 10.5px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--faint)">
           Published today · @${esc(a.handle)}</div>
         <div class="big">${fmt(done)}<span> / ${fmt(perDay)}</span></div>
+        <div class="hint" style="margin-top:4px">Daily mix · up to ${reelTarget} Reels + 1 Story · Carousel Wednesday and Friday</div>
       </div>
       <div style="text-align:right">
         ${moveChip(a.pace)}
@@ -1071,6 +1071,7 @@ V.control = () => {
   const st = S.studio;
   const counts = st?.pipeline?.counts || {};
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
+  const reelTarget = Math.min(4, perDay);
   const pace = S.paceDraft === null ? perDay : S.paceDraft;
   const queued = (counts.planned || 0) + (counts.rendering || 0) + (counts.ready || 0)
     + (counts.approved || 0) + (counts.awaiting_approval || 0);
@@ -1162,26 +1163,26 @@ V.control = () => {
 
       <div class="ctl">
         <div class="ctl-copy">
-          <h4>Write a batch of Reels</h4>
-          <p>Picks unused points out of the library, writes ${perDay} distinct
+          <h4>Write today’s Reels</h4>
+          <p>Picks unused points out of the library, writes up to ${reelTarget} distinct
              Reels, schedules them into the best slots it knows and starts
              rendering. Duplicates are refused, so a batch can come back short
              if the library is thin.</p>
         </div>
         <div class="ctl-act">
-          <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>
-            ${queueFull ? 'Buffer is full' : `Write ${perDay} Reels`}</button>
+          <button class="btn primary" onclick="UI.planReels(${reelTarget})" ${queueFull ? 'disabled' : ''}>
+            ${queueFull ? 'Buffer is full' : `Write up to ${reelTarget} Reels`}</button>
         </div>
       </div>
 
       <div class="ctl">
         <div class="ctl-copy">
-          <h4>Write carousel tests</h4>
-          <p>Three carousels, each using a different hook approach, so the
-             model has something to compare Reels against.</p>
+          <h4>Prepare the next Carousel test</h4>
+          <p>One Carousel is scheduled on Wednesday and one on Friday. Each uses
+             a different hook so results can be compared with your Reels.</p>
         </div>
         <div class="ctl-act">
-          <button class="btn" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+          <button class="btn" onclick="UI.planBatch('carousel', 2)" ${queueFull ? 'disabled' : ''}>Prepare next Carousel</button>
         </div>
       </div>
 
@@ -1333,6 +1334,7 @@ V.queue = () => {
   const a = account();
   if (!a) return noAccount();
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
+  const reelTarget = Math.min(4, perDay);
   const queueCounts = S.studio?.pipeline?.counts || {};
   const queuePending = (queueCounts.planned || 0) + (queueCounts.rendering || 0)
     + (queueCounts.ready || 0) + (queueCounts.approved || 0)
@@ -1343,9 +1345,9 @@ V.queue = () => {
       <h3>Nothing in the queue</h3>
       <p>Cadence writes posts out of the points it has extracted from your blog.
          Ask for a batch and it will write, schedule and render them.</p>
-      <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${
-        queueFull ? 'Buffer full' : `Write ${perDay} Reels`}</button>
-      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+      <button class="btn primary" onclick="UI.planReels(${reelTarget})" ${queueFull ? 'disabled' : ''}>${
+        queueFull ? 'Buffer full' : `Write up to ${reelTarget} Reels`}</button>
+      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 2)" ${queueFull ? 'disabled' : ''}>Prepare next Carousel</button>
     </div>`;
   }
 
@@ -1363,9 +1365,9 @@ V.queue = () => {
       && !String(p.error || '').startsWith('PUBLISH_UNCERTAIN:')).length;
 
   let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:16px">
-    <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${
-      queueFull ? `Buffer full (${fmt(queuePending)})` : `Write ${perDay} Reels`}</button>
-    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+    <button class="btn primary sm" onclick="UI.planReels(${reelTarget})" ${queueFull ? 'disabled' : ''}>${
+      queueFull ? `Buffer full (${fmt(queuePending)})` : `Write up to ${reelTarget} Reels`}</button>
+    <button class="btn sm" onclick="UI.planBatch('carousel', 2)" ${queueFull ? 'disabled' : ''}>Prepare next Carousel</button>
     <button class="btn ghost sm" onclick="UI.optimizeTimes()">Rebalance times</button>
     <button class="btn ghost sm" onclick="UI.go('control')">All controls</button>
   </div>`;
@@ -2756,15 +2758,16 @@ const UI = {
   },
 
   async planBatch(mode = 'reel', count = 0) {
-    // A batch is sized by the account's own pace unless the caller names a
-    // number. It never *changes* that pace: an earlier build patched the
-    // account to 15 a day from here, so pressing "write Reels" silently moved
-    // a setting the owner had chosen elsewhere.
-    const want = Math.max(1, Math.round(
-      Number(count) || Number(account()?.posts_per_day) || defaultPPD()));
-    toast(mode === 'carousel' ? 'Testing different carousel approaches…' : `Preparing ${want} unique Reels…`);
+    // Reels have a four-per-day target. Story teasers are queued after a Reel
+    // publishes, and Carousel slots are reserved for Wednesday and Friday.
+    const pace = Math.max(1, Math.round(Number(account()?.posts_per_day) || defaultPPD()));
+    const want = mode === 'carousel'
+      ? Math.max(1, Math.min(2, Math.round(Number(count) || 2)))
+      : Math.max(1, Math.min(4, pace, Math.round(Number(count) || 4)));
+    const days = mode === 'carousel' ? 7 : 1;
+    toast(mode === 'carousel' ? 'Preparing the next Wednesday/Friday Carousel…' : `Preparing ${want} unique Reels…`);
     const r = await act(() => API.post(`/api/accounts/${S.accountId}/plan`, {
-      count: want, days: 1, mode,
+      count: want, days, mode,
     }));
     const created = Number(r.created) || 0;
     const renderNote = r.render_deferred
@@ -2776,7 +2779,9 @@ const UI = {
         ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
         : created
         ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}.${r.limited_by_queue ? ' Limited to the three-day queue.' : ''}${renderNote}`
-        : 'No new carousel tests: add fresh source material first.', created ? 'ok' : 'warn');
+        : r.limited_by_schedule
+          ? 'The Wednesday/Friday Carousel slots are already filled.'
+          : 'No Carousel was made. Add fresh source material and try again.', created ? 'ok' : 'warn');
     } else {
       const auto = !S.overview?.dry_run && !S.overview?.paused
         && (!!S.overview?.autopilot || !!account()?.autopilot);
@@ -2784,6 +2789,8 @@ const UI = {
         ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
         : r.limited_by_queue
           ? `Added ${created} Reel${created === 1 ? '' : 's'} to keep a three-day queue (${fmt(r.queued)} total).${renderNote}`
+        : r.limited_by_schedule
+        ? 'The Reel slots for that day are full. The automatic planner will fill the next open day.'
         : created === want
         ? `${created} Reels added. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}${renderNote}`
         : `${created} of ${want} Reels are ready to queue. Add fresh source material for more.`,
@@ -3192,7 +3199,7 @@ const UI = {
         placeholder: 'https://balancebodyblueprint.blogspot.com/',
         hint: 'A plain blog URL works — Cadence finds the feed itself.' }) +
       field('timezone', 'Timezone', { value: Intl.DateTimeFormat().resolvedOptions().timeZone }) +
-      field('posts_per_day', `Publishing pace (1–${maxPPD()} per day)`, { type: 'number', step: '1', value: String(defaultPPD()), hint: 'Cadence spaces posts through active hours. It does not publish the batch at once.' }) +
+      field('posts_per_day', `Daily publishing cap (1–${maxPPD()})`, { type: 'number', step: '1', value: String(defaultPPD()), hint: 'Current mix: up to 4 Reels, 1 Story, and a Carousel on Wednesday and Friday. Maximum 6 posts per day.' }) +
       field('adapter', 'Connection', {
         select: [{ v: 'graph', l: 'Official Graph API (recommended)' },
                  { v: 'private', l: 'Private API — violates Instagram ToS' }],

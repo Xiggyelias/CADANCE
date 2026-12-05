@@ -9,14 +9,18 @@ source material available, and review posts that trigger a safety check.
 With live publishing enabled, Cadence polls configured sources, prepares posts,
 renders media, assigns audience-timed slots, publishes eligible posts through
 Instagram's official Graph API, collects insights, and adjusts future creative
-and timing choices. A request to prepare 15 Reels queues up to 15 distinct
-source-based scripts and starts rendering immediately. The background workers
-continue the batch; the scheduler publishes each eligible Reel at its assigned
+and timing choices. The daily plan targets up to four distinct Reels, one
+companion Story after a Reel publishes, and one Carousel on Wednesday and
+Friday. The total publishing ceiling is six posts a day. The background workers
+render queued work; the scheduler publishes each eligible post at its assigned
 time without an approval click.
 
-Posts are paced across active hours. They are not sent as a 15-post burst. The
-default daily target for new accounts is 15, the setting can be lowered, and
-the hard ceiling is 15 per account per day. Scheduling applies minimum gaps,
+Posts are paced across active hours. They are not sent as a burst. The
+default daily target for new accounts is 6, the setting can be lowered, and
+the hard ceiling is 6 per account per day. Reels are limited to four per day;
+one Story is queued after a successful Reel when the connected account supports
+Story publishing. One Carousel slot is reserved for Wednesday and Friday.
+Scheduling applies minimum gaps,
 rolling burst limits, and an overnight quiet period. The Instagram API's own
 publishing quota is checked at publish time.
 
@@ -36,9 +40,9 @@ The dashboard checks these conditions before it enables live mode or autopilot:
   from an unchecked token, so it does not block publishing.
 
 Publishing starts in dry-run mode. Resolve the named setup blockers, preview a
-batch, and enable live automatic publishing in the dashboard. Existing account
-targets are retained until changed. Selecting **Prepare 15 Reels** sets that
-account's daily target to 15; it can be lowered later in Settings.
+batch, and enable live automatic publishing in the dashboard. Preparing a Reel
+batch does not change the account's daily pace. Adjust the daily ceiling in
+Settings; Cadence keeps the same Reel, Story and Carousel mix.
 
 ## Safety holds
 
@@ -61,7 +65,7 @@ account's daily target to 15; it can be lowered later in Settings.
 
 Reconnect credentials when Meta expires or revokes them. Restore service after
 hosting, DNS, media-fetch or network outages. Replenish source articles when
-there is not enough fresh material to make 15 distinct posts. Review flagged
+there is not enough fresh material to make distinct posts. Review flagged
 claims, source quality, major product changes and sensitive audience messages.
 Cadence can surface blockers and hold unsafe queued content, but it cannot
 renew credentials or make those decisions on the owner's behalf.
