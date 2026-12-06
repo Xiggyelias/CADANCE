@@ -329,8 +329,11 @@ def craft_reel_story(
             b2_atom = {**b2_atom, "text": b2_sents[0].strip()}
             b3_text_fallback = b2_sents[1].strip()
         else:
-            topic_noun = _TOPIC_NOUN.get(topic, "daily habit")
-            b3_text_fallback = f"Keep that {topic_noun} shift steady all week."
+            # A generic topic-level line is not a source-backed takeaway and
+            # can make a thin article sound like it promised a result it never
+            # explained. Skip this candidate; the planner will try another
+            # article with enough distinct material for a complete Reel.
+            return []
         b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
 
     payoff_atom = b3_atom

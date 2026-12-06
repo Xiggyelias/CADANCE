@@ -50,7 +50,10 @@ def _api_request(method: str, path: str, token: str, *, phase: str = "", **param
         if code in (190, 102, 463, 467):
             raise CrosspostError("Facebook connection expired; reconnect the Page.")
         if code in (10, 200):
-            raise CrosspostError("Facebook permissions are missing. Reconnect with pages_manage_posts.")
+            raise CrosspostError(
+                "Facebook permissions are missing. Reconnect with pages_manage_posts, "
+                "pages_read_engagement, and pages_show_list."
+            )
         if code in (4, 17, 32, 613) or response.status_code == 429:
             raise CrosspostError("Facebook rate limit reached; Cadence will retry later.", retryable=True)
         if response.status_code >= 500 or code in (1, 2):
@@ -72,9 +75,14 @@ def _page_token(page_id: str, user_token: str) -> str:
 
 def publish_reel(account: dict[str, Any], video_path: str, title: str, caption: str) -> dict[str, str]:
     """Upload a rendered Reel to its linked Facebook Page via Page Video Reels."""
+    account_id = int(account.get("id") or 0)
+    if account_id <= 0:
+        raise CrosspostError("The linked Instagram account could not be identified.")
     current = q1("SELECT fb_page_id,facebook_crosspost FROM accounts WHERE id=?", (account_id,))
-    if not current or not bool(current["facebook_crosspost"]):
-        return
+    if not current:
+        raise CrosspostError("The linked Instagram account no longer exists.")
+    if not bool(current["facebook_crosspost"]):
+        raise CrosspostError("Facebook cross-posting is disabled in account Settings.")
     page_id = str(current["fb_page_id"] or "").strip()
     user_token = decrypt(str(account.get("token_enc") or ""))
     if not page_id:
@@ -184,6 +192,32 @@ def pause_pending(account_id: int) -> None:
 
 def process_due(limit: int = 1) -> dict[str, int]:
     """Publish queued Page Reels without delaying the Instagram worker."""
+    # The previous publisher raised NameError before its first Facebook API
+    # call because it referenced an undefined account_id. Those rows are
+    # certainly unpublished: the failure happened before any external effect.
+    # Recover only that exact one-attempt signature, and only if the same Page
+    # is still linked, so a corrected worker can finish the user's request.
+    with tx() as conn:
+        recovered = conn.execute(
+            """UPDATE facebook_crossposts
+                  SET status='queued',error='',attempts=0,retry_at=0,updated_at=?
+                WHERE status='uncertain' AND attempts=1
+                  AND error='Cross-post stopped unexpectedly: NameError'
+                  AND EXISTS (
+                      SELECT 1 FROM accounts a
+                       WHERE a.id=facebook_crossposts.account_id
+                         AND a.facebook_crosspost=1
+                         AND TRIM(COALESCE(a.fb_page_id,''))!=''
+                         AND a.fb_page_id=facebook_crossposts.page_id
+                  )""",
+            (now(),),
+        ).rowcount
+    if recovered:
+        log_event(
+            f"requeued {recovered} Facebook cross-post(s) stopped before upload by the old account-id bug",
+            scope="facebook",
+        )
+
     # A worker can stop after Facebook has accepted FINISH but before the DB
     # records its response. Never retry that post automatically: it could make
     # a duplicate on the Page. Surface it for a quick manual check instead.
