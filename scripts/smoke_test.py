@@ -863,6 +863,60 @@ check("watchdog releases a post stuck mid-render",
 check("watchdog reports what it did", isinstance(_wd, dict) and "reslotted" in _wd)
 ex("DELETE FROM posts WHERE story_fp IN ('__t_stale__','__t_stuck__')")
 
+# A review note is a hard block: "approve all" skips any post carrying one and
+# the single-post route demands a source-reviewed tick. The note was written
+# once by whichever gate held the post and never looked at again, so a gate fix
+# left posts held for a reason that had stopped being true. The watchdog has to
+# re-judge them.
+_held_slides = [
+    {"text": "Three dinners that keep blood sugar steady"},
+    {"text": "Protein first, then the carbohydrate, then the fat on top."},
+    {"text": "Walk for ten minutes afterwards and the curve flattens further."},
+    {"text": "Comment BLUEPRINT and I will send the dinner list."},
+]
+_stale_note = ex(
+    """INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+        slides_json,status,review_note,scheduled_at,created_at,story_fp)
+        VALUES(?,'reel','nutrition','plain','held','Protein first, then the carbohydrate.',
+        ?,'awaiting_approval','Content quality check: The Reel has no concrete source point after the hook.',?,?,'__t_note_stale__')""",
+    (account_id, jdump(_held_slides), now() + 3600, now()))
+_other_note = ex(
+    """INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+        slides_json,status,review_note,scheduled_at,created_at,story_fp)
+        VALUES(?,'reel','nutrition','plain','brandheld','Protein first, then the carbohydrate.',
+        ?,'awaiting_approval','Caption wording was changed by a brand rule; review before publishing.',?,?,'__t_note_brand__')""",
+    (account_id, jdump(_held_slides), now() + 3600, now()))
+_pl.job_watchdog()
+_cleared = q1("SELECT review_note,status FROM posts WHERE id=?", (_stale_note,))
+_kept = q1("SELECT review_note FROM posts WHERE id=?", (_other_note,))
+check("a review note that no longer reproduces is cleared",
+      _cleared and not (_cleared["review_note"] or ""),
+      "a fixed gate leaves posts held forever: approve-all skips noted posts")
+check("clearing the note does not approve the post",
+      _cleared and _cleared["status"] == "awaiting_approval",
+      "re-judging must not publish anything; a person still approves it")
+check("a note this module did not write is left alone",
+      _kept and _kept["review_note"].startswith("Caption wording"),
+      "a brand-rule flag is not re-runnable from the post, so it must survive")
+ex("DELETE FROM posts WHERE story_fp IN ('__t_note_stale__','__t_note_brand__')")
+
+# The note must state today's reasons, not the first ones.
+_thin = [{"text": "Three dinners that keep blood sugar steady"},
+         {"text": "Big news soon"}, {"text": "Stay tuned"},
+         {"text": "Comment BLUEPRINT for the list."}]
+_restated = ex(
+    """INSERT INTO posts(account_id,format,topic,hook_style,title,caption,
+        slides_json,status,review_note,scheduled_at,created_at,story_fp)
+        VALUES(?,'reel','nutrition','plain','restate','Big news soon. Stay tuned.',
+        ?,'awaiting_approval','Content quality check: The Reel has no concrete source point after the hook.',?,?,'__t_note_restate__')""",
+    (account_id, jdump(_thin), now() + 3600, now()))
+_pl.job_watchdog()
+_now_note = q1("SELECT review_note FROM posts WHERE id=?", (_restated,))
+check("a post that still fails keeps a note",
+      _now_note and bool(_now_note["review_note"] or ""),
+      "re-judging must not wave through a post that genuinely fails")
+ex("DELETE FROM posts WHERE story_fp='__t_note_restate__'")
+
 # Heavy media work must not sit in front of time-critical publishing.
 from cadence import scheduler as _sched
 _jobs = {j["id"]: j for j in _sched.JOBS}

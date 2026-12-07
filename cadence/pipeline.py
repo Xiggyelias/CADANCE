@@ -444,6 +444,85 @@ def _visible_copy_text(slides: list[dict[str, Any]], caption: str) -> str:
     return "\n".join(parts)
 
 
+# Notes this module wrote and can therefore recompute. Anything else in
+# review_note (a brand-rule rewrite, a live-duplicate skip) was decided by a
+# gate that is not re-runnable from the post alone, so it is left untouched.
+_RECHECKABLE_NOTES = (
+    "Health or results wording needs a source check:",
+    "Content quality check:",
+)
+
+
+def _current_review_note(post: dict[str, Any], slides: list, caption: str) -> str:
+    """Today's verdict on a post, in review_note's own wording.
+
+    A note is written once, by whichever gate held the post, and then never
+    looked at again. When the gate or the post changes the stored note goes on
+    asserting a reason that may no longer be true -- and because a note blocks
+    approval (the bulk button skips noted posts, and the single-post route
+    demands a source-reviewed tick), that stale sentence holds the post for
+    good and tells the person reading the queue the wrong thing about why.
+
+    Empty return means nothing holds this post now.
+    """
+    from .content import captions, virality
+
+    claim_flags = captions.content_review_flags(_visible_copy_text(slides, caption))
+    if claim_flags:
+        return ("Health or results wording needs a source check: "
+                + ", ".join(claim_flags[:4]))
+    if post.get("format") == "reel":
+        issues = virality.editorial_issues(slides, caption)
+        if issues:
+            return "Content quality check: " + " ".join(issues[:3])
+    return ""
+
+
+def recheck_held_notes(account: dict[str, Any]) -> dict[str, int]:
+    """Re-judge every held post against today's gate and refresh its note.
+
+    Clearing a note is not an approval. Off autopilot the post stays exactly
+    where it was, in the review queue, now showing no objection, for a person
+    to approve -- it only stops being blocked by a reason that has stopped
+    being true. Publishing decisions are left to the autopilot path below.
+    """
+    account_id = int(account["id"])
+    out = {"cleared": 0, "rewritten": 0}
+    rows = q(
+        """SELECT * FROM posts
+            WHERE account_id=? AND COALESCE(review_note,'')!=''
+              AND status IN ('awaiting_approval','planned')""",
+        (account_id,),
+    )
+    for row in rows:
+        post = dict(row)
+        note = str(post.get("review_note") or "")
+        if not note.startswith(_RECHECKABLE_NOTES):
+            continue
+        slides = jload(post.get("slides_json"), [])
+        if not slides:
+            continue
+        fresh = _current_review_note(post, slides, str(post.get("caption") or ""))
+        if fresh == note:
+            continue
+        post_id = int(post["id"])
+        ex("UPDATE posts SET review_note=? WHERE id=?", (fresh, post_id))
+        if fresh:
+            out["rewritten"] += 1
+            log_event(
+                f"review note on post {post_id} restated against today's check: {fresh}",
+                scope="review", post_id=post_id, account_id=account_id,
+            )
+        else:
+            out["cleared"] += 1
+            log_event(
+                f"post {post_id} no longer fails the check that held it; note cleared "
+                f"so it can be approved normally",
+                scope="review", post_id=post_id, account_id=account_id,
+            )
+    return out
+
+
 def _repair_or_skip_reel(post: dict[str, Any], account: dict[str, Any]) -> str:
     """Auto-heal legacy or over-flagged Reels on autopilot accounts.
 
@@ -1096,8 +1175,8 @@ def publish_post(post_id: int) -> bool:
         if issues:
             if _repair_or_skip_reel(dict(post), account) == "ok":
                 return False  # freshly repaired -> 'planned' for render on next tick
-            current_note = str(post["review_note"] or "")
-            note = current_note or ("Content quality check: " + " ".join(issues[:3]))
+            # State today's reasons, not whichever ones held it the first time.
+            note = "Content quality check: " + " ".join(issues[:3])
             ex("UPDATE posts SET status='awaiting_approval', review_note=? WHERE id=?",
                (note, post_id))
             log_event(f"publish held for post {post_id}: {issues[0]}",
@@ -1443,12 +1522,18 @@ def job_watchdog() -> dict[str, Any]:
     from .content.strategy import next_slots
 
     report = {"reslotted": 0, "released": 0, "stranded": 0, "repaired": 0,
-              "publish_uncertain": 0}
+              "publish_uncertain": 0, "notes_cleared": 0, "notes_rewritten": 0}
     cutoff = now() - OVERDUE_GRACE_S
 
     for account in active_accounts():
         account_id = int(account["id"])
         rate = float(account["posts_per_day"] or 6.0)
+
+        # Re-judge held posts first, autopilot or not. A note that no longer
+        # reproduces is a block nothing else in the system ever lifts.
+        rechecked = recheck_held_notes(dict(account))
+        report["notes_cleared"] += rechecked["cleared"]
+        report["notes_rewritten"] += rechecked["rewritten"]
 
         # Auto-heal legacy or over-flagged awaiting_approval / review_note posts on autopilot
         if bool(account.get("autopilot")) or flags.autopilot():
