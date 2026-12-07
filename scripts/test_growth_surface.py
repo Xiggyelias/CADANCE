@@ -603,6 +603,57 @@ check("fetching without a key refuses rather than guessing a licence",
       _raises(lambda: _sl.fetch_topic("nutrition", api_key="", count=1)))
 
 
+section("Importing by hand")
+
+import pathlib as _pl                                      # noqa: E402
+from PIL import Image as _Image                            # noqa: E402
+
+_drop = _pl.Path(_tmp) / "downloads"
+_drop.mkdir(parents=True, exist_ok=True)
+_Image.new("RGB", (1080, 1920), (40, 90, 60)).save(_drop / "tall.jpg", quality=70)
+_Image.new("RGB", (1920, 1080), (40, 60, 90)).save(_drop / "wide.jpg", quality=70)
+(_drop / "same-again.jpg").write_bytes((_drop / "tall.jpg").read_bytes())
+(_drop / "readme.txt").write_text("not a picture", encoding="utf-8")
+
+check("an import that cannot name its licence is refused",
+      _raises(lambda: _sl.import_folder(_drop, "energy", source="someplace")),
+      "the keyless route does not get to skip the rule the fetcher follows")
+
+_imp = _sl.import_folder(_drop, "energy", source="unsplash")
+
+check("a known source fills its licence in",
+      _imp["licence"] == "Unsplash License" and _imp["added"] == 2)
+check("a byte-identical file is held once, not twice",
+      _imp["duplicates"] == 1)
+check("a file that is neither image nor clip is skipped",
+      _imp["skipped"] == 1)
+check("a landscape photo is counted, not refused",
+      _imp["landscape"] == 1,
+      "it still renders; it just throws most of a 1080x1920 frame away")
+check("imported files are copied, so the originals survive",
+      (_drop / "tall.jpg").exists() and (_drop / "wide.jpg").exists())
+check("an imported photograph joins its topic's pool",
+      all(f in _sl.topic_pool("energy") for f in _imp["files"]))
+check("the manifest records the licence that was claimed",
+      all(r["licence"] == "Unsplash License" and r.get("checksum")
+          for r in _sl.load_library() if r["file"] in _imp["files"]))
+
+_again = _sl.import_folder(_drop, "energy", source="unsplash")
+check("running the same import twice adds nothing",
+      _again["added"] == 0 and _again["duplicates"] == 3)
+
+for _n in _imp["files"]:
+    try:
+        (_scenes / _n).unlink()
+    except OSError:
+        pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
 section("Stock video b-roll")
 
 from cadence.content import anim_worlds as _aw             # noqa: E402

@@ -23,14 +23,44 @@ are licensed photographs rather than generated images, that declaration is
 costing reach for nothing. If they are generated, it is correct and must stay.
 Settle it and the flag can become a real decision instead of an assumption.
 
-## Growing the pool
+## Growing the pool: import a folder
+
+**This is the way in.** No key, and it works today.
+
+```
+python run.py import-scenes --topic nutrition --from ./downloads --source unsplash
+```
+
+Download photographs from the website, drop them in a folder, point this at it.
+`--source` may be `unsplash`, `pexels` or `pixabay` and fills the licence in;
+anything else needs `--licence` spelled out. Files are copied, never moved. The
+content hash is the identity, so re-running over the same folder adds nothing.
+Landscape photographs are counted and reported, not refused.
+
+### Why not the APIs
+
+| | website download | API |
+|---|---|---|
+| Pexels | fine | **no new keys issued** since late 2026 |
+| Pixabay | fine | request form asks you to confirm no automated requests |
+| Unsplash | fine | must hotlink their URLs and credit on display |
+
+All three licences permit commercial use with **no attribution** when you
+download the file yourself. It is the *API terms* that differ, and all three
+are a poor fit: Cadence is automated by definition, and a rendered MP4 cannot
+hotlink an image or carry a link back - its pixels are baked in at capture.
+
+So the licence was never the obstacle. The key was.
+
+## Growing the pool: the fetcher
 
 ```
 python run.py fetch-scenes                    # every topic, 12 each
 python run.py fetch-scenes --topic nutrition --count 30
 ```
 
-Needs a free key from [pexels.com/api](https://www.pexels.com/api/) in `.env`:
+Kept because it works the moment a key exists again. Needs one from
+[pexels.com/api](https://www.pexels.com/api/) in `.env`:
 
 ```
 PEXELS_API_KEY=...

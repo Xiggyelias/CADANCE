@@ -18,9 +18,11 @@ Shuffling fixed the ordering; only more images fix the content.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import re
+import shutil
 import time
 from typing import Any
 
@@ -241,6 +243,151 @@ def fetch_topic(
         log_event(f"scene library: added {len(added)} photo(s) for {topic}",
                   scope="scenes")
     return {"topic": topic, "added": len(added), "files": added}
+
+
+# ---------------------------------------------------------------------------
+# Importing files somebody downloaded by hand.
+#
+# Every keyed route turned out to be shut or ill-fitting. Pexels paused new API
+# key issuance outright. Pixabay's request form asks you to confirm the key is
+# not used for automated requests, which is exactly what this is. Unsplash's
+# API Guidelines require hotlinking their URLs rather than storing the file,
+# and crediting the photographer with a link back wherever the photo is shown
+# - neither of which a rendered MP4 can honour, because its pixels are baked in
+# at capture and there is nowhere for a link to live.
+#
+# The licences themselves are a different matter entirely. Downloaded from the
+# website, an Unsplash, Pexels or Pixabay photograph may be used commercially
+# with no attribution at all. So the way in is a folder, not a key.
+#
+# The manifest rule does not bend for convenience: an import that cannot name
+# its licence is refused, the same as a fetch.
+# ---------------------------------------------------------------------------
+
+IMPORT_LICENCES: dict[str, str] = {
+    "unsplash": "Unsplash License",
+    "pexels": PEXELS_LICENCE,
+    "pixabay": "Pixabay Content License",
+}
+
+_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+_VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm"}
+
+
+def _file_digest(path: pathlib.Path) -> str:
+    """A content hash, so the same photo imported twice is caught."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _image_shape(path: pathlib.Path) -> tuple[int, int] | None:
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return int(im.width), int(im.height)
+    except Exception:
+        return None
+
+
+def import_folder(
+    folder: str | pathlib.Path,
+    topic: str,
+    *,
+    source: str = "",
+    licence: str = "",
+) -> dict[str, Any]:
+    """Take a folder of downloaded files into the library, licence recorded.
+
+    `source` may be one of IMPORT_LICENCES to fill the licence in for you;
+    anything else needs `licence` spelled out. Files are copied, never moved,
+    so a mistake costs nothing. The content hash is the identity, so running
+    this twice over the same folder adds nothing the second time.
+    """
+    src_slug = re.sub(r"[^a-z0-9]+", "", str(source or "").lower())
+    lic = str(licence or "").strip() or IMPORT_LICENCES.get(src_slug, "")
+    if not lic:
+        known = ", ".join(sorted(IMPORT_LICENCES))
+        raise RuntimeError(
+            f"No licence for this import. Pass --source one of: {known}, "
+            f"or --licence with the exact wording. Nothing is imported "
+            f"without one - the manifest is a record, not a decoration."
+        )
+
+    root = pathlib.Path(folder).expanduser()
+    if not root.is_dir():
+        raise RuntimeError(f"Not a folder: {root}")
+
+    data = _read_manifest()
+    rows = [r for r in data["images"] if isinstance(r, dict)]
+    have = {str(r.get("checksum") or "") for r in rows} - {""}
+
+    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+    topic_slug = str(topic or "general").strip().lower()
+    stem = re.sub(r"[^a-z0-9]+", "", topic_slug) or "general"
+
+    added: list[str] = []
+    duplicates = skipped = landscape = 0
+
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        ext = path.suffix.lower()
+        if ext in _IMAGE_EXT:
+            kind = KIND_IMAGE
+        elif ext in _VIDEO_EXT:
+            kind = KIND_VIDEO
+        else:
+            skipped += 1
+            continue
+
+        digest = _file_digest(path)
+        if digest in have:
+            duplicates += 1
+            continue
+
+        name = f"{stem}_{src_slug or 'import'}_{digest[:12]}{ext}"
+        try:
+            shutil.copy2(path, scenes_dir / name)
+        except OSError as exc:
+            log_event(f"scene import failed for {path.name}: {exc}",
+                      level="warn", scope="scenes")
+            skipped += 1
+            continue
+
+        shape = _image_shape(scenes_dir / name) if kind == KIND_IMAGE else None
+        if shape and shape[0] > shape[1]:
+            # Not refused: a landscape photo still renders, it just throws most
+            # of a 1080x1920 frame away. Worth saying out loud, not worth
+            # deciding for somebody.
+            landscape += 1
+
+        have.add(digest)
+        added.append(name)
+        data["images"].append({
+            "file": name,
+            "kind": kind,
+            "topic": topic_slug,
+            "licence": lic,
+            "source": src_slug or "import",
+            "source_id": digest[:12],
+            "checksum": digest,
+            "original_name": path.name,
+            "width": shape[0] if shape else 0,
+            "height": shape[1] if shape else 0,
+            "imported_at": int(time.time()),
+        })
+        _write_manifest(data)
+
+    if added:
+        log_event(f"scene library: imported {len(added)} file(s) for "
+                  f"{topic_slug} under {lic}", scope="scenes")
+    return {
+        "topic": topic_slug, "added": len(added), "files": added,
+        "duplicates": duplicates, "skipped": skipped, "landscape": landscape,
+        "licence": lic,
+    }
 
 
 # Portrait clips only, and short ones. A cut holds the screen for two to four

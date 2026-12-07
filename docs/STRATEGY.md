@@ -149,9 +149,12 @@ In order. Do not skip ahead.
 ## 6. Known gaps
 
 **The asset pool is still too small, but it can now grow.**
-`run.py fetch-scenes` pulls portrait photographs from Pexels into
-`cadence/assets/scenes/`, recording licence, source id, photographer and query
-in `scenes.json`. `scene_library.load_library` refuses any entry with no
+`run.py import-scenes --from <folder> --source unsplash` takes photographs you
+downloaded yourself into `cadence/assets/scenes/`, recording the licence and a
+content hash in `scenes.json`. That is the live route: Pexels has paused new
+API key issuance, and the Pixabay and Unsplash API terms do not fit an
+automated renderer, though all three licences permit the images themselves.
+`run.py fetch-scenes` still works the moment a Pexels key exists again. `scene_library.load_library` refuses any entry with no
 licence, the rule the music library has always had. Needs a free
 `PEXELS_API_KEY`; fetch locally and commit, because the folder is inside the
 Docker image.

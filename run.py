@@ -8,6 +8,7 @@
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
   python run.py fetch-scenes           grow the licensed scene pool (--topic X --count N [--video])
+  python run.py import-scenes          import downloaded files (--topic X --from DIR --source unsplash)
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
   python run.py report [handle]        print executive Pitch & Results summary (--save)
@@ -991,6 +992,58 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12, video: bool = False) -> i
     return 0
 
 
+def cmd_import_scenes(
+    topic: str = "", folder: str = "", source: str = "", licence: str = "",
+) -> int:
+    """Take a folder of hand-downloaded photographs or clips into the library.
+
+    The keyless way in. Pexels has paused API key issuance, and the Unsplash
+    API Guidelines require hotlinking and on-screen credit that a rendered MP4
+    cannot provide - but all three libraries let you download from the website
+    and use the file commercially without attribution. This records which
+    licence that was.
+    """
+    from cadence.content import scene_library
+
+    if not topic.strip() or not folder.strip():
+        print()
+        print("  usage: python run.py import-scenes --topic nutrition "
+              "--from ./downloads --source unsplash")
+        print()
+        print(f"  --source may be: {', '.join(sorted(scene_library.IMPORT_LICENCES))}")
+        print("  anything else needs --licence with the exact wording.")
+        print()
+        return 1
+
+    init_db()
+    try:
+        res = scene_library.import_folder(
+            folder, topic, source=source, licence=licence)
+    except RuntimeError as exc:
+        print()
+        print(f"  {exc}")
+        print()
+        return 1
+
+    print()
+    print(f"  {res['added']} file(s) imported for {res['topic']} "
+          f"under {res['licence']}.")
+    if res["duplicates"]:
+        print(f"  {res['duplicates']} already held (same contents), skipped.")
+    if res["skipped"]:
+        print(f"  {res['skipped']} not an image or clip, skipped.")
+    if res["landscape"]:
+        print(f"  {res['landscape']} landscape; the stage is 1080x1920, so "
+              f"most of those frames will be cropped away.")
+    sizes = scene_library.pool_sizes()
+    print()
+    print(f"  {res['topic']}: {sizes.get(res['topic'], 0)} licensed file(s) now.")
+    print("  Commit them - this folder is inside the Docker image, so a "
+          "rebuild restores whatever git holds.")
+    print()
+    return 0
+
+
 def cmd_generate_reels(
     count: int = 15, days: int = 1, render_now: bool = False, handle: str = ""
 ) -> int:
@@ -1108,6 +1161,7 @@ COMMANDS = {
     "status": cmd_status, "backup": cmd_backup, "sync-catalog": cmd_sync_catalog,
     "sync-music": cmd_sync_music,
     "fetch-scenes": cmd_fetch_scenes,
+    "import-scenes": cmd_import_scenes,
     "ads-plan": cmd_ads_plan, "ads-optimize": cmd_ads_optimize, "ads-status": cmd_ads_status,
     "test": cmd_test,
 }
@@ -1165,6 +1219,21 @@ def main() -> int:
         if n <= 0:
             n = 4 if want_video else 12
         return cmd_fetch_scenes(topic, n, want_video)
+    if cmd == "import-scenes":
+        rest = sys.argv[2:]
+        topic = folder = source = licence = ""
+        for i, a in enumerate(rest):
+            if a in ("--from", "--folder", "--dir") and i + 1 < len(rest):
+                folder = rest[i + 1]
+            elif a == "--topic" and i + 1 < len(rest):
+                topic = rest[i + 1]
+            elif a == "--source" and i + 1 < len(rest):
+                source = rest[i + 1]
+            elif a == "--licence" and i + 1 < len(rest):
+                licence = rest[i + 1]
+            elif a == "--license" and i + 1 < len(rest):
+                licence = rest[i + 1]
+        return cmd_import_scenes(topic, folder, source, licence)
     if cmd == "reach-audit":
         rest = sys.argv[2:]
         n = 25
