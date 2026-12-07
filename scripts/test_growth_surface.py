@@ -493,6 +493,51 @@ _bailed = _scored(watch=1.2)
 check("a Reel people watched outscores one they bailed on",
       _finished is not None and _bailed is not None and _finished > _bailed,
       f"watched {_finished}, bailed {_bailed}")
+
+
+# -- a small account has to be able to learn ------------------------------
+# Reward is a ratio, so a thin reading used to be thrown away below 30 reach.
+# An account with 38 followers never produces a wider one, so every arm sat at
+# zero trials for ever and the bandit was, in effect, switched off on exactly
+# the accounts that need it most.
+def _thin(reach: int, *, age_h: float = 96.0, shares: int = 1,
+          saves: int = 1, likes: int = 2) -> float | None:
+    published = int(now() - age_h * 3600)
+    ex("""INSERT INTO posts(account_id,format,topic,status,scheduled_at,
+              published_at,arm_id,title,caption,slides_json,media_json,created_at)
+          VALUES(?,'reel','fitness','published',?,?,3,'t','c','[]','[]',?)""",
+       (_ACC3, published, published, published))
+    pid = int(q1("SELECT MAX(id) m FROM posts")["m"])
+    ex("""INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
+              comments,saves,shares,plays,watch_s,follows,profile_taps,replays)
+          VALUES(?,?,?,?,?,0,?,?,?,8.0,0,0,0)""",
+       (pid, published + 20 * 3600, reach, reach, likes, saves, shares, reach))
+    _st._blackout_cache.clear()
+    return _st.reward_for_post(pid)
+
+
+_small = _thin(18)
+check("a post that only reached 18 people still scores",
+      _small is not None,
+      "a 38-follower account never clears a 30-reach floor, so it never learns")
+check("but a thin reading is not treated as a verdict",
+      _small is not None and 0.2 < _small < 0.8,
+      f"{_small} should sit near the 0.5 prior, not at an extreme")
+check("below a readable width there is still nothing to score",
+      _thin(4) is None,
+      "one share to four people is noise, not evidence")
+check("a thin post is left alone until it stops gathering reach",
+      _thin(18, age_h=24.0) is None,
+      "judging a climbing Reel on day one and marking it learned loses the real reading")
+
+# Direction still has to survive the discount, or ranking them is pointless.
+_thin_good = _thin(26, shares=4, saves=4, likes=8)
+_thin_poor = _thin(26, shares=0, saves=0, likes=0)
+check("thin readings still rank in the right order",
+      _thin_good is not None and _thin_poor is not None and _thin_good > _thin_poor,
+      f"good {_thin_good} vs poor {_thin_poor}")
+check("a wide reading still counts in full",
+      _st.reward_confidence(_st.MIN_REACH_FOR_REWARD) == 1.0)
 check("watch time moves the score materially, not by a rounding",
       (_finished - _bailed) > 0.10,
       f"gap was {_finished - _bailed:.3f}; retention is a ranking signal, not a garnish")

@@ -105,6 +105,23 @@ WEIGHTS = {
 # twelve seconds has seen the hook, the turn and the payoff.
 WATCH_FULL_S = 12.0
 
+# A reward is a ratio, and a ratio on a tiny denominator is noise: one share to
+# five people reads as a 20% send rate, far past any target. The old rule was to
+# throw such a reading away below 30 reach and wait for a wider one. On an
+# account with 38 followers that reading never arrives, so the bandit was
+# handed nothing at all and every arm stayed at zero trials for good -- the
+# learner was switched off precisely on the accounts that most need it.
+#
+# So a thin reading is kept and discounted instead. Below MIN_REACH_OBSERVABLE
+# there is genuinely nothing to read. Between there and MIN_REACH_FOR_REWARD the
+# score is pulled toward 0.5 -- "no information" -- in proportion to how thin it
+# is, so it nudges the arm by what it is worth rather than ruling on it. A post
+# is left alone until it has stopped gathering reach, or a Reel still climbing
+# would be judged on its first day and never revisited.
+MIN_REACH_FOR_REWARD = 30
+MIN_REACH_OBSERVABLE = 8
+REWARD_SETTLE_S = 72 * 3600
+
 
 # A blackout needs enough readable posts behind it to mean anything. Two posts
 # at zero is a quiet week; a whole run of them is the account not being shown.
@@ -170,6 +187,16 @@ def _account_earns(post_id: int) -> bool:
     return bool(row and int(row["n"] or 0) > 0)
 
 
+def reward_confidence(reach: int) -> float:
+    """How much of a full trial's worth of evidence a reading at this reach is."""
+    if reach >= MIN_REACH_FOR_REWARD:
+        return 1.0
+    if reach < MIN_REACH_OBSERVABLE:
+        return 0.0
+    span = float(MIN_REACH_FOR_REWARD - MIN_REACH_OBSERVABLE)
+    return max(0.0, min(1.0, (reach - MIN_REACH_OBSERVABLE) / span))
+
+
 def reward_for_post(post_id: int) -> float | None:
     """Composite reward in [0,1], or None if there isn't enough data yet."""
     m = q1(
@@ -208,8 +235,14 @@ def reward_for_post(post_id: int) -> float | None:
             return 0.0
         return None
     reach = max(1, raw_reach)
-    if reach < 30:
-        return None      # too little signal; wait for the next capture
+    confidence = reward_confidence(reach)
+    if confidence <= 0.0:
+        return None      # nothing to read at this width
+    if confidence < 1.0:
+        settled = q1("SELECT published_at FROM posts WHERE id=?", (post_id,))
+        published_at = int(settled["published_at"] or 0) if settled else 0
+        if not published_at or published_at > now() - REWARD_SETTLE_S:
+            return None  # still gathering reach; a wider reading may be coming
 
     rev = q1(
         "SELECT COALESCE(SUM(value),0) v FROM conversions WHERE post_id=?", (post_id,)
@@ -241,7 +274,12 @@ def reward_for_post(post_id: int) -> float | None:
     for key, weight in weights.items():
         score += (weight / total_weight) * min(1.0, ratios[key] / TARGETS[key])
 
-    return max(0.0, min(1.0, score))
+    score = max(0.0, min(1.0, score))
+    if confidence >= 1.0:
+        return score
+    # Worth something, but not a verdict. Pull it toward "no information" so a
+    # thin reading ranks in the right direction without pretending to certainty.
+    return 0.5 + confidence * (score - 0.5)
 
 
 # ── arms ────────────────────────────────────────────────────────────────────
