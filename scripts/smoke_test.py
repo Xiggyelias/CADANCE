@@ -1227,9 +1227,31 @@ check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
       _af_mean > _amb_mean + 0.05,
       f"afrobeat mean {_af_mean:.3f} vs ambient {_amb_mean:.3f} over 200 draws")
 
-check("Reel duration cap & voiceover pacing tightened for retention",
-      hf_mod.MAX_REEL_S <= 18.0 and vo_mod.PAUSE_GAP_S <= 0.20 and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
-      f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
+# Pacing has a failure mode at each end, and this used to guard only one of
+# them: it asserted the gaps were short and every beat was pushed faster than
+# the voice's own rate, on the theory that tighter is better for retention.
+# What that produced was a film reciting four health instructions at roughly
+# 178 words a minute with a tenth of a second between them, which is where the
+# finished Reels earned the word "rushed". Speed is not retention; a viewer who
+# cannot absorb the sentence leaves whether or not it was quick.
+#
+# So both ends are pinned now. The body beats in particular must never be sped
+# up: they carry the part the viewer is meant to remember.
+_body_rates = [int(r.rstrip("%")) for r, _ in vo_mod._BEAT_PROSODY[1:3]]
+check("narration is paced to be understood, not hurried",
+      all(r <= 0 for r in _body_rates),
+      f"body beats run at {_body_rates} -- a health instruction is not improved by speed")
+check("one idea gets a real pause before the next begins",
+      0.30 <= vo_mod.BEAT_GAP_S <= 0.80,
+      f"beat gap {vo_mod.BEAT_GAP_S}s: under 0.3 is a join, over 0.8 is a stall")
+check("the call to action has room to be acted on",
+      vo_mod.END_TAIL_S >= 0.6,
+      f"end tail {vo_mod.END_TAIL_S}s before the loop restarts over the CTA")
+check("but the film still never dawdles",
+      vo_mod.PAUSE_GAP_S <= 0.45 and vo_mod.LEAD_IN_S <= 1.2,
+      f"phrase gap={vo_mod.PAUSE_GAP_S}s lead-in={vo_mod.LEAD_IN_S}s")
+check("the silent-deck duration cap is unchanged",
+      hf_mod.MAX_REEL_S <= 18.0, f"max={hf_mod.MAX_REEL_S}s")
 
 from cadence.content import story as story_mod   # noqa: E402
 _clipped = story_mod._short_clause("You do not need to force yourself to snack if your body does not ask", max_words=11)
