@@ -26,6 +26,12 @@ services:
       CADENCE_DB_PATH: "/app/data/cadence.db"
       CADENCE_MEDIA_DIR: "/app/data/media"
 
+      # Optional Mongo mirror. Empty means SQLite only, which is the supported
+      # default — the mirror is a convenience for querying, not the system of
+      # record. Point it at the Mongo service's INTERNAL credentials; the
+      # external host is not reachable from inside the compose network.
+      CADENCE_MONGO_URL: "${CADENCE_MONGO_URL:-}"
+
       # Safety first: the container starts in dry run. Flip it from the
       # dashboard's "Go live" button once the queue looks right — no redeploy.
       CADENCE_DRY_RUN: "${CADENCE_DRY_RUN:-true}"
@@ -42,6 +48,21 @@ services:
       META_APP_SECRET: "${META_APP_SECRET:-}"
       META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
 
+      # First-boot account bootstrap. With these set the app connects the
+      # account itself on startup; with them unset it comes up with no account
+      # attached and nothing to publish to, and you have to run
+      #   docker compose exec cadence python run.py connect <token>
+      # by hand after every rebuild. Empty values are harmless — bootstrap is
+      # skipped unless a handle and token are both present.
+      CADENCE_BOOTSTRAP_HANDLE: "${CADENCE_BOOTSTRAP_HANDLE:-}"
+      CADENCE_BOOTSTRAP_NAME: "${CADENCE_BOOTSTRAP_NAME:-}"
+      CADENCE_BOOTSTRAP_BLOG: "${CADENCE_BOOTSTRAP_BLOG:-}"
+      CADENCE_BOOTSTRAP_IG_ID: "${CADENCE_BOOTSTRAP_IG_ID:-}"
+      CADENCE_BOOTSTRAP_PAGE_ID: "${CADENCE_BOOTSTRAP_PAGE_ID:-}"
+      CADENCE_BOOTSTRAP_TOKEN: "${CADENCE_BOOTSTRAP_TOKEN:-}"
+      CADENCE_BOOTSTRAP_TZ: "${CADENCE_BOOTSTRAP_TZ:-UTC}"
+      CADENCE_BOOTSTRAP_PPD: "${CADENCE_BOOTSTRAP_PPD:-6.0}"
+
       # Source-based rules are the default. Explicitly opt into AI if desired.
       CADENCE_AI_ENABLED: "${CADENCE_AI_ENABLED:-false}"
       CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
@@ -55,6 +76,7 @@ services:
       # Leave headroom for one reel render on a small host.
       CADENCE_MAX_RSS_MB: "${CADENCE_MAX_RSS_MB:-380}"
       CADENCE_FFMPEG_THREADS: "${CADENCE_FFMPEG_THREADS:-1}"
+      CADENCE_RENDER_CONCURRENCY: "${CADENCE_RENDER_CONCURRENCY:-1}"
 
       # Prefer HyperFrames cinema composition when sidecar is available, else builtin.
       CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-auto}"
