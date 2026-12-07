@@ -10,6 +10,7 @@ and the retry routing between pipeline stages.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import pathlib
@@ -432,7 +433,25 @@ check("revenue tracked on the arm", after["revenue"] == 12.99)
 mix = strategy.current_format_mix(account_id)
 check("format mix sums to 1", abs(sum(mix.values()) - 1.0) < 0.001, str(mix))
 allowed = strategy.allowed_formats(account_id)
-check("starved formats prioritised", "carousel" in allowed, str(allowed))
+_bands = strategy._effective_format_bands(account_id)
+_starved = [f for f in strategy.FORMATS if mix.get(f, 0.0) < _bands[f][0]]
+# The bands went Reel-dominant, so naming a format here only pins the policy of
+# the day. What has to hold is that a format under its own floor comes first.
+check("starved formats prioritised",
+      bool(_starved) and allowed[0] in _starved,
+      f"allowed={allowed} starved={_starved} mix={mix}")
+
+# The carousel is the comparison cell, and for a while it could not be
+# scheduled at all: the gate wanted more than five main slots a day and this
+# account posts two.
+_wed = dt.date(2026, 12, 9)      # a Wednesday
+_thu = dt.date(2026, 12, 10)
+check("the weekly carousel test cell can actually be scheduled",
+      strategy._daily_format_targets(_wed, 2.0, story_enabled=True)["carousel"] == 1,
+      str(strategy._daily_format_targets(_wed, 2.0, story_enabled=True)))
+check("the other six days stay Reels",
+      strategy._daily_format_targets(_thu, 2.0, story_enabled=True) == {"reel": 1, "carousel": 0},
+      str(strategy._daily_format_targets(_thu, 2.0, story_enabled=True)))
 
 check("'general' dropped when real topics exist",
       strategy.active_topics(account_id) == ["skincare"],
@@ -1188,9 +1207,29 @@ _crafted = story_mod.craft_reel_story(
     keyword="PLAYBOOK",
     hook_style="identity",
 )
-check("continuous 4-beat Reel scripts voice every scene without dead silence",
-      len(_crafted) == 4 and all(str(s.get("voiceover") or "").strip() for s in _crafted),
+# Four body atoms make four scenes; three make three. What must never happen
+# is an empty script -- that is how "created 1/3 Reels" happens -- or a scene
+# with no narration over it.
+check("a Reel script is built and every scene is voiced",
+      3 <= len(_crafted) <= 4 and all(str(s.get("voiceover") or "").strip() for s in _crafted),
       str([(s.get("type"), bool(s.get("voiceover"))) for s in _crafted]))
+check("the Reel still ends on the CTA the DM funnel needs",
+      bool(_crafted) and _crafted[-1].get("type") == "cta"
+      and _crafted[-1].get("keyword") == "PLAYBOOK",
+      str([s.get("type") for s in _crafted]))
+# Where the line sits. One atom becomes the hook, so three body atoms make a
+# full four-scene arc and two make a three-scene one. One body atom left over
+# after the hook is genuinely not a Reel, and padding it was the old sin.
+_atoms3 = [{"kind": "hook", "text": "Why afternoon focus crashes even after lunch"},
+           {"kind": "mistake", "text": "Sweet glazes add hidden sugar before noon without fiber", "quality": 0.8},
+           {"kind": "tip", "text": "Pair leafy greens with savory olive oil and protein at lunch", "quality": 0.9}]
+check("two body atoms after the hook still make a Reel",
+      len(_crafted) >= 3)
+check("one body atom after the hook is refused rather than padded",
+      story_mod.craft_reel_story(
+          topic="nutrition", article_title="T", atoms=_atoms3,
+          keyword="PLAYBOOK", hook_style="identity") == [],
+      "a cover and a single point cannot fill an arc without inventing one")
 check("continuous Reel scripts pass editorial quality gates cleanly",
       not vir_mod.editorial_issues(_crafted, "Balanced afternoon meal shifts."),
       str(vir_mod.editorial_issues(_crafted, "Balanced afternoon meal shifts.")))

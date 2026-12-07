@@ -1956,12 +1956,25 @@ def _remaining_daily_targets(day: dt.date, rate: float, *, story_enabled: bool,
     return remaining
 
 
+# Which weekday carries the carousel comparison cell. Wednesday sits mid-week,
+# away from the weekend traffic shape, so a carousel and a Reel are being
+# compared on roughly similar days.
+CAROUSEL_DAY = 2        # Monday is 0
+
+
 def _daily_format_targets(day: dt.date, rate: float, *, story_enabled: bool) -> dict[str, int]:
-    """Four Reels daily, one companion Story, and a Carousel on Wed/Fri."""
+    """Reels every day, one companion Story, and the weekly Carousel test cell.
+
+    The carousel used to be gated on `main_slots >= 5`, which needs a pace of
+    more than five posts a day. This account runs at two, so the cell never
+    fired once: the comparison the format mix is supposed to provide did not
+    exist, and nothing said so. It now takes one main slot on its own day,
+    provided the day has one to give.
+    """
     cap = max(1, min(MAX_POSTS_PER_DAY, int(float(rate) + 0.999)))
     reserve_story = 1 if story_enabled and cap >= 2 else 0
     main_slots = max(0, cap - reserve_story)
-    carousel = int(day.weekday() in (2, 4) and main_slots >= 5)
+    carousel = int(day.weekday() == CAROUSEL_DAY and main_slots >= 1)
     reels = min(4, max(0, main_slots - carousel))
     return {"reel": reels, "carousel": carousel}
 
@@ -2116,7 +2129,17 @@ def generate_batch(
             "queued": queued_before,
             "queue_limit": queue_limit,
         }
+    # Slots run in time order and Reels are preferred, so a mixed batch spent
+    # its whole budget on the first days and stopped before it ever reached the
+    # carousel's day. The comparison cell was unreachable by arithmetic rather
+    # than by policy. Hold a slot back for it.
+    carousel_room = sum(x.get("carousel", 0) for x in planned_by_day.values())
+    reel_cap = target
+    if mode == "mixed" and carousel_room > 0:
+        reel_cap = max(0, target - min(carousel_room, target))
+
     attempts = 0
+    reels_made = 0
     for idx, slot in enumerate(slots):
         if len(post_ids) >= target or attempts >= max(target * 3, target + 25):
             break
@@ -2127,10 +2150,16 @@ def generate_batch(
         elif mode == "reel":
             fmt_for_slot = "reel" if remaining.get("reel", 0) > 0 else ""
         else:
-            fmt_for_slot = next((fmt for fmt in ("reel", "carousel")
-                                 if remaining.get(fmt, 0) > 0), "")
+            fmt_for_slot = next(
+                (fmt for fmt in ("reel", "carousel")
+                 if remaining.get(fmt, 0) > 0
+                 and not (fmt == "reel" and reels_made >= reel_cap)),
+                "",
+            )
         if not fmt_for_slot:
             continue
+        if fmt_for_slot == "reel":
+            reels_made += 1
         attempts += 1
         bucket = hour_bucket(dt.datetime.fromtimestamp(slot, tz=tz).hour)
         fmts = [fmt_for_slot]

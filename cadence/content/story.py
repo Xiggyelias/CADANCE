@@ -319,6 +319,7 @@ def craft_reel_story(
 
     # Always emit a cohesive 4-beat arc (cover + 2 distinct body beats + CTA takeaway)
     # matching HyperFrames Scenes 0-3 without repeating Beat 2 verbatim on the Book scene.
+    two_beat = False
     if len(story_atoms) >= 3:
         b1_atom, b2_atom, b3_atom = story_atoms[0], story_atoms[1], story_atoms[2]
     else:
@@ -327,14 +328,21 @@ def craft_reel_story(
         if (len(b2_sents) >= 2 and len(b2_sents[0].split()) >= 5
                 and len(b2_sents[1].split()) >= 5):
             b2_atom = {**b2_atom, "text": b2_sents[0].strip()}
-            b3_text_fallback = b2_sents[1].strip()
+            b3_atom = {**b2_atom, "kind": "step", "text": b2_sents[1].strip()}
         else:
-            # A generic topic-level line is not a source-backed takeaway and
-            # can make a thin article sound like it promised a result it never
-            # explained. Skip this candidate; the planner will try another
-            # article with enough distinct material for a complete Reel.
-            return []
-        b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
+            # Three atoms, not four. Inventing a generic topic line to fill the
+            # fourth scene made thin articles promise results they never
+            # explained, so that is gone -- but refusing the candidate outright
+            # threw away every three-atom article, which is most of them, and
+            # left the planner queueing one Reel where it asked for three.
+            #
+            # So run the arc one beat shorter: the second atom becomes the
+            # payoff. The cover still hooks, the first beat still carries a
+            # source point, and the closing scene is still the CTA that the
+            # comment-to-DM funnel depends on. Nothing is invented; one scene
+            # is simply not there to pad.
+            b3_atom = b2_atom
+            two_beat = True
 
     payoff_atom = b3_atom
 
@@ -411,12 +419,14 @@ def craft_reel_story(
         "margin_quote": _short_clause(b2_text or b3_text, max_words=11, punctuate=False),
         "chips": [
             _chip_phrase(b1_text, _KIND_LABELS.get(str(b1_atom.get("kind") or ""), "KEY INSIGHT")),
-            _chip_phrase(b2_text, _KIND_LABELS.get(str(b2_atom.get("kind") or ""), "DAILY SHIFT")),
+            *([] if two_beat else [
+                _chip_phrase(b2_text, _KIND_LABELS.get(str(b2_atom.get("kind") or ""), "DAILY SHIFT"))]),
         ],
         "step_cards": [
             ("01", s1_head, _short_clause(b1_text, max_words=10, punctuate=False)),
-            ("02", s2_head, _short_clause(b2_text, max_words=10, punctuate=False)),
-            ("03", s3_head, s3_body),
+            *([] if two_beat else [
+                ("02", s2_head, _short_clause(b2_text, max_words=10, punctuate=False))]),
+            ("02" if two_beat else "03", s3_head, s3_body),
         ],
         "hero_stat": stat_badge or header_kicker,
     }
@@ -452,7 +462,7 @@ def craft_reel_story(
             "product": None,
             "keyword": "",
         },
-        {
+        *([] if two_beat else [{
             "type": "body",
             "index": 2,
             "label": "STEP 02" if hook_style == "number" else _KIND_LABELS.get(str(b2_atom.get("kind") or ""), "THE SHIFT"),
@@ -464,10 +474,10 @@ def craft_reel_story(
             "creative_strategy": hook_style,
             "product": None,
             "keyword": "",
-        },
+        }]),
         {
             "type": "cta",
-            "index": 3,
+            "index": 2 if two_beat else 3,
             "label": (
                 "THE ANSWER" if str(payoff_atom.get("kind") or "") == "faq_answer"
                 else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")

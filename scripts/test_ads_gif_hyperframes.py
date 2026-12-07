@@ -38,6 +38,18 @@ PASS = 0
 FAIL = 0
 
 
+def _reels_per_day(account_id: int) -> list[int]:
+    """How many Reels the planner put on each day it touched."""
+    import collections
+    import datetime as _dt
+    per = collections.Counter()
+    for row in q("SELECT scheduled_at FROM posts WHERE account_id=? AND format='reel'"
+                 "  AND status NOT IN ('published','failed','skipped')", (account_id,)):
+        if row["scheduled_at"]:
+            per[_dt.datetime.fromtimestamp(row["scheduled_at"]).date()] += 1
+    return sorted(per.values(), reverse=True)
+
+
 def check(name: str, cond: bool, detail: str = "") -> None:
     global PASS, FAIL
     if cond:
@@ -366,11 +378,18 @@ def main() -> int:
                 (a_id, aid, kind, tx, f"Practical shift {i+1}", top, 0.85, fp_atom, t),
             )
 
-    r_plan = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 6, "format": "reel", "days": 1})
+    # One day cannot hold six Reels: the cadence caps a day at four, and a run
+    # late in the evening has only the slots left between now and the end of
+    # the posting window -- which made this assertion depend on the clock. Ask
+    # across three days, where the room exists whatever time it is run.
+    r_plan = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 6, "format": "reel", "days": 3})
     pdata = r_plan.json()
     created_ids = pdata.get("post_ids") or []
     check("high-volume Reel batch creates multiple unique Reels",
           r_plan.status_code == 200 and len(created_ids) >= 5, f"got {pdata}")
+    check("a Reel batch never exceeds the daily cadence cap",
+          all(n <= 4 for n in _reels_per_day(aid)),
+          f"per day: {_reels_per_day(aid)}")
     fps = [r["story_fp"] for r in q("SELECT story_fp FROM posts WHERE id IN (%s)" % ",".join("?" * len(created_ids)), created_ids)]
     check("all queued batch Reels have distinct story_fp (zero duplicates)",
           len(fps) == len(set(fps)) and all(fps), f"fps={fps}")
@@ -385,7 +404,9 @@ def main() -> int:
           r_pin.status_code == 200 and r_pin.json().get("audio", {}).get("audio_id") == pick_aid)
 
     # ── 10. Mixed Reel+Carousel batch, DM conversion pitch & shareable report ──
-    r_mix = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 5, "mode": "mixed", "days": 2})
+    # The carousel is a weekly comparison cell, so a window shorter than a week
+    # may legitimately contain none of it. Plan across one.
+    r_mix = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 5, "mode": "mixed", "days": 7})
     mix_data = r_mix.json()
     check("mixed planner creates both Reels and Carousels with zero dupes",
           r_mix.status_code == 200 and mix_data.get("created", 0) >= 2 and mix_data.get("formats", {}).get("carousel", 0) >= 1,
