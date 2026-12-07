@@ -752,6 +752,49 @@ check("compose mounts /app/data persistently",
       "/app/data" in _compose and "../files/cadence-data" in _compose,
       "the data directory is not mounted anywhere durable")
 
+# The Dokploy compose forwards environment variables by name. A setting the app
+# can read but this file does not list never reaches the container, however
+# correctly it is set in Dokploy's Environment tab — and the symptom looks like
+# a credentials problem rather than a missing passthrough, which is what made
+# the bootstrap keys so slow to spot.
+import re as _re
+
+_cfg_src = (ROOT / "cadence" / "config.py").read_text(encoding="utf-8")
+# One group per setting: the names that setting accepts, canonical name first.
+_alias_groups = [set(_re.findall(r'"([A-Z_][A-Z0-9_]*)"', _b))
+                 for _b in _re.findall(r"AliasChoices\((.*?)\)", _cfg_src, _re.S)]
+_alias_groups += [{_n} for _n in _re.findall(r'alias="([A-Z_][A-Z0-9_]*)"', _cfg_src)]
+
+# Read only the cadence service's own environment block, not the sidecar's.
+_fwd: set[str] = set()
+_in_env = False
+for _line in _compose.splitlines():
+    _stripped = _line.strip()
+    if _stripped == "environment:":
+        _in_env = True
+        continue
+    if _in_env:
+        if _stripped and not _line.startswith(" " * 6):
+            _in_env = False
+            continue
+        _m = _re.match(r"^\s{6}([A-Z_][A-Z0-9_]*):", _line)
+        if _m:
+            _fwd.add(_m.group(1))
+
+# Deliberately unreachable: the private adapter breaks Instagram's terms, so it
+# must not be switchable from a deploy panel. Forwarding it would be the bug.
+_EXEMPT = {"CADENCE_ENABLE_PRIVATE_ADAPTER"}
+_unreachable = sorted(sorted(_g)[0] for _g in _alias_groups
+                      if not (_g & _fwd) and not (_g & _EXEMPT))
+
+check("every setting the app reads is forwarded by the Dokploy compose",
+      not _unreachable,
+      "set in Dokploy and silently ignored, because the compose file does not "
+      "pass it in: " + ", ".join(_unreachable))
+check("the private-adapter switch stays unreachable from the deploy env",
+      not (_EXEMPT & _fwd),
+      "CADENCE_ENABLE_PRIVATE_ADAPTER must not be settable from the panel")
+
 section("Visual duplicate guard")
 
 from cadence.content import anim_worlds as _aw

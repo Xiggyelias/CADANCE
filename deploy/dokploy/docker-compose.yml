@@ -37,6 +37,10 @@ services:
       CADENCE_DRY_RUN: "${CADENCE_DRY_RUN:-true}"
       CADENCE_AUTOPILOT: "${CADENCE_AUTOPILOT:-false}"
 
+      # Master stop. Like the two above, the stored flag wins once the
+      # dashboard has set it — this is only the fresh-install default.
+      CADENCE_PAUSED: "${CADENCE_PAUSED:-false}"
+
       # Required. Generate once with: openssl rand -hex 32
       CADENCE_SECRET_KEY: "${CADENCE_SECRET_KEY:?set CADENCE_SECRET_KEY in Dokploy}"
       CADENCE_ADMIN_PASSWORD: "${CADENCE_ADMIN_PASSWORD:?set CADENCE_ADMIN_PASSWORD in Dokploy}"
@@ -72,17 +76,29 @@ services:
       GROQ_MODEL: "${GROQ_MODEL:-llama-3.3-70b-versatile}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_MODEL: "${OPENAI_MODEL:-gpt-4o-mini}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-claude-opus-5}"
 
       # Leave headroom for one reel render on a small host.
       CADENCE_MAX_RSS_MB: "${CADENCE_MAX_RSS_MB:-380}"
       CADENCE_FFMPEG_THREADS: "${CADENCE_FFMPEG_THREADS:-1}"
       CADENCE_RENDER_CONCURRENCY: "${CADENCE_RENDER_CONCURRENCY:-1}"
 
+      # Path to the binary. "ffmpeg" resolves on PATH in the image; override
+      # only if you mount a different build.
+      FFMPEG_BIN: "${FFMPEG_BIN:-ffmpeg}"
+
       # Prefer HyperFrames cinema composition when sidecar is available, else builtin.
       CADENCE_RENDER_BACKEND: "${CADENCE_RENDER_BACKEND:-auto}"
       CADENCE_HYPERFRAMES_MODE: "${CADENCE_HYPERFRAMES_MODE:-auto}"
       CADENCE_HYPERFRAMES_URL: "${CADENCE_HYPERFRAMES_URL:-http://hyperframes:8787}"
+      CADENCE_HYPERFRAMES_BROWSER_PATH: "${CADENCE_HYPERFRAMES_BROWSER_PATH:-}"
       CADENCE_GENERATE_GIF: "${CADENCE_GENERATE_GIF:-true}"
+
+      # Stock media. Empty means the fetcher declines rather than guess at a
+      # licence, which is the safe behaviour — set it to widen the library.
+      PEXELS_API_KEY: "${PEXELS_API_KEY:-}"
 
       # Neural storyteller narration (`edge-tts` / optional OpenAI TTS)
       CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-true}"
