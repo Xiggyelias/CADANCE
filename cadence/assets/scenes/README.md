@@ -44,13 +44,51 @@ Landscape photographs are counted and reported, not refused.
 | Pexels | fine | **no new keys issued** since late 2026 |
 | Pixabay | fine | request form asks you to confirm no automated requests |
 | Unsplash | fine | must hotlink their URLs and credit on display |
+| Coverr | fine | works - see below |
 
-All three licences permit commercial use with **no attribution** when you
-download the file yourself. It is the *API terms* that differ, and all three
-are a poor fit: Cadence is automated by definition, and a rendered MP4 cannot
-hotlink an image or carry a link back - its pixels are baked in at capture.
+All four licences permit commercial use with **no attribution** when you
+download the file yourself. It is the *API terms* that differ, and three of
+them are a poor fit: Cadence is automated by definition, and a rendered MP4
+cannot hotlink an image or carry a link back - its pixels are baked in at
+capture and there is nowhere for a link to live.
 
 So the licence was never the obstacle. The key was.
+
+## Coverr clips
+
+```
+python run.py fetch-scenes --topic nutrition --count 4 --coverr
+```
+
+Needs `COVERR_API_KEY` in `.env`. Coverr is the one API whose terms this can
+keep: its licence says *"the Coverr API is built for exactly this"*, it asks
+for no hotlinking, and it returns `is_ai_generated` per clip.
+
+Four things the fetcher does because the terms require it:
+
+- **Skips premium clips.** They need a paid plan; the watermarked preview is
+  not licensed for any use.
+- **Pings `/stats/downloads`** on every file actually taken. A stated
+  condition of access.
+- **Records the credit owed.** On the free Demo plan each clip owes a credit
+  to Coverr and the creator, with links. `scene_library.required_credits()`
+  renders the lines, and `fetch-scenes --coverr` prints them. A Reel has
+  nowhere to put a link, so they belong in the caption. Coverr Pro removes
+  the requirement entirely; so does downloading from the website.
+- **Drops the contributor's email.** The API returns it in full. It has no
+  business in a file that is committed to git and baked into a Docker image.
+
+Two measured facts worth knowing before you rely on it:
+
+- **Short queries only.** `breakfast` returns 47 clips; `healthy breakfast
+  bowl overhead` returns zero. `COVERR_QUERIES` holds terms shaped for it.
+- **Almost nothing is vertical.** Across the seven topics' queries the
+  library holds a few hundred clips and about five are portrait. The renderer
+  centre-crops through `object-fit: cover`, so a landscape clip still fills
+  the stage - it arrives at 1080p and loses its sides. That is the trade.
+
+Demo is 50 requests an hour. A run that hits the limit says so rather than
+reporting an empty library.
 
 ## Growing the pool: the fetcher
 

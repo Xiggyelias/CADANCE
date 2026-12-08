@@ -246,6 +246,210 @@ def fetch_topic(
 
 
 # ---------------------------------------------------------------------------
+# Coverr: the one API whose terms a video renderer can actually keep.
+#
+# Pexels issues no keys. Pixabay asks you to confirm the key is not used for
+# automated requests. Unsplash requires hotlinking and a clickable credit.
+# Coverr's licence says the opposite of all three - "the Coverr API is built
+# for exactly this" - and it hands back `is_ai_generated` per clip, which is
+# the question `pipeline.is_ai_generated` has been guessing at all along.
+#
+# Two things it asks for in return, and both are honoured here:
+#   * On the free Demo plan, credit Coverr and the creator. Recorded per row
+#     as `attribution_required`; `required_credits()` renders the lines. The
+#     footage is useless to us unless somebody puts them somewhere.
+#   * Ping the downloads endpoint when a file is actually taken, not previewed.
+#     It is a stated condition of access, so a failure is logged, not ignored.
+#
+# Two things deliberately NOT stored: the contributor's email address, which
+# the API returns in full and which has no business in a file that gets
+# committed to git and baked into a Docker image; and anything marked premium,
+# which needs a paid plan the account does not have.
+# ---------------------------------------------------------------------------
+
+# Coverr's search wants one word. Every phrase that works on Pexels - "healthy
+# breakfast bowl overhead" - returns exactly zero here, while "breakfast"
+# returns 47 and "cooking" returns 475. Measured, not guessed.
+COVERR_QUERIES: dict[str, tuple[str, ...]] = {
+    "nutrition": ("breakfast", "salad", "cooking", "vegetables", "kitchen"),
+    "fitness": ("yoga", "running", "gym", "stretching", "workout"),
+    "energy": ("coffee", "sunrise", "morning", "tea"),
+    "skincare": ("skincare", "face", "water", "bathroom"),
+    "weight_loss": ("walking", "salad", "water", "fruit"),
+    "wellbeing": ("meditation", "journal", "plants", "calm"),
+    "general": ("morning", "nature", "light", "water"),
+}
+
+COVERR_LICENCE = "Coverr License"
+COVERR_SEARCH = "https://api.coverr.co/videos"
+COVERR_PAGE = "https://coverr.co/videos/{slug}"
+
+
+def _coverr_credit(contributor: Any) -> str:
+    """A creator's display name, and nothing else they did not publish."""
+    if not isinstance(contributor, dict):
+        return ""
+    for k in ("fullname", "username"):
+        v = str(contributor.get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def fetch_topic_coverr(
+    topic: str,
+    *,
+    count: int = 4,
+    api_key: str = "",
+    queries: tuple[str, ...] | None = None,
+    client: Any | None = None,
+    vertical_only: bool = False,
+    plan: str = "demo",
+) -> dict[str, Any]:
+    """Pull short clips for `topic` from Coverr into the library.
+
+    `vertical_only` is off by default and that is a measurement, not a guess:
+    across the seven topics' queries the library holds a few hundred clips and
+    about five of them are portrait. The renderer centre-crops through
+    `object-fit: cover`, so a landscape clip still fills the stage - it just
+    arrives at 1080p and loses its sides, which is the trade being made.
+    """
+    key = (api_key or settings().coverr_api_key or "").strip()
+    if not key:
+        raise RuntimeError(
+            "No Coverr API key. Create one at coverr.co/profile/api and set "
+            "COVERR_API_KEY in .env - the fetcher will not guess at a licence."
+        )
+    needs_credit = str(plan or "demo").strip().lower() not in ("pro", "ultimate")
+
+    data = _read_manifest()
+    have_ids = {str(r.get("source_id")) for r in data["images"] if isinstance(r, dict)}
+    have_sums = {str(r.get("checksum") or "") for r in data["images"]
+                 if isinstance(r, dict)} - {""}
+    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+
+    qs = queries or COVERR_QUERIES.get(
+        str(topic).strip().lower(), COVERR_QUERIES["general"])
+    added: list[str] = []
+    ai_count = 0
+    throttled = False
+    owns_client = client is None
+    c = client or httpx.Client(timeout=120.0)
+    try:
+        for query in qs:
+            if len(added) >= count:
+                break
+            params = {"query": query, "page_size": 20, "urls": "true",
+                      "api_key": key}
+            if vertical_only:
+                params["filter"] = "is_vertical:true"
+            r = c.get(COVERR_SEARCH, params=params)
+            if getattr(r, "status_code", 200) in (403, 429):
+                # Demo is 50 requests an hour. Stop and say so, rather than
+                # reporting an empty library as though nothing matched.
+                throttled = True
+                log_event("coverr rate limit reached; stopping this run",
+                          level="warn", scope="scenes")
+                break
+            r.raise_for_status()
+            for clip in (r.json().get("hits") or []):
+                if len(added) >= count:
+                    break
+                cid = str(clip.get("id") or "")
+                if not cid or cid in have_ids:
+                    continue
+                if clip.get("is_premium"):
+                    continue          # needs a plan this account does not have
+                if float(clip.get("duration") or 0) > _VIDEO_MAX_S:
+                    continue
+                url = str((clip.get("urls") or {}).get("mp4") or "")
+                if not url:
+                    continue
+
+                name = f"{re.sub(r'[^a-z0-9]+', '', str(topic).lower()) or 'general'}_coverr_{cid}.mp4"
+                try:
+                    vid = c.get(url)
+                    vid.raise_for_status()
+                    (scenes_dir / name).write_bytes(vid.content)
+                except Exception as exc:
+                    log_event(f"coverr download failed for {cid}: {exc}",
+                              level="warn", scope="scenes")
+                    continue
+
+                digest = _file_digest(scenes_dir / name)
+                if digest in have_sums:
+                    (scenes_dir / name).unlink(missing_ok=True)
+                    have_ids.add(cid)
+                    continue
+                have_sums.add(digest)
+                have_ids.add(cid)
+                added.append(name)
+                is_ai = bool(clip.get("is_ai_generated"))
+                ai_count += 1 if is_ai else 0
+                data["images"].append({
+                    "file": name,
+                    "kind": KIND_VIDEO,
+                    "topic": str(topic).strip().lower(),
+                    "licence": COVERR_LICENCE,
+                    "source": "coverr",
+                    "source_id": cid,
+                    "source_url": COVERR_PAGE.format(slug=clip.get("slug") or cid),
+                    "photographer": _coverr_credit(clip.get("contributor")),
+                    "attribution_required": needs_credit,
+                    "is_ai_generated": is_ai,
+                    "is_vertical": bool(clip.get("is_vertical")),
+                    "width": int(clip.get("max_width") or 0),
+                    "height": int(clip.get("max_height") or 0),
+                    "duration": round(float(clip.get("duration") or 0), 2),
+                    "checksum": digest,
+                    "query": query,
+                    "fetched_at": int(time.time()),
+                })
+                _write_manifest(data)
+
+                # A stated condition of API access, so its failure is worth a
+                # line in the log rather than a silent pass.
+                try:
+                    c.patch(f"{COVERR_SEARCH}/{cid}/stats/downloads",
+                            params={"api_key": key})
+                except Exception as exc:
+                    log_event(f"coverr download ping failed for {cid}: {exc}",
+                              level="warn", scope="scenes")
+    finally:
+        if owns_client:
+            c.close()
+
+    if added:
+        log_event(f"scene library: added {len(added)} Coverr clip(s) for "
+                  f"{topic} ({ai_count} AI-generated)", scope="scenes")
+    return {"topic": topic, "added": len(added), "files": added,
+            "ai_generated": ai_count, "attribution_required": needs_credit,
+            "throttled": throttled}
+
+
+def required_credits() -> list[str]:
+    """Credit lines for every held file whose licence asks for one.
+
+    Empty on a plan that does not require attribution. Non-empty means these
+    lines have to appear wherever the footage does - which, for a Reel, means
+    the caption, because an MP4 has nowhere to put a link.
+    """
+    out: list[str] = []
+    for row in load_library():
+        if not row.get("attribution_required"):
+            continue
+        who = str(row.get("photographer") or "").strip()
+        url = str(row.get("source_url") or "").strip()
+        line = (f"Video by {who} on Coverr" if who else "Video from Coverr")
+        if url:
+            line += f" ({url})"
+        if line not in out:
+            out.append(line)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Importing files somebody downloaded by hand.
 #
 # Every keyed route turned out to be shut or ill-fitting. Pexels paused new API

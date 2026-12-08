@@ -603,6 +603,118 @@ check("fetching without a key refuses rather than guessing a licence",
       _raises(lambda: _sl.fetch_topic("nutrition", api_key="", count=1)))
 
 
+section("Coverr")
+
+
+class _CoverrResponse:
+    def __init__(self, payload=None, content=b"", status_code=200):
+        self._payload, self.content = payload, content
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._payload
+
+
+class _FakeCoverr:
+    """One search page, then bytes for any cdn URL. Records download pings."""
+
+    def __init__(self, hits, status=200):
+        self.hits, self.status = hits, status
+        self.pings, self.n = [], 0
+
+    def get(self, url, params=None, headers=None):
+        if url.startswith(_sl.COVERR_SEARCH):
+            if self.status != 200:
+                return _CoverrResponse(status_code=self.status)
+            return _CoverrResponse({"hits": self.hits, "total": len(self.hits)})
+        self.n += 1
+        return _CoverrResponse(content=b"fake-mp4-" + str(self.n).encode() + bytes(64))
+
+    def patch(self, url, params=None):
+        self.pings.append(url)
+        return _CoverrResponse({})
+
+
+def _clip(cid, *, premium=False, duration=8.0, ai=False, vertical=True):
+    return {
+        "id": cid, "slug": f"slug-{cid}", "title": f"Clip {cid}",
+        "is_premium": premium, "is_ai_generated": ai, "is_vertical": vertical,
+        "duration": duration, "max_width": 1920, "max_height": 1080,
+        "contributor": {"fullname": "Sasha", "username": "roadrunner",
+                        "email": "private@example.invalid"},
+        "urls": {"mp4": f"https://cdn.coverr.co/videos/{cid}/1080p.mp4"},
+    }
+
+
+check("fetching Coverr without a key refuses rather than guessing a licence",
+      _raises(lambda: _sl.fetch_topic_coverr("nutrition", api_key="", count=1)))
+
+_cov_client = _FakeCoverr([
+    _clip("aa1"),
+    _clip("aa2", ai=True),
+    _clip("aa3", premium=True),
+    _clip("aa4", duration=90.0),
+])
+_cov = _sl.fetch_topic_coverr(
+    "nutrition", count=10, api_key="test-key",
+    queries=("breakfast",), client=_cov_client)
+
+check("a premium clip is skipped - the account cannot licence it",
+      _cov["added"] == 2 and not any("aa3" in f for f in _cov["files"]))
+check("a clip longer than the cap is skipped",
+      not any("aa4" in f for f in _cov["files"]))
+check("whether a clip is AI-generated is recorded, not assumed",
+      _cov["ai_generated"] == 1
+      and sum(1 for r in _sl.load_library() if r.get("is_ai_generated")) == 1,
+      "pipeline.is_ai_generated has been declaring this blind")
+
+_rows = [r for r in _sl.load_library() if r.get("source") == "coverr"]
+_blob = _json.dumps(_json.loads(_sl.manifest_path().read_text(encoding="utf-8")))
+check("the contributor's email address never reaches the manifest",
+      "private@example.invalid" not in _blob
+      and all(r.get("photographer") == "Sasha" for r in _rows),
+      "scenes.json is committed to git and baked into the image")
+
+check("the download endpoint is pinged, as the terms require",
+      len(_cov_client.pings) == 2
+      and all("/stats/downloads" in u for u in _cov_client.pings))
+
+check("the free plan records that a credit is owed",
+      _cov["attribution_required"] is True
+      and all(r.get("attribution_required") for r in _rows))
+check("required_credits names the creator and links the source",
+      any("Sasha" in line and "coverr.co" in line
+          for line in _sl.required_credits()))
+
+check("a rate-limited run reports being throttled, not an empty library",
+      _sl.fetch_topic_coverr(
+          "fitness", count=3, api_key="test-key", queries=("yoga",),
+          client=_FakeCoverr([], status=429))["throttled"] is True,
+      "0 added and 0 matched are very different facts")
+
+_pro = _sl.fetch_topic_coverr(
+    "fitness", count=1, api_key="test-key", plan="pro",
+    queries=("yoga",), client=_FakeCoverr([_clip("bb1")]))
+check("a Pro plan owes no credit",
+      _pro["attribution_required"] is False)
+
+for _r in _sl.load_library():
+    if _r.get("source") == "coverr":
+        try:
+            (_scenes / _r["file"]).unlink()
+        except OSError:
+            pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
 section("Importing by hand")
 
 import pathlib as _pl                                      # noqa: E402

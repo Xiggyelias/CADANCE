@@ -181,3 +181,9 @@ justifying it conflates programmatic rendering with generative AI. If the scene
 photographs are AI-generated the label is correct and must stay; if they are
 licensed stock, it is an unnecessary distribution cost. Nobody has recorded
 where those 27 images came from.
+
+This is now answerable for anything fetched from Coverr, which returns
+`is_ai_generated` per clip and has it recorded in `scenes.json`. A Reel built
+only from assets known not to be AI-generated could declare the flag honestly
+instead of defensively. The 27 built-ins remain the blocker: until somebody
+settles where they came from, every Reel that uses one has to assume the worst.

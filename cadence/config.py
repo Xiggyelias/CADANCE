@@ -107,6 +107,7 @@ class Settings(BaseSettings):
     # Free key from pexels.com/api. Only the scene fetcher reads it; without one
     # Cadence keeps using the photographs already on disk.
     pexels_api_key: str = Field("", alias="PEXELS_API_KEY")
+    coverr_api_key: str = Field("", alias="COVERR_API_KEY")
 
     # Video b-roll instead of stills. Off until it has been watched coming out
     # of the real renderer: HyperFrames composites video happily, but a clip

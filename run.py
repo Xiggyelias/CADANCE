@@ -7,7 +7,7 @@
   python run.py connect <token>        connect Instagram from one token (--probe to test only)
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
-  python run.py fetch-scenes           grow the licensed scene pool (--topic X --count N [--video])
+  python run.py fetch-scenes           grow the licensed scene pool (--topic X --count N [--video|--coverr])
   python run.py import-scenes          import downloaded files (--topic X --from DIR --source unsplash)
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
@@ -936,7 +936,9 @@ def cmd_sync_music() -> int:
     return 0
 
 
-def cmd_fetch_scenes(topic: str = "", count: int = 12, video: bool = False) -> int:
+def cmd_fetch_scenes(
+    topic: str = "", count: int = 12, video: bool = False, coverr: bool = False,
+) -> int:
     """Grow the scene pool, recording where every file came from.
 
     Photographs by default. `--video` pulls short portrait clips instead, which
@@ -945,9 +947,13 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12, video: bool = False) -> i
     from cadence.content import scene_library
     from cadence.content.anim_worlds import _TOPIC_POOL
 
-    noun = "clip" if video else "photograph"
-    fetch = (scene_library.fetch_topic_videos if video
-             else scene_library.fetch_topic)
+    noun = "clip" if (video or coverr) else "photograph"
+    if coverr:
+        fetch = scene_library.fetch_topic_coverr
+    elif video:
+        fetch = scene_library.fetch_topic_videos
+    else:
+        fetch = scene_library.fetch_topic
 
     init_db()
     topics = [topic.strip().lower()] if topic.strip() else list(scene_library.TOPIC_QUERIES)
@@ -970,7 +976,10 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12, video: bool = False) -> i
             print(f"  ! {t_name}: {exc}")
             continue
         total += int(res["added"])
-        print(f"  {t_name:12s} +{res['added']:3d}")
+        mark = "  (rate limit reached)" if res.get("throttled") else ""
+        print(f"  {t_name:12s} +{res['added']:3d}{mark}")
+        if res.get("throttled"):
+            break
 
     after = scene_library.pool_sizes()
     print()
@@ -984,7 +993,24 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12, video: bool = False) -> i
         print(f"    {t_name:12s} {builtin:3d} built-in + {got:3d} licensed "
               f"= {builtin + got:3d}{mark}")
     print()
-    if video:
+    if coverr:
+        print("  Clips are off until CADENCE_SCENE_VIDEO=true is set in .env.")
+        credits = scene_library.required_credits()
+        if credits:
+            print()
+            print(f"  {len(credits)} of these carry a credit you owe on the "
+                  f"free Demo plan.")
+            print("  They have to appear wherever the footage does - for a "
+                  "Reel that means the caption:")
+            print()
+            for line in credits[:6]:
+                print(f"    {line}")
+            if len(credits) > 6:
+                print(f"    ... and {len(credits) - 6} more")
+            print()
+            print("  Coverr Pro removes the requirement; so does downloading "
+                  "from the website and using import-scenes.")
+    elif video:
         print("  Clips are off until CADENCE_SCENE_VIDEO=true is set in .env.")
     else:
         print("  Eight cuts go into every Reel; a topic under ~24 images will still repeat.")
@@ -1204,7 +1230,8 @@ def main() -> int:
     if cmd == "fetch-scenes":
         rest = sys.argv[2:]
         topic, n = "", 0
-        want_video = "--video" in rest
+        want_coverr = "--coverr" in rest
+        want_video = "--video" in rest or want_coverr
         for i, a in enumerate(rest):
             if a == "--count" and i + 1 < len(rest):
                 try:
@@ -1218,7 +1245,7 @@ def main() -> int:
         # both the API and the disk.
         if n <= 0:
             n = 4 if want_video else 12
-        return cmd_fetch_scenes(topic, n, want_video)
+        return cmd_fetch_scenes(topic, n, want_video, want_coverr)
     if cmd == "import-scenes":
         rest = sys.argv[2:]
         topic = folder = source = licence = ""
