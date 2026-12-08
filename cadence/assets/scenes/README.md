@@ -70,11 +70,19 @@ Four things the fetcher does because the terms require it:
   not licensed for any use.
 - **Pings `/stats/downloads`** on every file actually taken. A stated
   condition of access.
-- **Records the credit owed.** On the free Demo plan each clip owes a credit
-  to Coverr and the creator, with links. `scene_library.required_credits()`
-  renders the lines, and `fetch-scenes --coverr` prints them. A Reel has
-  nowhere to put a link, so they belong in the caption. Coverr Pro removes
-  the requirement entirely; so does downloading from the website.
+- **Carries the credit into the caption.** On the free Demo plan each clip
+  owes a credit to Coverr and the creator. `pipeline._with_scene_credits`
+  appends it at render time, beside the existing CC-BY music credit, for the
+  clips that Reel actually uses. Coverr Pro removes the requirement; so does
+  downloading from the website.
+
+  The credit is keyed on the *creator*, not the file, so two clips by one
+  person are one line. Coverr also asks for a link to the creator's profile:
+  the API returns no profile URL and the pattern is not discoverable from
+  their site, so the line names the creator and links `coverr.co`, which can
+  be verified. **Worth confirming with them that this is enough.** A
+  fabricated profile link in a published caption would be worse than a
+  missing one.
 - **Drops the contributor's email.** The API returns it in full. It has no
   business in a file that is committed to git and baked into a Docker image.
 

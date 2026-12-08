@@ -545,6 +545,25 @@ def scene_broll_files(
     return (cuts[0], cuts[1], cuts[2], cuts[3], cuts[4])
 
 
+def scene_assets_for(
+    topic: str,
+    slides: list[dict[str, Any]] | None = None,
+    *,
+    seed_key: str = "",
+) -> list[str]:
+    """Every library file a render with these inputs could put on screen.
+
+    Selection is deterministic in (topic, slides, seed), so this answers the
+    question after the fact without the renderer having to report back. It
+    returns the union of the still cuts and the clip cuts rather than the
+    exact set a particular archetype used: crediting a file that did not make
+    the cut costs a line, missing one that did is a licence breach.
+    """
+    out = list(scene_broll_cuts(topic, slides, seed_key=seed_key, count=8))
+    out += list(scene_broll_clips(topic, slides, seed_key=seed_key, count=8))
+    return sorted(set(out))
+
+
 def _two_line(text: str, *, max_chars: int = 44) -> tuple[str, str] | None:
     """Split a sentence into two display lines cleanly without returning None on long clauses."""
     text = " ".join(str(text or "").replace("…", " ").split()).strip(" .")

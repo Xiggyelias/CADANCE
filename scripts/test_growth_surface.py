@@ -715,6 +715,77 @@ except OSError:
 
 
 
+section("Credits in the caption")
+
+from cadence import pipeline as _pipe                      # noqa: E402
+from cadence.content import anim_worlds as _aw             # noqa: E402
+
+_cred_client = _FakeCoverr([_clip("cc1"), _clip("cc2")])
+_sl.fetch_topic_coverr("nutrition", count=2, api_key="test-key",
+                       queries=("breakfast",), client=_cred_client)
+_cc = [r["file"] for r in _sl.load_library() if r.get("source") == "coverr"]
+
+# Both clips are by the same creator, so they render the same credit line.
+# Deduplicating before the filter would drop the second file's claim with the
+# duplicate text, and a Reel using only that file would credit nobody.
+check("a file is credited even when another file says the same words",
+      len(_cc) == 2 and len(_sl.credits_for([_cc[1]])) == 1,
+      "dedupe has to come after the filter, not during the walk")
+check("a file that owes nothing asks for nothing",
+      _sl.credits_for(["energy_dark.jpg"]) == [])
+check("two files, one creator, one line",
+      len(_sl.credits_for(_cc)) == 1)
+
+_real_assets = _aw.scene_assets_for
+
+
+def _with_assets(names, fn):
+    _aw.scene_assets_for = lambda *a, **k: list(names)
+    try:
+        return fn()
+    finally:
+        _aw.scene_assets_for = _real_assets
+
+
+_plain = _with_assets(
+    ["energy_dark.jpg"],
+    lambda: _pipe._with_scene_credits("Protein at breakfast.", "nutrition", [], 7))
+check("a Reel owing no credit keeps the caption it was given",
+      _plain == "Protein at breakfast.")
+
+_credited = _with_assets(
+    _cc, lambda: _pipe._with_scene_credits("Protein at breakfast.",
+                                           "nutrition", [], 7))
+check("a Reel using Coverr footage carries the credit",
+      "Coverr" in _credited and _credited.startswith("Protein at breakfast."))
+check("the credit names the creator and links an address that exists",
+      "Sasha" in _credited and "coverr.co" in _credited,
+      "the API gives no profile URL, so none is invented")
+
+_twice = _with_assets(
+    _cc, lambda: _pipe._with_scene_credits(_credited, "nutrition", [], 7))
+check("rendering twice does not stack the same credit up",
+      _twice == _credited)
+
+_full = "x" * (_pipe.MAX_IG_CAPTION - 5)
+_squeezed = _with_assets(
+    _cc, lambda: _pipe._with_scene_credits(_full, "nutrition", [], 7))
+check("a caption with no room is left whole, not cut mid-credit",
+      _squeezed == _full and len(_squeezed) <= _pipe.MAX_IG_CAPTION,
+      "a half-written credit is worse than a logged warning")
+
+for _n in _cc:
+    try:
+        (_scenes / _n).unlink()
+    except OSError:
+        pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
 section("Importing by hand")
 
 import pathlib as _pl                                      # noqa: E402
@@ -768,7 +839,6 @@ except OSError:
 
 section("Stock video b-roll")
 
-from cadence.content import anim_worlds as _aw             # noqa: E402
 from cadence.content import render_hyperframes as _rh      # noqa: E402
 from cadence.content.brand import Brand as _Brand          # noqa: E402
 

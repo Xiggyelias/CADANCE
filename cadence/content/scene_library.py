@@ -282,7 +282,11 @@ COVERR_QUERIES: dict[str, tuple[str, ...]] = {
 
 COVERR_LICENCE = "Coverr License"
 COVERR_SEARCH = "https://api.coverr.co/videos"
-COVERR_PAGE = "https://coverr.co/videos/{slug}"
+# Coverr asks for a link to the creator's profile. The API returns no
+# profile URL, and the pattern is not discoverable from their site, so the
+# credit names the creator and links the one address that can be verified.
+# A fabricated link in a published caption is worse than a missing one.
+COVERR_HOME = "coverr.co"
 
 
 def _coverr_credit(contributor: Any) -> str:
@@ -394,7 +398,7 @@ def fetch_topic_coverr(
                     "licence": COVERR_LICENCE,
                     "source": "coverr",
                     "source_id": cid,
-                    "source_url": COVERR_PAGE.format(slug=clip.get("slug") or cid),
+                    "slug": str(clip.get("slug") or ""),
                     "photographer": _coverr_credit(clip.get("contributor")),
                     "attribution_required": needs_credit,
                     "is_ai_generated": is_ai,
@@ -428,24 +432,50 @@ def fetch_topic_coverr(
             "throttled": throttled}
 
 
-def required_credits() -> list[str]:
-    """Credit lines for every held file whose licence asks for one.
+def credits_for(files: Any) -> list[str]:
+    """Credit lines owed by these files, in manifest order, deduplicated.
 
-    Empty on a plan that does not require attribution. Non-empty means these
-    lines have to appear wherever the footage does - which, for a Reel, means
-    the caption, because an MP4 has nowhere to put a link.
+    Most of the pool owes nothing: the built-in 27 and anything fetched or
+    imported under a licence that asks for no attribution. Only Coverr clips
+    taken on the free Demo plan carry an obligation, and those only appear in
+    a Reel when CADENCE_SCENE_VIDEO is on.
+    """
+    wanted = {str(f) for f in (files or ())}
+    return _dedupe(line for row, line in _credit_rows()
+                   if str(row.get("file")) in wanted)
+
+
+def required_credits() -> list[str]:
+    """Credit lines for every held file whose licence asks for one."""
+    return _dedupe(line for _row, line in _credit_rows())
+
+
+def _dedupe(lines: Any) -> list[str]:
+    """Order kept, repeats dropped - after filtering, never before.
+
+    Two files by the same creator render the same line. Deduplicating while
+    walking the manifest would drop the second file's claim along with the
+    duplicate text, so a Reel using only that second file would credit
+    nobody. Collapse the text at the end instead.
     """
     out: list[str] = []
+    for line in lines:
+        if line not in out:
+            out.append(line)
+    return out
+
+
+def _credit_rows() -> list[tuple[dict[str, Any], str]]:
+    out: list[tuple[dict[str, Any], str]] = []
     for row in load_library():
         if not row.get("attribution_required"):
             continue
         who = str(row.get("photographer") or "").strip()
-        url = str(row.get("source_url") or "").strip()
-        line = (f"Video by {who} on Coverr" if who else "Video from Coverr")
-        if url:
-            line += f" ({url})"
-        if line not in out:
-            out.append(line)
+        # Keyed on the creator, not the file: Coverr asks us to credit the
+        # person, so two clips by one person are one line, not two.
+        line = (f"Video by {who} on Coverr ({COVERR_HOME})" if who
+                else f"Video from Coverr ({COVERR_HOME})")
+        out.append((row, line))
     return out
 
 

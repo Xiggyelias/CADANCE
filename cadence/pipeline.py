@@ -432,6 +432,48 @@ def render_post(post_id: int) -> bool:
         lk.release()
 
 
+
+MAX_IG_CAPTION = 2200
+
+
+def _with_scene_credits(
+    caption: str, topic: str, slides: list[dict[str, Any]], seed_key: Any,
+) -> str:
+    """Append the credits this Reel's footage obliges us to carry.
+
+    Coverr's free Demo plan asks for a credit to Coverr and the creator
+    wherever its footage appears. A rendered MP4 has nowhere to put a link,
+    so the caption is where it goes. Most posts add nothing: the built-in
+    library and everything fetched under a no-attribution licence owe no
+    credit, and clips only reach the screen when CADENCE_SCENE_VIDEO is on.
+
+    A failure here is a licence breach rather than a cosmetic problem, so it
+    is logged loudly instead of passed over, and a caption with no room left
+    for a credit is reported rather than silently truncated mid-line.
+    """
+    try:
+        from cadence.content import anim_worlds, scene_library
+        used = anim_worlds.scene_assets_for(topic, slides, seed_key=str(seed_key))
+        lines = scene_library.credits_for(used)
+    except Exception as exc:
+        log_event(f"could not work out scene credits: {exc}",
+                  level="warn", scope="render")
+        return caption
+
+    for line in lines:
+        if line in caption:
+            continue
+        candidate = (caption + chr(10) + line) if caption else line
+        if len(candidate) > MAX_IG_CAPTION:
+            log_event(
+                "no room in the caption for a credit Coverr's free plan "
+                f"requires: {line}. Shorten the caption, move to Coverr Pro, "
+                "or take the clip from the website instead.",
+                level="warn", scope="render")
+            break
+        caption = candidate
+    return caption
+
 def _visible_copy_text(slides: list[dict[str, Any]], caption: str) -> str:
     """Extract only viewer-facing copy (skipping internal product metadata)."""
     parts = [str(caption or "")]
@@ -787,6 +829,7 @@ def _render_post_locked(post_id: int) -> bool:
     caption = post["caption"]
     if choice.attribution and choice.attribution not in caption:
         caption = f"{caption}\n\n{choice.attribution}"[:2200]
+    caption = _with_scene_credits(caption, topic, slides, post_id)
 
     autopilot = bool(account["autopilot"]) or flags.autopilot()
     status = "approved" if autopilot and not post["review_note"] else "awaiting_approval"
