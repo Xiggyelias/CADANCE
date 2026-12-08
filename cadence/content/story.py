@@ -68,6 +68,11 @@ _DANGLING_TAIL = frozenset({
     "would", "from", "into", "about", "so", "than", "unless", "until", "because",
     "without", "beyond", "against", "through", "at", "by", "per", "via", "upon",
     "around", "toward", "towards",
+    # The rest of the prepositions, found the hard way: a Reel shipped with
+    # "the most repetitive contraction during." as its closing line.
+    "during", "within", "across", "among", "between", "onto", "despite",
+    "including", "besides", "behind", "below", "above", "beneath", "under",
+    "over", "near", "since", "whether", "whereas", "though",
     "very", "stronger", "regular", "balanced", "better", "bigger", "smaller",
     "next", "first", "last", "same", "every", "other", "more", "less", "only",
     "even", "just", "real", "most", "daily", "own", "simple", "easy", "clean",

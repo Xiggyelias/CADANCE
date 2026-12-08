@@ -192,6 +192,11 @@ _DANGLING_TAIL = frozenset({
     "those", "is", "are", "was", "were", "can", "will", "could", "should",
     "would", "from", "into", "about", "so", "than", "unless", "until", "because",
     "without", "beyond", "against", "through",
+    # Kept in step with story._DANGLING_TAIL, which has the note about why.
+    "at", "per", "via", "upon", "around", "toward", "towards", "during",
+    "within", "across", "among", "between", "onto", "despite", "including",
+    "besides", "behind", "below", "above", "beneath", "under", "over", "near",
+    "since", "whether", "whereas", "though",
 })
 
 
