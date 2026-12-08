@@ -391,7 +391,11 @@ def main() -> int:
           r_pin.status_code == 200 and r_pin.json().get("audio", {}).get("audio_id") == pick_aid)
 
     # ── 10. Mixed Reel+Carousel batch, DM conversion pitch & shareable report ──
-    r_mix = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 5, "mode": "mixed", "days": 2})
+    # A whole week, not two days. The Carousel is the Wednesday/Friday test
+    # slot (see _daily_format_targets), so a two-day span only contains one
+    # when the suite happens to run within two days of a Wednesday - this
+    # check passed on a Tuesday and failed on a Monday for no other reason.
+    r_mix = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 5, "mode": "mixed", "days": 7})
     mix_data = r_mix.json()
     check("mixed planner creates both Reels and Carousels with zero dupes",
           r_mix.status_code == 200 and mix_data.get("created", 0) >= 2 and mix_data.get("formats", {}).get("carousel", 0) >= 1,
