@@ -851,6 +851,7 @@ check("a real external checkout link is not touched",
 section("What earns the first three seconds")
 
 from cadence.content import hooks as _hk                   # noqa: E402
+from cadence.content import virality as _vir               # noqa: E402
 from cadence.content import story as _story                # noqa: E402
 import random as _random                                   # noqa: E402
 
@@ -982,6 +983,45 @@ check("with no keyword there is nothing to ask for",
       _story._loop_closing_vo("Keep a condiment prepped", topic="n",
                               product=None, keyword="", rng=_random.Random(1))
       == "Keep a condiment prepped.")
+
+
+section("One instruction, not three")
+
+check("a hook that is a finished instruction is refused, whatever the verb",
+      not _hk.first_frame_ok("Extend your daily walk to 20 or 25 minutes.")[0],
+      "this one shipped: the gate only knew the verbs someone had written down")
+check("the older verbs still hold",
+      not _hk.first_frame_ok("Eat more fibre at breakfast.")[0])
+check("a noun that happens to be a verb is not an instruction",
+      all(_hk.first_frame_ok(s)[0] for s in (
+          "Sleep debt is the thing nobody counts.",
+          "Rest is not the opposite of progress.",
+          "Balance is not what the plan was missing.")),
+      "banning these would cost more good hooks than it saves bad ones")
+check("an imperative that still withholds is allowed through",
+      _hk.first_frame_ok("Stop doing this before bed, or you undo the whole day.")[0],
+      "the rule is about withholding, not about the mood of the verb")
+
+check("three different walk lengths in one Reel is caught",
+      _vir._quantity_clash([
+          {"text": "Walk 20 minutes."},
+          {"text": "Aim for 30 minutes of brisk walking."},
+          {"text": "Walk for 15 minutes every day."}]) == "15, 20, 30 minutes",
+      "the viewer leaves with three instructions, so with none")
+check("a stated range is one instruction, not a disagreement",
+      not _vir._quantity_clash([{"text": "Walk 20 or 25 minutes a day."}]))
+check("the same unit spelled differently still clashes",
+      _vir._quantity_clash([{"text": "Walk 20 mins."},
+                            {"text": "Try 45 minutes."}]) == "20, 45 minutes")
+check("different units are not a contradiction",
+      not _vir._quantity_clash([{"text": "20 minutes of walking"},
+                                {"text": "30 grams of protein"}]))
+check("the contradiction is reported as an editorial issue",
+      any("different numbers" in i for i in _vir.editorial_issues(
+          [{"type": "cover", "text": "The walk nobody finishes."},
+           {"type": "body", "text": "Walk 20 minutes every morning without fail."},
+           {"type": "cta", "text": "Walk 45 minutes every morning without fail.",
+            "source_kind": "tip"}], "")))
 
 
 section("The ask is actually on screen")

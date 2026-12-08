@@ -133,7 +133,59 @@ def editorial_issues(slides: list[dict[str, Any]], caption: str = "") -> list[st
     final = items[-1] if len(items) > 1 else {}
     if promised_action and final.get("source_kind") not in ("tip", "step"):
         issues.append("The hook promises an action, but the last beat does not deliver one.")
+    clash = _quantity_clash(items)
+    if clash:
+        issues.append(
+            "The beats give different numbers for the same thing: "
+            + clash + ".")
     return issues
+
+
+# A quantity and the thing it measures, e.g. "20 minutes", "30 grams".
+_QUANTITY = re.compile(
+    r"(?i)\b(\d{1,3})\s*(minutes?|mins?|hours?|grams?|g|litres?|liters?|"
+    r"glasses|cups|steps|reps|sets|days?|weeks?|times)\b")
+
+# Units that are really the same measure, so 20 "mins" clashes with 30 "minutes".
+_UNIT_ALIAS = {
+    "min": "minutes", "mins": "minutes", "minute": "minutes",
+    "hour": "hours", "gram": "grams", "g": "grams",
+    "litre": "litres", "liter": "litres", "liters": "litres",
+    "cup": "cups", "glass": "glasses", "step": "steps",
+    "rep": "reps", "set": "sets", "day": "days", "week": "weeks",
+}
+
+
+def _quantity_clash(items: list[dict[str, Any]]) -> str:
+    """Name a unit the Reel gives two different numbers for, or "".
+
+    A script that says walk twenty minutes, then thirty, then fifteen has not
+    given the viewer one instruction three times - it has given three, and the
+    viewer leaves with none of them. This is the kind of thing a bandit can
+    never learn its way out of, because every arm produces it equally, so it
+    has to be caught before the Reel is built.
+
+    Ranges are read as a range, not as two rival figures: "20 or 25 minutes"
+    is one instruction, and only a *different* instruction elsewhere clashes
+    with it.
+    """
+    seen: dict[str, set[int]] = {}
+    for slide in items:
+        copy = " ".join(
+            str(slide.get(key) or "")
+            for key in ("text", "body", "support", "voiceover", "spoken"))
+        # Collapse "20 or 25 minutes" / "20-25 minutes" to its lower bound, so
+        # a stated range counts once rather than as a disagreement with itself.
+        copy = re.sub(r"(?i)\b(\d{1,3})\s*(?:or|to|-|–)\s*(\d{1,3})\s*(?=\w)",
+                      r"\1 ", copy)
+        for amount, unit in _QUANTITY.findall(copy):
+            key = _UNIT_ALIAS.get(unit.lower(), unit.lower())
+            seen.setdefault(key, set()).add(int(amount))
+    for unit, amounts in seen.items():
+        if len(amounts) > 1:
+            figures = ", ".join(str(a) for a in sorted(amounts))
+            return f"{figures} {unit}"
+    return ""
 
 
 # ── the hook: does it survive three seconds ─────────────────────────────────

@@ -55,10 +55,22 @@ BANNED = re.compile(
 # viewer to scroll. "Eat slowly and chew your food thoroughly to aid
 # digestion" is sound advice and a dead opening, and the gate waved it
 # through while rejecting every line that actually withheld something.
+# The list was short enough to leak. "Extend your daily walk to 20 or 25
+# minutes." opened a real Reel: a finished instruction a viewer can act on
+# without watching, which is exactly what this is here to stop, waved through
+# because `extend` was not written down. Verbs that tell someone to do a thing
+# are a closed enough class to enumerate properly, so enumerate them.
 _IMPERATIVE = re.compile(
     r"(?i)^(eat|drink|limit|avoid|try|add|keep|start|stop|use|take|make|"
     r"choose|focus|reduce|increase|include|practice|practise|swap|cut|"
-    r"remember|ensure|aim|consider|maintain|follow|save|read)\b")
+    r"remember|ensure|aim|consider|maintain|follow|save|read|"
+    # Added after "Extend your daily walk..." shipped. Only verbs that would
+    # be odd as the first word of a noun phrase belong here: `sleep`, `rest`,
+    # `walk`, `balance`, `set` and the like open a subject at least as often
+    # as a command - "Sleep debt is the thing nobody counts" is a statement,
+    # and banning it would cost more good hooks than it saves bad ones.
+    r"extend|shorten|lengthen|schedule|replace|swap|prioritise|prioritize|"
+    r"apply|rinse|soak|moisturise|moisturize|hydrate|stretch|prep)\b")
 
 # An imperative may open a hook as long as the line still withholds: a stake,
 # a contradiction, a question, something named but unexplained.
