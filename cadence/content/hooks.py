@@ -28,17 +28,56 @@ TOPIC_WORDS = {
     "general": "health",
 }
 
+# Empty bait only. This list used to carry five of our own generated hook
+# templates - "one thing cancels it out", "the price of getting this wrong"
+# and friends - so the writer produced them and the gate threw them away.
+# They were banned for being repetitive, but repetition is already caught
+# upstream: _post_fingerprint hashes the rendered on-screen copy and
+# _text_shingles catches near-duplicates. Outlawing the device to stop the
+# repeat threw out the open loop, the stakes line and the cost reveal, which
+# are the three strongest things frame one can do.
+#
+# What stays banned is bait that promises without naming anything. The test
+# is whether the line commits to something the viewer can check. "One thing
+# cancels it out" does. "You won't believe what happens next" never will.
 BANNED = re.compile(
     r"(?i)\b(doctors hate|one weird trick|shocking|you won't believe|"
     r"disgusting|fat and lazy|guaranteed|miracle|secret they|"
     r"source-backed detail|the useful detail comes last|waiting at the end|"
     r"follow for part|follow so part|part\s+\d+\s+of\s+\d+|"
-    r"the price of getting this wrong|every week you keep this up costs|"
-    r"get this wrong for a month|one thing cancels it out|"
-    r"save this before the last one|you(?:'|’)ve been told the wrong thing|"
+    r"you(?:'|’)ve been told the wrong thing|"
     r"the advice everyone repeats.{0,20}wrong|by looking past common myths|"
     r"this guide explains|this article explains|in conclusion)\b"
 )
+
+# Frame one has one job: make not-watching feel like a loss. A complete piece
+# of advice does the opposite - it hands over the whole thing and frees the
+# viewer to scroll. "Eat slowly and chew your food thoroughly to aid
+# digestion" is sound advice and a dead opening, and the gate waved it
+# through while rejecting every line that actually withheld something.
+_IMPERATIVE = re.compile(
+    r"(?i)^(eat|drink|limit|avoid|try|add|keep|start|stop|use|take|make|"
+    r"choose|focus|reduce|increase|include|practice|practise|swap|cut|"
+    r"remember|ensure|aim|consider|maintain|follow|save|read)\b")
+
+# An imperative may open a hook as long as the line still withholds: a stake,
+# a contradiction, a question, something named but unexplained.
+_WITHHOLDS = re.compile(
+    r"(?i)(\?|\bone thing\b|\balmost\b|\bbut\b|\buntil\b|\bnobody\b|"
+    r"\bmost people\b|\bhere(?:'|’)s why\b|\bthis is why\b|\bwrong\b|"
+    r"\bcosts?\b|\band you\b|\bor you\b|\bexcept\b|\bstill\b|"
+    r"\bno one\b|\bunless\b)")
+
+
+def withholds(text: str) -> bool:
+    """Does this line leave the viewer something to stay for?"""
+    return bool(_WITHHOLDS.search(" ".join(str(text or "").split())))
+
+
+def is_finished_advice(text: str) -> bool:
+    """A complete instruction: true of a tip, false of a hook."""
+    t = " ".join(str(text or "").split())
+    return bool(_IMPERATIVE.match(t)) and not withholds(t)
 _ABSTRACT_OPENER = re.compile(
     r"(?i)^(?:everything|nothing|life|success)\s+(?:looks?|seems?|is)\s+"
     r"(?:effortless|easy|simple|perfect)\b"
@@ -181,6 +220,9 @@ def first_frame_ok(text: str) -> tuple[bool, str]:
         return False, "series numbering does not make a useful opening"
     if BANNED.search(t):
         return False, "generic teaser or engagement bait"
+    if is_finished_advice(t):
+        return False, ("a finished instruction - it can be acted on without "
+                       "watching, so there is nothing to stay for")
     if _ABSTRACT_OPENER.search(t):
         return False, "too abstract to tell a new viewer what they will get"
     if len(t) > MAX_HOOK_CHARS:

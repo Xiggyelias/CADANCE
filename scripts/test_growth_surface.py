@@ -848,6 +848,50 @@ check("a real external checkout link is not touched",
 
 
 
+section("What earns the first three seconds")
+
+from cadence.content import hooks as _hk                   # noqa: E402
+
+# Every one of these is a real hook this system generated and then threw
+# away, because the ban list had grown to hold our own templates.
+_withholding = [
+    "Everything in this routine works. One thing cancels it out.",
+    "Every week you keep this up costs you another restart on Monday.",
+    "Get this wrong for a month and you start from zero.",
+    "The price of getting this wrong: the evening you wanted.",
+]
+check("an open loop is not bait and is allowed to open a Reel",
+      all(_hk.first_frame_ok(t)[0] for t in _withholding),
+      "repetition is caught by the fingerprint; the device is not the fault")
+
+# And these are real hooks it kept.
+check("a finished instruction is refused, however sound the advice",
+      not _hk.first_frame_ok(
+          "Eat slowly and chew your food thoroughly to aid digestion.")[0])
+check("so is a tip dressed as an opening",
+      not _hk.first_frame_ok(
+          "Limit your daily task list to three essential priorities.")[0])
+
+check("bait that names nothing is still refused",
+      not _hk.first_frame_ok("You won't believe what happens next here")[0])
+
+check("an imperative that withholds is allowed through",
+      _hk.first_frame_ok("Stop doing this one thing at 3pm")[0]
+      and _hk.withholds("Stop doing this one thing at 3pm"),
+      "the verb is not the problem; handing over the whole tip is")
+
+check("a raw article headline is too long for frame one",
+      not _hk.first_frame_ok(
+          "Back Acne: Why Pimples Pop Up and How to Prevent and Get Rid of Them")[0])
+check("a two-word fragment says nothing to a new viewer",
+      not _hk.first_frame_ok("The marathon myth")[0])
+
+check("is_finished_advice reads the line, not the first word",
+      _hk.is_finished_advice("Add more fibre to your breakfast.")
+      and not _hk.is_finished_advice("Add more fibre, but not like this."))
+
+
+
 section("Importing by hand")
 
 import pathlib as _pl                                      # noqa: E402
