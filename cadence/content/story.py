@@ -319,6 +319,7 @@ def craft_reel_story(
 
     # Always emit a cohesive 4-beat arc (cover + 2 distinct body beats + CTA takeaway)
     # matching HyperFrames Scenes 0-3 without repeating Beat 2 verbatim on the Book scene.
+    three_beat = False
     if len(story_atoms) >= 3:
         b1_atom, b2_atom, b3_atom = story_atoms[0], story_atoms[1], story_atoms[2]
     else:
@@ -328,13 +329,23 @@ def craft_reel_story(
                 and len(b2_sents[1].split()) >= 5):
             b2_atom = {**b2_atom, "text": b2_sents[0].strip()}
             b3_text_fallback = b2_sents[1].strip()
+            b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
         else:
-            # A generic topic-level line is not a source-backed takeaway and
-            # can make a thin article sound like it promised a result it never
-            # explained. Skip this candidate; the planner will try another
-            # article with enough distinct material for a complete Reel.
-            return []
-        b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
+            # Nothing to split, so there is no honest third beat here: padding
+            # one out of a topic-level line would make a thin article sound
+            # like it promised a result it never explained.
+            #
+            # That is not a reason to throw the article away, which is what
+            # this used to do. An `identity` or `myth` cover is the source
+            # sentence itself - `build` returns the fact verbatim on purpose,
+            # to avoid an "if this is you" preamble - so a three-atom article
+            # spends one atom on the cover and has two left, and every one of
+            # them was being discarded for want of a fourth. Three scenes is a
+            # whole Reel: the catch, the fix, the takeaway. It is also easier
+            # to hold than four, because there is less to read in the same
+            # fifteen seconds. Emit it and let the second beat close the loop.
+            three_beat = True
+            b3_atom = b2_atom
 
     payoff_atom = b3_atom
 
@@ -482,4 +493,11 @@ def craft_reel_story(
             "keyword": keyword,
         },
     ]
+    if three_beat:
+        # Beat two and the takeaway are the same atom here, and a scene that
+        # repeats the one before it is read as padding. Drop the duplicate and
+        # let the takeaway land second.
+        slides = [s for s in slides
+                  if not (s.get("type") == "body" and s.get("index") == 2)]
+        slides[-1]["index"] = 2
     return slides

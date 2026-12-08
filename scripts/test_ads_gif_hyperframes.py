@@ -366,7 +366,13 @@ def main() -> int:
                 (a_id, aid, kind, tx, f"Practical shift {i+1}", top, 0.85, fp_atom, t),
             )
 
-    r_plan = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 6, "format": "reel", "days": 1})
+    # Six Reels into a single day cannot be planned, and should not be: the
+    # planner rails an explicit reel batch at four a day, and the account runs a
+    # six-post *weekly* cadence. Asking for six in one day made this assert
+    # against the cadence rather than against what it is here to prove - that a
+    # batch comes back as distinct Reels and not the same one six times. Give
+    # the batch two days and it tests the dedupe, not the rail.
+    r_plan = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 6, "format": "reel", "days": 2})
     pdata = r_plan.json()
     created_ids = pdata.get("post_ids") or []
     check("high-volume Reel batch creates multiple unique Reels",
