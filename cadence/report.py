@@ -85,7 +85,8 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
                   COALESCE(SUM(m.comments), 0) comments,
                   COALESCE(SUM(m.saves), 0) saves,
                   COALESCE(SUM(m.shares), 0) shares,
-                  COALESCE(SUM(m.plays), 0) plays,
+                  COALESCE(SUM(CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END), 0) plays,
+                  COUNT(CASE WHEN p.format='reel' AND m.views_available=1 THEN 1 END) measured_reels,
                   COALESCE(SUM(m.replays), 0) replays,
                   COALESCE(AVG(NULLIF(m.watch_s, 0)), 0) avg_watch_s
              FROM posts p
@@ -149,7 +150,7 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
 
     pitch_lines = [
         f"Cadence Autonomous Instagram & Funnel Results — @{acct_d['handle']}",
-        f"Engineered for {acct_d.get('display_name') or acct_d['handle']} ({acct_d.get('posts_per_day', 15.0):.1f} posts/day · blog-to-Reels + Carousel + Comment-to-DM funnel).",
+        f"Engineered for {acct_d.get('display_name') or acct_d['handle']} ({acct_d.get('posts_per_day', 6.0):.1f} posts/day · blog-to-Reels + Carousel + Comment-to-DM funnel).",
         "",
         f"• Content Library: {lib.get('articles', 0)} blog articles atomised into {lib.get('atoms_total', 0)} reusable hooks, tips & myth breakdowns ({lib.get('atoms_unused', 0)} untouched).",
         f"• Production Output: {fmt_counts.get('reel', 0)} Reels ({unique_reels} unique story fingerprints tracked), {fmt_counts.get('carousel', 0)} Carousels, {status_counts.get('planned', 0) + status_counts.get('awaiting_approval', 0) + status_counts.get('approved', 0)} queued/ready.",
@@ -164,7 +165,7 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
             "id": acct_d["id"],
             "handle": acct_d["handle"],
             "display_name": acct_d.get("display_name") or acct_d["handle"],
-        "posts_per_day": acct_d.get("posts_per_day", 15.0),
+        "posts_per_day": acct_d.get("posts_per_day", 6.0),
             "products_count": len(products),
         },
         "share_url": share_url,
@@ -190,6 +191,8 @@ def build_pitch_report(account_id: int, days: int = 30) -> dict[str, Any]:
             "saves": int(perf_d.get("saves") or 0),
             "shares": int(perf_d.get("shares") or 0),
             "likes": int(perf_d.get("likes") or 0),
+            "plays": int(perf_d.get("plays") or 0),
+            "measured_reels": int(perf_d.get("measured_reels") or 0),
             "replays": int(perf_d.get("replays") or 0),
             "avg_watch_s": round(float(perf_d.get("avg_watch_s") or 0.0), 1),
         },

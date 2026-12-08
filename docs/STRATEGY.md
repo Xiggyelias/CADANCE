@@ -2,9 +2,9 @@
 
 For `@healt_h1000` / the "Health tips 1000" Page. Written 2026-12-04.
 
-The target is **1,000 views a Reel**, which this account has hit before. That
-history matters more than any tactic below: an account that has done it is not
-being asked to do something new, it is being asked to do it again.
+The first milestone is **1,000 verified views across Reels**, then repeat and
+grow it. That is a measured target, not a promise: distribution and audience
+response are outside the scheduler's control.
 
 ---
 
@@ -47,32 +47,32 @@ behave the same way. Reported differences worth planning around:
 Treat per-platform numbers as unverified vendor claims; the structural points
 (different surfaces, different caption register) are consistent across sources.
 
-**The practical consequence:** the same Reel genuinely performs differently on
-each platform. A Reel that flops on Instagram can take off on Facebook. Judge
-them separately or you will kill good creative on one platform's evidence.
+**The practical consequence:** the same Reel can perform differently on each
+platform. Judge them separately; do not discard creative based on one
+platform's evidence alone.
 
 ---
 
 ## 2. The crossposting decision, and its cost
 
-Facebook currently receives each Reel through **Meta's own IG→FB mirror**. It
-is free, simultaneous, and needs no code. Cadence does not post to Facebook and
-has never asked for `pages_manage_posts`.
+Cadence can now publish each new Instagram Reel to a linked Facebook Page in a
+separate worker. It uses the Page Video Reels API, records queued/published/
+blocked/uncertain states, and does not delay a confirmed Instagram post. It
+needs a linked Page and the `pages_manage_posts` permission. The dashboard's
+Settings page shows the switch and delivery status.
 
-What the mirror costs you:
+Limits to account for:
 
 - **One caption for two audiences.** Facebook gets Instagram's hashtag-led
   caption, which is the wrong register for a comment-driven feed.
-- **No separate measurement.** Cadence's `metrics` table records Instagram
-  insights only. Facebook performance is invisible to the learner, so the bandit
-  is optimising for one platform while publishing to two.
+- **Separate measurement is still a gap.** Cadence records Facebook delivery
+  status, but its learner still measures Instagram insights only. Do not infer
+  Facebook performance from Instagram results.
 - **It may not land in Reels.** A natively crossposted Reel does not always
   reach Facebook's dedicated Reels surface.
 
-That trade is correct while Facebook is 4 followers. It stops being correct the
-moment Facebook reach becomes worth measuring — at which point the native path
-(reconnect with `pages_manage_posts`, publish and measure per platform) earns
-its complexity.
+Treat cross-posting as distribution, not proof that Facebook reach is growing.
+Read each platform's results separately.
 
 **Before leaning on Facebook:** that Page's bio still reads "ultimate movie
 channel for film lovers everywhere!". Every mirrored Reel sends people there.

@@ -140,8 +140,8 @@ renders and queues, nothing reaches Instagram.
 
 1. **`python run.py doctor`** — checks ffmpeg, fonts, memory, config.
 2. **Seed the blog** (above). Watch the library fill.
-3. **Dashboard → Home → Prepare 15 Reels.** Check the first renders and make
-   sure the sources and visual style fit the account.
+3. **Dashboard → Home → Write up to 4 Reels.** Cadence queues one companion
+   Story after a Reel publishes and tests a Carousel on Wednesday and Friday.
 4. **Connect Instagram** — Settings → Connection. See
    [docs/SETUP_GRAPH_API.md](docs/SETUP_GRAPH_API.md). You need a Business or
    Creator account linked to a Facebook Page.
@@ -152,10 +152,11 @@ renders and queues, nothing reaches Instagram.
 7. Preview the first batch and confirm the source material and visual style.
    Resolve the dashboard's live blockers, switch off dry run, then enable
    automatic publishing. Flagged health or outcome claims stay in review.
-   New accounts target 15 posts a day, with a hard limit of 15 per account.
-   Cadence spaces the posts and does not send the batch as a burst. Existing
-   account targets are retained until you prepare the 15-Reel batch or adjust
-   the target in Settings.
+   The default pace is 6 posts a day, with a hard limit of 6 per account.
+   Cadence spaces the posts and does not send the batch as a burst. Reels are
+   capped at 4 per day, companion Stories at 1 per day, and Carousels are
+   reserved for Wednesday and Friday. The rolling queue is limited to three
+   days so repeated planning cannot create a months-long backlog.
 
 See [AUTONOMY.md](docs/AUTONOMY.md) for the live gates, safety holds and owner
 actions when external services or credentials need attention.

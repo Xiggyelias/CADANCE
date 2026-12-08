@@ -18,26 +18,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# How much this account is allowed to post, and how much it *should*.
-#
-# These are two different numbers and the old code used one for both, which is
-# how a 38-follower account ended up with a default target of fifteen Reels a
-# day. The platform would have allowed it — Meta's publishing cap is 50-100 per
-# rolling 24 h — but nothing in the evidence supports it:
-#
-#   * Buffer's 2.1 M-post study measures reach by *weekly* frequency and stops
-#     improving at its top bucket, 10+ posts a week — about 1.5 a day.
-#   * Dash Hudson's brand panel shows reach *per post* falling as daily volume
-#     rises: ~3% below average at two a day, ~13% at four.
-#   * Social Media Today finds per-post engagement declining with frequency and
-#     flattening out at roughly 1.5 a day.
-#
-# So: 2 a day is the default, because that is where the measured curve sits for
-# an account this size, and 6 is the ceiling, because no study shows a gain
-# past four and the ceiling should leave room for a launch week without
-# inviting a spam flag. Raise MAX_POSTS_PER_DAY only with numbers in hand.
+# The owner chose a six-publish daily ceiling to leave room for four Reels,
+# one Story and (on Wednesday/Friday) one Carousel without burst posting.
+# Organic reach is never guaranteed; rolling API and burst guards remain
+# separate safeguards.
 MAX_POSTS_PER_DAY = 6
-DEFAULT_POSTS_PER_DAY = 2.0
+DEFAULT_POSTS_PER_DAY = 6.0
 
 
 class Settings(BaseSettings):

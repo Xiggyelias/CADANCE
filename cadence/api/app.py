@@ -490,13 +490,20 @@ def api_overview(_: bool = Auth) -> Any:
         ig_sync = _pipe.reconcile_instagram_state(dict(a), force=False, max_age_s=60)
         published_today = q1(
             """SELECT COUNT(*) n FROM posts
-                WHERE account_id=? AND status='published' AND format!='story' AND published_at>=?""",
+                WHERE account_id=? AND status='published' AND published_at>=?""",
+            (aid, local_day_start),
+        )
+        stories_today = q1(
+            """SELECT COUNT(*) n FROM posts
+                WHERE account_id=? AND status='published' AND format='story' AND published_at>=?""",
             (aid, local_day_start),
         )
         db_today_n = int(published_today["n"]) if published_today else 0
-        effective_today = max(db_today_n, int(ig_sync.get("ig_today_feed") or 0))
+        stories_today_n = int(stories_today["n"]) if stories_today else 0
+        effective_today = max(db_today_n, int(ig_sync.get("ig_today_feed") or 0) + stories_today_n)
         reel_plays = q1(
-            """SELECT COALESCE(SUM((SELECT m.plays FROM metrics m
+            """SELECT COALESCE(SUM((SELECT CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END
+                                     FROM metrics m
                                      WHERE m.post_id=p.id
                                      ORDER BY m.captured_at DESC, m.id DESC LIMIT 1)),0) n
                  FROM posts p
@@ -505,11 +512,23 @@ def api_overview(_: bool = Auth) -> Any:
         )
         metrics_state = q1(
             """SELECT MAX(m.captured_at) updated_at, COUNT(DISTINCT p.id) measured_posts,
-                      COUNT(DISTINCT CASE WHEN p.format='reel' THEN p.id END) measured_reels
+                      COUNT(DISTINCT CASE WHEN p.format='reel' AND m.views_available=1
+                                          THEN p.id END) measured_reels
                  FROM posts p JOIN metrics m ON m.id=(
                       SELECT id FROM metrics WHERE post_id=p.id
                        ORDER BY captured_at DESC, id DESC LIMIT 1)
                 WHERE p.account_id=? AND p.status='published'""",
+            (aid,),
+        )
+        stories_queued = q1(
+            """SELECT COUNT(*) n FROM posts WHERE account_id=? AND format='story'
+                 AND status IN ('planned','rendering','ready','awaiting_approval',
+                                'approved','publishing')""",
+            (aid,),
+        )
+        facebook_state = q(
+            """SELECT status,COUNT(*) n FROM facebook_crossposts
+                 WHERE account_id=? GROUP BY status""",
             (aid,),
         )
         rendered_ready = q1(
@@ -533,6 +552,10 @@ def api_overview(_: bool = Auth) -> Any:
             "token_never_expires": expires == -1,
             **{k: a[k] for k in ("id", "handle", "display_name", "adapter",
                                  "status", "autopilot", "timezone", "posts_per_day")},
+            "facebook_crosspost": bool(a.get("facebook_crosspost", 1)),
+            "facebook_page_linked": bool(a.get("fb_page_id")),
+            "facebook_crosspost_counts": {str(r["status"]): int(r["n"]) for r in facebook_state},
+            "stories_queued": int(stories_queued["n"] or 0) if stories_queued else 0,
             "followers": followers,
             "posts_per_day": min(MAX_POSTS_PER_DAY, max(0.25, float(a.get("posts_per_day") or DEFAULT_POSTS_PER_DAY))),
             "followers_delta_7d": followers - int(prev["followers"]) if prev else None,
@@ -672,7 +695,8 @@ def api_create_account(payload: dict = Body(...), _: bool = Auth) -> Any:
 @app.patch("/api/accounts/{account_id}")
 def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
     allowed = {"display_name", "status", "timezone",
-               "posts_per_day", "adapter", "use_trending_audio", "trial_rate"}
+               "posts_per_day", "adapter", "use_trending_audio", "trial_rate",
+               "facebook_crosspost"}
     existing = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
     if not existing:
         raise HTTPException(404, "no such account")
@@ -693,7 +717,7 @@ def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Aut
     for key, value in payload.items():
         if key in allowed:
             sets.append(f"{key}=?")
-            if key == "use_trending_audio":
+            if key in ("use_trending_audio", "facebook_crosspost"):
                 params.append(int(bool(value)))
             elif key == "trial_rate":
                 params.append(max(0.0, min(1.0, float(value))))
@@ -704,6 +728,13 @@ def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Aut
     if sets:
         params.append(account_id)
         ex(f"UPDATE accounts SET {','.join(sets)} WHERE id=?", params)
+
+    if "facebook_crosspost" in payload:
+        from .. import facebook
+        if bool(payload["facebook_crosspost"]):
+            facebook.requeue_blocked(account_id)
+        else:
+            facebook.pause_pending(account_id)
 
     if "brand" in payload and isinstance(payload["brand"], dict):
         current = q1("SELECT brand_json FROM accounts WHERE id=?", (account_id,))
@@ -806,6 +837,9 @@ def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> A
         (account_id, now(), stats.followers, stats.following,
          stats.media_count, stats.reach_28d),
     )
+    if adapter_name == "graph":
+        from .. import facebook
+        facebook.requeue_blocked(account_id)
     from .. import mongo_sync
 
     mongo_sync.push_async("connect")
@@ -870,6 +904,8 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
         (account_id, now(), stats.followers, stats.following,
          stats.media_count, stats.reach_28d),
     )
+    from .. import facebook
+    facebook.requeue_blocked(account_id)
     from .. import mongo_sync
 
     mongo_sync.push_async("connect_token")
@@ -883,6 +919,10 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
         "expires_at": found.expires_at,
         "audio_ok": found.audio_ok,
         "audio_note": found.audio_note,
+        "facebook_crosspost_ready": bool(
+            chosen.page_id and "pages_manage_posts" not in found.missing_optional
+        ),
+        "missing_optional": found.missing_optional,
         "other_accounts": [c.username for c in found.candidates[1:]],
         "conversion_webhook": f"{settings().public_url.rstrip('/')}/c/"
                               f"{flinks.conversion_token(account_id)}",
@@ -992,6 +1032,13 @@ def api_posts(account_id: int, status: str = "", limit: int = 60, _: bool = Auth
             (post["id"],),
         )
         post["metrics"] = row_to_dict(metric)
+        crosspost = q1(
+            "SELECT status,error,facebook_post_id FROM facebook_crossposts WHERE post_id=?",
+            (post["id"],),
+        )
+        post["facebook_crosspost_status"] = str(crosspost["status"]) if crosspost else ""
+        post["facebook_crosspost_error"] = str(crosspost["error"] or "") if crosspost else ""
+        post["facebook_post_id"] = str(crosspost["facebook_post_id"] or "") if crosspost else ""
         rev = q1("SELECT COALESCE(SUM(value),0) v FROM conversions WHERE post_id=?",
                  (post["id"],))
         post["revenue"] = round(float(rev["v"]) if rev else 0.0, 2)
@@ -1491,7 +1538,8 @@ def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
                     AVG(m.skip_rate) avg_skip_rate,
                     COUNT(m.skip_rate) skip_samples,
                     SUM(m.reach) reach,
-                    SUM(m.plays) plays,
+                    SUM(CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END) plays,
+                    COUNT(CASE WHEN p.format='reel' AND m.views_available=1 THEN 1 END) measured_reels,
                     MAX(m.captured_at) metrics_updated_at
                FROM posts p LEFT JOIN latest m ON m.post_id=p.id
               WHERE p.account_id=? AND p.status='published' AND p.published_at > ?
@@ -1507,7 +1555,8 @@ def api_analytics(account_id: int, days: int = 30, _: bool = Auth) -> Any:
              SELECT COUNT(DISTINCT p.id) published_posts,
                     COUNT(m.id) measured_posts,
                     COALESCE(SUM(m.reach),0) reach,
-                    COALESCE(SUM(m.plays),0) plays,
+                    COALESCE(SUM(CASE WHEN m.views_available=1 THEN m.plays ELSE 0 END),0) plays,
+                    COUNT(CASE WHEN p.format='reel' AND m.views_available=1 THEN 1 END) measured_reels,
                     COALESCE(SUM(m.likes),0) likes,
                     COALESCE(SUM(m.comments),0) comments,
                     COALESCE(SUM(m.saves),0) saves,

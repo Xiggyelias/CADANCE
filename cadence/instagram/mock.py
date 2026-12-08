@@ -81,6 +81,7 @@ class MockAdapter(Adapter):
             saves=int(reach * random.uniform(0.004, 0.035)),
             shares=int(reach * random.uniform(0.002, 0.028)),
             plays=plays,
+            views_available=True,
             watch_s=random.uniform(2.5, 14.0),
             follows=random.randint(0, 19),
             profile_taps=random.randint(0, 60),

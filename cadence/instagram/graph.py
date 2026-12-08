@@ -381,8 +381,10 @@ class GraphAdapter(Adapter):
                 points = data.get("data") or []
                 if not points:
                     continue
-                vals = points[0].get("values") or [{}]
-                raw = float(vals[0].get("value", 0) or 0)
+                vals = points[0].get("values") or []
+                if not vals or "value" not in vals[0]:
+                    continue
+                raw = float(vals[0].get("value") or 0)
                 # avg_watch_time comes back in milliseconds.
                 if attr == "watch_s":
                     out.watch_s = raw / 1000.0
@@ -390,6 +392,7 @@ class GraphAdapter(Adapter):
                     out.skip_rate = min(1.0, max(0.0, raw / 100.0 if raw > 1 else raw))
                 else:
                     out.plays = int(raw)
+                    out.views_available = True
             except PublishError:
                 continue
 

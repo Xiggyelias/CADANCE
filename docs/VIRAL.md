@@ -47,12 +47,15 @@ check, relatable moment, payoff-last and clear-takeaway approaches. The
 chance to earn saves and shares. Cadence tracks reach and response signals and
 shifts later choices toward treatments that performed better for this account.
 
-The 15-Reel action sets the selected account target to 15/day, prepares distinct
-posts from available source material, and starts rendering in the background.
-Live autopilot publishes eligible posts into spaced time slots. It does not
-send fifteen posts at once. If the library cannot support fifteen distinct,
-quality-checked ideas, the batch reports the shortfall instead of padding it
-with duplicates.
+The Reels action prepares up to four distinct posts for the day without
+changing the account's pace. Live autopilot publishes eligible posts into
+spaced time slots. One companion Story follows a successful Reel when Story
+publishing is available; one Carousel is scheduled on Wednesday and Friday.
+The six-post daily ceiling and three-day queue buffer prevent batches from
+turning into bursts or a long stale backlog. If the library cannot support
+distinct, quality-checked ideas, the batch reports the shortfall instead of
+padding it with duplicates. These tests improve learning; they cannot
+guarantee a view count or viral reach.
 
 ## Read the results honestly
 

@@ -19,6 +19,7 @@ import pathlib
 import threading
 import time
 import traceback
+import datetime as dt
 from typing import Any
 
 from . import flags, mongo_sync
@@ -997,6 +998,68 @@ def job_render(limit: int = 4) -> dict[str, Any]:
     return {"rendered": count, "deferred": False}
 
 
+def _defer_publish_post(post_id: int, account: dict[str, Any], reason: str,
+                       *, min_delay_s: int = 0) -> int | None:
+    """Move a temporarily blocked post out of the due queue so it is not retried every tick."""
+    account_id = int(account["id"])
+    post = q1(
+        "SELECT status,scheduled_at,review_note FROM posts WHERE id=? AND account_id=?",
+        (post_id, account_id),
+    )
+    if not post or post["status"] not in ("approved", "ready", "awaiting_approval"):
+        return None
+    if str(post["review_note"] or ""):
+        return None
+
+    latest = q1(
+        """SELECT MAX(scheduled_at) last_slot FROM posts
+            WHERE account_id=? AND id!=? AND status NOT IN ('failed','skipped')
+              AND scheduled_at>?""",
+        (account_id, post_id, now()),
+    )
+    last_slot = int(latest["last_slot"] or 0) if latest else 0
+    horizon_days = max(30, (max(0, last_slot - now()) // 86400) + 14)
+    horizon_days = min(365, int(horizon_days))
+    rate = float(account.get("posts_per_day") or 6.0)
+    from .content.strategy import next_slots
+
+    earliest_retry = now() + max(0, int(min_delay_s))
+    slots = next_slots(
+        account_id, days=horizon_days, per_day=rate, ignore_post_ids={post_id},
+    )
+    slots = [slot for slot in slots if slot >= earliest_retry]
+    if slots:
+        scheduled_at = int(slots[0])
+    else:
+        # No safe slot was found in the horizon. A 24-hour backoff prevents a
+        # two-minute retry loop; the next watchdog/planner pass can find a slot.
+        scheduled_at = now() + 86400
+
+    with tx() as conn:
+        changed = conn.execute(
+            """UPDATE posts SET status='approved', scheduled_at=?
+                 WHERE id=? AND account_id=?
+                   AND status IN ('approved','ready','awaiting_approval')
+                   AND COALESCE(review_note,'')='' AND scheduled_at<=?""",
+            (scheduled_at, post_id, account_id, now()),
+        ).rowcount
+    if changed != 1:
+        return None
+
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(str(account.get("timezone") or "UTC"))
+    except Exception:
+        tz = dt.timezone.utc
+    local_slot = dt.datetime.fromtimestamp(scheduled_at, tz=tz).strftime("%Y-%m-%d %H:%M %Z")
+    log_event(
+        f"post {post_id} deferred to {local_slot}: {reason}",
+        level="warn", scope="pipeline", account_id=account_id, post_id=post_id,
+    )
+    _sync_mongo("defer_publish")
+    return scheduled_at
+
+
 # ── stage: publish ──────────────────────────────────────────────────────────
 def publish_post(post_id: int) -> bool:
     post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
@@ -1102,13 +1165,19 @@ def publish_post(post_id: int) -> bool:
         elif expires != -1 and expires <= now() + 7 * 86400:
             gaps.append(f"@{handle} token expires within seven days; reconnect the account.")
         if gaps:
-            log_event(f"publish held for post {post_id}: {' '.join(gaps)}",
-                      level="warn", scope="pipeline", account_id=account_id)
+            reason = "publishing setup needs attention: " + " ".join(gaps)
+            if not _defer_publish_post(post_id, account, reason, min_delay_s=86400):
+                log_event(f"publish held for post {post_id}: {' '.join(gaps)}",
+                          level="warn", scope="pipeline", account_id=account_id, post_id=post_id)
             return False
 
     ok, reason = check(account_id, "publish")
     if not ok:
-        log_event(f"publish held for post {post_id}: {reason}", scope="pipeline")
+        if not reason.startswith("system paused"):
+            _defer_publish_post(post_id, account, reason)
+        else:
+            log_event(f"publish held for post {post_id}: {reason}", scope="pipeline",
+                      account_id=account_id, post_id=post_id)
         return False
 
     with tx() as conn:
@@ -1211,6 +1280,14 @@ def publish_post(post_id: int) -> bool:
     _sync_mongo("publish", wait=True)
     log_event(f"published post {post_id} → {result.permalink or result.media_id}",
               scope="pipeline", account_id=account_id)
+    if post["format"] == "reel":
+        try:
+            from . import facebook
+            facebook.queue_for_post(dict(post), account)
+        except Exception as exc:
+            # A Page copy is separate from the confirmed Instagram publish.
+            log_event(f"Facebook cross-post could not be queued: {type(exc).__name__}",
+                      level="warn", scope="facebook", account_id=account_id, post_id=post_id)
     if post["format"] == "reel" and (bool(account["autopilot"]) or flags.autopilot()):
         _queue_reel_story_teaser(dict(account), dict(post))
     return True
@@ -1234,7 +1311,7 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
                  AND (published_at > ? OR scheduled_at BETWEEN ? AND ?)""",
             (account_id, now() - 86400, now(), now() + 86400),
         )
-        if int(pace["n"] or 0) >= 3:
+        if int(pace["n"] or 0) >= 1:
             return
         recent = q1(
             """SELECT 1 FROM posts
@@ -1310,6 +1387,8 @@ def _queue_reel_story_teaser(account: dict[str, Any], reel_post: dict[str, Any])
 
 
 def job_publish(limit: int = 2) -> dict[str, Any]:
+    if flags.paused():
+        return {"published": 0, "paused": True}
     rows = q(
         """SELECT id FROM posts
             WHERE status='approved' AND scheduled_at <= ?
@@ -1319,6 +1398,13 @@ def job_publish(limit: int = 2) -> dict[str, Any]:
     )
     published = sum(1 for r in rows if publish_post(int(r["id"])))
     return {"published": published}
+
+
+def job_facebook_crosspost(limit: int = 1) -> dict[str, int]:
+    """Publish eligible Reels to linked Facebook Pages in a separate worker."""
+    from . import facebook
+
+    return facebook.process_due(limit=limit)
 
 
 def job_token_health(limit: int = 10) -> dict[str, int]:
@@ -1405,7 +1491,7 @@ def job_watchdog() -> dict[str, Any]:
 
     for account in active_accounts():
         account_id = int(account["id"])
-        rate = float(account["posts_per_day"] or 15.0)
+        rate = float(account["posts_per_day"] or 6.0)
 
         # Auto-heal legacy or over-flagged awaiting_approval / review_note posts on autopilot
         if bool(account.get("autopilot")) or flags.autopilot():
@@ -1528,10 +1614,12 @@ def job_measure(limit: int = 25) -> dict[str, Any]:
                 continue
             ex(
                 """INSERT INTO metrics(post_id,captured_at,reach,impressions,likes,
-                       comments,saves,shares,plays,watch_s,follows,profile_taps,replays,skip_rate)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       comments,saves,shares,plays,views_available,watch_s,follows,
+                       profile_taps,replays,skip_rate)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (row["id"], now(), ins.reach, ins.impressions, ins.likes,
-                 ins.comments, ins.saves, ins.shares, ins.plays, ins.watch_s,
+                 ins.comments, ins.saves, ins.shares, ins.plays,
+                 int(ins.views_available), ins.watch_s,
                  ins.follows, ins.profile_taps, ins.replays, ins.skip_rate),
             )
             captured += 1

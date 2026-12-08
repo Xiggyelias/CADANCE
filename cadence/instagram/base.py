@@ -98,6 +98,7 @@ class Insights:
     saves: int = 0
     shares: int = 0
     plays: int = 0
+    views_available: bool = False
     watch_s: float = 0.0
     skip_rate: float | None = None
     follows: int = 0

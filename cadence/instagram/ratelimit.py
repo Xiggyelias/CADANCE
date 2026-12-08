@@ -10,11 +10,11 @@ Two separate jobs here, often conflated:
 
 2. *Pacing* — what keeps an account healthy and the audience warm. This is
    the number that matters, and it is far below the platform cap. The daily
-   target is capped at MAX_POSTS_PER_DAY (6) and split across active hours
-   with jitter, spacing and rolling burst checks; a batch is never published
-   all at once. The ceiling is 6 rather than the old 15 because no published
-   measurement shows a gain past about four a day, and reach *per post* is
-   already falling by then — see the note on the constants in config.py.
+    target is capped at MAX_POSTS_PER_DAY (6) and split across active hours
+    with jitter, spacing and rolling burst checks; a batch is never published
+    all at once. Six a day is the owner's chosen operating ceiling, not a
+    promise of reach; the per-account pace verdict continues to show the
+    account-size recommendation.
 
 Both are enforced against the `actions` ledger, so a restart never loses count.
 """
@@ -49,8 +49,8 @@ BURST_LIMITS: dict[str, tuple[int, int]] = {
 
 # Minimum human gap between two actions of the same kind, in seconds.
 MIN_GAP: dict[str, int] = {
-    # 75 minutes. Six posts across a 14-hour active window want ~160 minutes
-    # between them anyway, so this only binds when something tries to catch up.
+    # 75 minutes leaves wide spacing under a six-post daily plan.
+    # The 3-per-3h burst guard still blocks catch-up storms.
     "publish": 75 * 60,
     "dm": 30,
     "comment_reply": 45,
@@ -79,7 +79,8 @@ def recommended_posts_per_day(followers: int) -> float:
         a day and 13% below at four.
       * Social Media Today finds the per-post decline flattening near 1.5/day.
 
-    So a small account sits at 2. Larger accounts get a little more room
+    The six-post operating ceiling is separate from the evidence-based
+    recommendation. A small account sits at 2. Larger accounts get a little more room
     because their audience is bigger and more segmented, and because the
     supply of worthwhile things to say scales with the audience — but never
     past 4, which is where every source that measures daily volume is already
@@ -87,7 +88,7 @@ def recommended_posts_per_day(followers: int) -> float:
     """
     f = max(0, int(followers or 0))
     if f < 1_000:
-        return DEFAULT_POSTS_PER_DAY      # 2.0
+        return 2.0
     if f < 10_000:
         return 3.0
     return 4.0

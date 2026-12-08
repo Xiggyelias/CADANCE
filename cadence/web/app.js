@@ -600,9 +600,7 @@ function attentionChartCard(st, compact = true) {
   </div>`;
 }
 
-// The pace ceiling and the sensible default both live in config.py and ride
-// along on /api/system. Hard-coding them here is how the old build ended up
-// offering a 15-a-day slider after the backend had stopped allowing it.
+// These values come from /api/system; fallbacks mirror the backend defaults.
 /* "New on the blog", shown wherever the owner is looking.
    Two separate facts live here and both matter: what the blog published, and
    where the one link they pasted into Instagram is currently pointing. A card
@@ -656,7 +654,7 @@ function maxPPD() {
   return Math.max(1, Number(S.system?.max_posts_per_day) || 6);
 }
 function defaultPPD() {
-  return Math.max(0.25, Number(S.system?.default_posts_per_day) || 2);
+  return Math.max(0.25, Number(S.system?.default_posts_per_day) || 6);
 }
 
 function shieldCard(st, detailed = false) {
@@ -845,10 +843,24 @@ V.overview = () => {
   const sys = systemState(o);
   const counts = st?.pipeline?.counts || {};
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
+  const reelTarget = Math.min(4, perDay);
   const today = Math.max(0, Number(a.published_today) || 0);
   const readyNow = (counts.ready || 0) + (counts.approved || 0);
   const review = counts.awaiting_approval || 0;
   const queued = (counts.planned || 0) + (counts.rendering || 0) + readyNow + review;
+  const fbCounts = a.facebook_crosspost_counts || {};
+  const fbNeedsAttention = (fbCounts.blocked || 0) + (fbCounts.failed || 0) + (fbCounts.uncertain || 0);
+  const fbPending = (fbCounts.queued || 0) + (fbCounts.retry || 0) + (fbCounts.publishing || 0);
+  const fbTracked = Object.values(fbCounts).reduce((sum, count) => sum + (Number(count) || 0), 0);
+  const facebookLine = !a.facebook_crosspost
+    ? 'Facebook cross-posting is off'
+    : !a.facebook_page_linked
+      ? 'Link a Facebook Page to cross-post Reels'
+      : fbNeedsAttention
+        ? `Facebook Page · ${fmt(fbCounts.published || 0)} published · ${fmt(fbPending)} pending · ${fmt(fbNeedsAttention)} need attention`
+        : fbTracked
+          ? `Facebook Page · ${fmt(fbCounts.published || 0)} published · ${fmt(fbPending)} pending`
+          : 'Facebook Page linked · new Reels cross-post after Instagram confirms them';
   const overdue = a.next_publish_at && a.next_publish_at <= Date.now() / 1000;
 
   let html = setupNotes(sys);
@@ -893,6 +905,7 @@ V.overview = () => {
         <div class="k" style="font:600 10.5px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--faint)">
           Published today · @${esc(a.handle)}</div>
         <div class="big">${fmt(done)}<span> / ${fmt(perDay)}</span></div>
+        <div class="hint" style="margin-top:4px">Daily mix · up to ${reelTarget} Reels + 1 Story · Carousel Wednesday and Friday</div>
       </div>
       <div style="text-align:right">
         ${moveChip(a.pace)}
@@ -914,6 +927,9 @@ V.overview = () => {
       nothing is lost.</p>` : ''}
   </div>`;
 
+  const goalBar = a.measured_reels
+    ? `<div class="hint" style="margin:4px 0">${fmt(a.reel_plays)} / 1,000 tracked Reel views</div><div class="bar-track" role="progressbar" aria-label="Progress to 1,000 tracked Reel views" aria-valuemin="0" aria-valuemax="1000" aria-valuenow="${Math.min(1000, Number(a.reel_plays) || 0)}"><div class="bar-fill" style="width:${Math.min(100, Math.round((Number(a.reel_plays) || 0) / 10))}%"></div></div>`
+    : '';
   html += `<div class="grid c4" style="margin-top:14px">
     ${statCard('28-day reach', a.profile_updated_at ? fmt(a.reach_28d) : '—',
       a.profile_updated_at ? `Instagram last answered ${when(a.profile_updated_at)}` : 'Waiting on insights',
@@ -923,7 +939,7 @@ V.overview = () => {
       '', '', a.movement?.followers)}
     ${statCard('Reel views', a.measured_reels ? fmt(a.reel_plays) : '—',
       a.measured_reels ? `across ${a.measured_reels} measured Reel${a.measured_reels === 1 ? '' : 's'}`
-                       : 'No Reel insights yet', 'accent', '', a.movement?.reel_plays)}
+                       : 'Waiting for Instagram insights · first milestone 1,000', 'accent', goalBar, a.movement?.reel_plays)}
     ${statCard('In the queue', fmt(queued),
       `${fmt(counts.planned || 0)} to write · ${fmt(counts.rendering || 0)} rendering · ${fmt(readyNow)} finished`)}
   </div>`;
@@ -983,14 +999,17 @@ V.overview = () => {
     ['Held for you', review],
     ['Published', counts.published || 0],
     ['Failed', counts.failed || 0],
+    ['Stories queued', a.stories_queued || 0],
   ];
   html += `<div class="section-hd"><h2>The pipeline</h2>
-    <span class="note">Every post this account has, by stage</span></div>
+      <span class="note">Posts and Stories, by stage</span></div>
   <div class="card pipeline-summary" aria-label="Post counts by stage">
     ${workflow.map(([label, count]) => `<div class="pipeline-count ${
       label === 'Failed' && count ? 'has-error' : count ? '' : 'is-zero'}">
       <span>${label}</span><b>${fmt(count)}</b></div>`).join('')}
   </div>`;
+  html += `<div class="card" style="margin-top:8px;display:flex;gap:18px;flex-wrap:wrap;align-items:center">
+    <b>Facebook Reels</b><span class="hint">${esc(facebookLine)}</span></div>`;
 
   html += `<div class="section-hd"><h2>Lately</h2>
     <button class="btn ghost sm" onclick="UI.go('settings')">Full log</button></div>
@@ -1052,6 +1071,7 @@ V.control = () => {
   const st = S.studio;
   const counts = st?.pipeline?.counts || {};
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
+  const reelTarget = Math.min(4, perDay);
   const pace = S.paceDraft === null ? perDay : S.paceDraft;
   const queued = (counts.planned || 0) + (counts.rendering || 0) + (counts.ready || 0)
     + (counts.approved || 0) + (counts.awaiting_approval || 0);
@@ -1143,26 +1163,26 @@ V.control = () => {
 
       <div class="ctl">
         <div class="ctl-copy">
-          <h4>Write a batch of Reels</h4>
-          <p>Picks unused points out of the library, writes ${perDay} distinct
+          <h4>Write today’s Reels</h4>
+          <p>Picks unused points out of the library, writes up to ${reelTarget} distinct
              Reels, schedules them into the best slots it knows and starts
              rendering. Duplicates are refused, so a batch can come back short
              if the library is thin.</p>
         </div>
         <div class="ctl-act">
-          <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>
-            ${queueFull ? 'Buffer is full' : `Write ${perDay} Reels`}</button>
+          <button class="btn primary" onclick="UI.planReels(${reelTarget})" ${queueFull ? 'disabled' : ''}>
+            ${queueFull ? 'Buffer is full' : `Write up to ${reelTarget} Reels`}</button>
         </div>
       </div>
 
       <div class="ctl">
         <div class="ctl-copy">
-          <h4>Write carousel tests</h4>
-          <p>Three carousels, each using a different hook approach, so the
-             model has something to compare Reels against.</p>
+          <h4>Prepare the next Carousel test</h4>
+          <p>One Carousel is scheduled on Wednesday and one on Friday. Each uses
+             a different hook so results can be compared with your Reels.</p>
         </div>
         <div class="ctl-act">
-          <button class="btn" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+          <button class="btn" onclick="UI.planBatch('carousel', 2)" ${queueFull ? 'disabled' : ''}>Prepare next Carousel</button>
         </div>
       </div>
 
@@ -1314,6 +1334,7 @@ V.queue = () => {
   const a = account();
   if (!a) return noAccount();
   const perDay = Math.max(1, Math.round(Number(a.posts_per_day) || defaultPPD()));
+  const reelTarget = Math.min(4, perDay);
   const queueCounts = S.studio?.pipeline?.counts || {};
   const queuePending = (queueCounts.planned || 0) + (queueCounts.rendering || 0)
     + (queueCounts.ready || 0) + (queueCounts.approved || 0)
@@ -1324,9 +1345,9 @@ V.queue = () => {
       <h3>Nothing in the queue</h3>
       <p>Cadence writes posts out of the points it has extracted from your blog.
          Ask for a batch and it will write, schedule and render them.</p>
-      <button class="btn primary" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${
-        queueFull ? 'Buffer full' : `Write ${perDay} Reels`}</button>
-      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+      <button class="btn primary" onclick="UI.planReels(${reelTarget})" ${queueFull ? 'disabled' : ''}>${
+        queueFull ? 'Buffer full' : `Write up to ${reelTarget} Reels`}</button>
+      <button class="btn" style="margin-left:6px" onclick="UI.planBatch('carousel', 2)" ${queueFull ? 'disabled' : ''}>Prepare next Carousel</button>
     </div>`;
   }
 
@@ -1344,9 +1365,9 @@ V.queue = () => {
       && !String(p.error || '').startsWith('PUBLISH_UNCERTAIN:')).length;
 
   let html = `<div style="display:flex;gap:9px;flex-wrap:wrap;margin-bottom:16px">
-    <button class="btn primary sm" onclick="UI.planReels(${perDay})" ${queueFull ? 'disabled' : ''}>${
-      queueFull ? `Buffer full (${fmt(queuePending)})` : `Write ${perDay} Reels`}</button>
-    <button class="btn sm" onclick="UI.planBatch('carousel', 3)">Write 3 carousels</button>
+    <button class="btn primary sm" onclick="UI.planReels(${reelTarget})" ${queueFull ? 'disabled' : ''}>${
+      queueFull ? `Buffer full (${fmt(queuePending)})` : `Write up to ${reelTarget} Reels`}</button>
+    <button class="btn sm" onclick="UI.planBatch('carousel', 2)" ${queueFull ? 'disabled' : ''}>Prepare next Carousel</button>
     <button class="btn ghost sm" onclick="UI.optimizeTimes()">Rebalance times</button>
     <button class="btn ghost sm" onclick="UI.go('control')">All controls</button>
   </div>`;
@@ -1386,6 +1407,20 @@ function postCard(p) {
   const [cls, statusLabel] = STATUS[p.status] || ['idle', p.status];
   const label = publishUncertain ? 'Check Instagram' : statusLabel;
   const m = p.metrics || {};
+  const fbState = String(p.facebook_crosspost_status || '');
+  const fbTags = {
+    queued: ['wait', 'Facebook queued'],
+    retry: ['wait', 'Facebook retrying'],
+    publishing: ['wait', 'Facebook sending'],
+    published: ['ok', 'Facebook live'],
+    paused: ['idle', 'Facebook paused'],
+    blocked: ['err', 'Facebook blocked'],
+    failed: ['err', 'Facebook failed'],
+    uncertain: ['err', 'Check Facebook'],
+  };
+  const fbTag = fbTags[fbState]
+    ? `<span class="tag ${fbTags[fbState][0]}" title="${esc(p.facebook_crosspost_error || '')}">${fbTags[fbState][1]}</span>`
+    : '';
   const open = S.expanded.has(p.id);
   const vidSrc = (p.media || []).find(isVideoUrl);
   const imgSrc = posterFor(p);
@@ -1399,7 +1434,7 @@ function postCard(p) {
 
   const metrics = p.status === 'published' ? `<div class="mx">
       <div><b>${fmt(m.reach || 0)}</b> reach</div>
-      ${p.format === 'reel' ? `<div><b>${fmt(m.plays || 0)}</b> views</div>` : ''}
+      ${p.format === 'reel' ? `<div><b>${m.views_available ? fmt(m.plays || 0) : '—'}</b> views${m.views_available ? '' : '<span class="hint"> awaiting Instagram data</span>'}</div>` : ''}
       <div><b>${fmt(m.likes || 0)}</b> likes</div>
       <div><b>${fmt(m.saves || 0)}</b> saves</div>
       <div><b>${fmt(m.shares || 0)}</b> sends</div>
@@ -1448,6 +1483,7 @@ function postCard(p) {
         <span class="tag idle">${esc(String(p.topic).replace(/_/g, ' '))}</span>
         ${p.cta_keyword ? `<span class="tag violet">DM: ${esc(p.cta_keyword)}</span>` : ''}
         ${audioTag(p.audio)}
+        ${fbTag}
         <span class="hint" style="margin-left:auto">${when(p.published_at || p.scheduled_at)}</span>
       </div>
       <div class="ttl">${esc(p.title)}</div>
@@ -1461,6 +1497,7 @@ function postCard(p) {
            onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();UI.toggle(${p.id})}"
         >${open ? 'Show less' : 'Show full caption'}</span>` : ''}
       ${p.error ? `<div class="hint" style="color:var(--danger);margin-top:6px">${esc(p.error)}</div>` : ''}
+      ${fbState && p.facebook_crosspost_error ? `<div class="hint" style="color:var(--danger);margin-top:6px">${esc(p.facebook_crosspost_error)}</div>` : ''}
       ${p.media?.length > 1 ? `<div class="strip">${p.media.slice(0, 8).map(
         (m) => `<img src="${esc(m)}" alt="" loading="lazy">`).join('')}</div>` : ''}
       ${metrics}
@@ -1623,11 +1660,12 @@ V.analytics = () => {
   const rev = an.revenue || {};
   const perf = an.performance || {};
   const measured = Number(perf.measured_posts) || 0;
+  const measuredReels = Number(perf.measured_reels) || 0;
   const updated = Number(perf.metrics_updated_at) || 0;
 
   let html = `<div class="grid c4">
     ${statCard('Reach', measured ? fmt(perf.reach) : '—', `${measured} of ${fmt(perf.published_posts || 0)} published posts measured`)}
-    ${statCard('Reel views', measured ? fmt(perf.plays) : '—', measured ? `Latest data ${when(updated)}` : 'Waiting for Instagram insights', 'sage')}
+    ${statCard('Reel views', measuredReels ? fmt(perf.plays) : '—', measuredReels ? `${fmt(measuredReels)} Reels with view data · latest ${when(updated)}` : 'Waiting for Instagram view data', 'sage')}
     ${statCard('Saves · shares', measured ? `${fmt(perf.saves)} · ${fmt(perf.shares)}` : '—', measured ? `${fmt(perf.likes)} likes · ${fmt(perf.comments)} comments` : 'No post data received yet')}
     ${statCard('Followers', a.profile_updated_at ? fmt(a.followers) : '—',
       a.profile_updated_at ? (a.followers_delta_7d === null ? `No 7-day baseline · updated ${when(a.profile_updated_at)}` : `${a.followers_delta_7d >= 0 ? '+' : ''}${fmt(a.followers_delta_7d)} in 7d · updated ${when(a.profile_updated_at)}`) : 'Waiting for account insights', 'sage')}
@@ -1903,13 +1941,20 @@ V.settings = () => {
         <label class="f"><span>Publishing pace · at most ${maxPPD()} per day</span>
           <input type="number" id="s-ppd" step="1" min="1" max="${maxPPD()}"
             value="${Math.min(maxPPD(), Math.max(1, Number(a.posts_per_day) || defaultPPD()))}">
-          <span class="hint">A daily target, not a burst &mdash; Cadence spaces posts through active hours. The ceiling is ${maxPPD()} because measured reach per post is already falling by four a day.</span></label>
+          <span class="hint">Your selected operating cap is ${maxPPD()} per account per day. Cadence spaces posts across active hours and keeps the three-post rolling burst guard. High volume does not guarantee more reach.</span></label>
         <label class="f"><span>Status</span>
           <select id="s-status">
             ${['active', 'paused', 'draft'].map((v) =>
               `<option value="${v}" ${a.status === v ? 'selected' : ''}>${v}</option>`).join('')}
           </select></label>
       </div>
+      <label class="switch" style="margin:4px 0 16px">
+        <input type="checkbox" id="s-facebook" ${a.facebook_crosspost ? 'checked' : ''}>
+        <span class="track"></span>
+        <span>Cross-post new Reels to the linked Facebook Page
+          <span class="hint">Requires a linked Page and the Facebook permission <code class="mono">pages_manage_posts</code>. Instagram publishing continues if Facebook is unavailable.</span>
+        </span>
+      </label>
       <div class="grid c2" style="margin-bottom:4px">
         <label class="f"><span>Palette</span>
           <select id="s-palette">
@@ -2713,15 +2758,16 @@ const UI = {
   },
 
   async planBatch(mode = 'reel', count = 0) {
-    // A batch is sized by the account's own pace unless the caller names a
-    // number. It never *changes* that pace: an earlier build patched the
-    // account to 15 a day from here, so pressing "write Reels" silently moved
-    // a setting the owner had chosen elsewhere.
-    const want = Math.max(1, Math.round(
-      Number(count) || Number(account()?.posts_per_day) || defaultPPD()));
-    toast(mode === 'carousel' ? 'Testing different carousel approaches…' : `Preparing ${want} unique Reels…`);
+    // Reels have a four-per-day target. Story teasers are queued after a Reel
+    // publishes, and Carousel slots are reserved for Wednesday and Friday.
+    const pace = Math.max(1, Math.round(Number(account()?.posts_per_day) || defaultPPD()));
+    const want = mode === 'carousel'
+      ? Math.max(1, Math.min(2, Math.round(Number(count) || 2)))
+      : Math.max(1, Math.min(4, pace, Math.round(Number(count) || 4)));
+    const days = mode === 'carousel' ? 7 : 1;
+    toast(mode === 'carousel' ? 'Preparing the next Wednesday/Friday Carousel…' : `Preparing ${want} unique Reels…`);
     const r = await act(() => API.post(`/api/accounts/${S.accountId}/plan`, {
-      count: want, days: 1, mode,
+      count: want, days, mode,
     }));
     const created = Number(r.created) || 0;
     const renderNote = r.render_deferred
@@ -2733,7 +2779,9 @@ const UI = {
         ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
         : created
         ? `Created ${created} carousel test${created === 1 ? '' : 's'}${approaches ? `: ${approaches}` : ''}.${r.limited_by_queue ? ' Limited to the three-day queue.' : ''}${renderNote}`
-        : 'No new carousel tests: add fresh source material first.', created ? 'ok' : 'warn');
+        : r.limited_by_schedule
+          ? 'The Wednesday/Friday Carousel slots are already filled.'
+          : 'No Carousel was made. Add fresh source material and try again.', created ? 'ok' : 'warn');
     } else {
       const auto = !S.overview?.dry_run && !S.overview?.paused
         && (!!S.overview?.autopilot || !!account()?.autopilot);
@@ -2741,6 +2789,8 @@ const UI = {
         ? `Queue full (${fmt(r.queued)} queued). New posts can be added after scheduled posts publish.`
         : r.limited_by_queue
           ? `Added ${created} Reel${created === 1 ? '' : 's'} to keep a three-day queue (${fmt(r.queued)} total).${renderNote}`
+        : r.limited_by_schedule
+        ? 'The Reel slots for that day are full. The automatic planner will fill the next open day.'
         : created === want
         ? `${created} Reels added. Rendering starts automatically; ${auto ? 'publishing follows the spaced schedule.' : 'turn on live autopilot for automatic publishing.'}${renderNote}`
         : `${created} of ${want} Reels are ready to queue. Add fresh source material for more.`,
@@ -3149,7 +3199,7 @@ const UI = {
         placeholder: 'https://balancebodyblueprint.blogspot.com/',
         hint: 'A plain blog URL works — Cadence finds the feed itself.' }) +
       field('timezone', 'Timezone', { value: Intl.DateTimeFormat().resolvedOptions().timeZone }) +
-      field('posts_per_day', `Publishing pace (1–${maxPPD()} per day)`, { type: 'number', step: '1', value: String(defaultPPD()), hint: 'Cadence spaces posts through active hours. It does not publish the batch at once.' }) +
+      field('posts_per_day', `Daily publishing cap (1–${maxPPD()})`, { type: 'number', step: '1', value: String(defaultPPD()), hint: 'Current mix: up to 4 Reels, 1 Story, and a Carousel on Wednesday and Friday. Maximum 6 posts per day.' }) +
       field('adapter', 'Connection', {
         select: [{ v: 'graph', l: 'Official Graph API (recommended)' },
                  { v: 'private', l: 'Private API — violates Instagram ToS' }],
@@ -3168,7 +3218,7 @@ const UI = {
     const graph = a.adapter === 'graph';
     modal(`Connect @${a.handle}`,
       graph
-        ? 'Paste one token from Graph API Explorer. Cadence upgrades it to a 60-day token, finds the Page and the Instagram account itself, and checks the permissions it depends on before storing anything. Leave the two fields below blank unless you want to override what it finds.'
+        ? 'Paste a Facebook Login token from Graph API Explorer. Cadence finds the Instagram account and linked Page. For Facebook Reels, grant pages_manage_posts as well as the Instagram publishing permissions. Leave the IDs blank for automatic discovery.'
         : '<b style="color:var(--danger)">This uses Instagram\'s internal API and breaches the Terms of Use.</b> The account can be restricted or permanently disabled. Everything that earns money here works on the official API instead.',
       graph
         ? field('access_token', 'Access token', { type: 'password', required: true,
@@ -3188,6 +3238,9 @@ const UI = {
                            { access_token: d.access_token });
         toast(`Connected${r.username ? ' @' + r.username : ''} — ${fmt(r.followers)} followers`);
         if (r.audio_note) toast(r.audio_note, r.audio_ok ? 'ok' : 'warn');
+        if (a.facebook_crosspost && r.facebook_crosspost_ready === false) {
+          toast('Instagram is connected, but Facebook cross-posting needs a linked Page and pages_manage_posts permission.', 'warn');
+        }
         await loadCore(); UI.loadView();
       }, 'Connect');
   },
@@ -3203,6 +3256,8 @@ const UI = {
     if (pal && lay) body.brand = { palette: pal.value, layout: lay.value };
     const audioToggle = $('#s-audio');
     if (audioToggle) body.use_trending_audio = audioToggle.checked ? 1 : 0;
+    const facebookToggle = $('#s-facebook');
+    if (facebookToggle) body.facebook_crosspost = facebookToggle.checked ? 1 : 0;
     const trial = $('#s-trial');
     if (trial) body.trial_rate = Math.max(0, Math.min(100, parseFloat(trial.value) || 0)) / 100;
     await act(() => API.patch(`/api/accounts/${S.accountId}`, body), 'Saved');

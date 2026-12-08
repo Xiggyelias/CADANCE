@@ -91,10 +91,21 @@ def editorial_issues(slides: list[dict[str, Any]], caption: str = "") -> list[st
     items = list(slides or [])
     if not items:
         return ["There is no Reel script to review."]
+
+    def beat_copy(slide: dict[str, Any]) -> str:
+        # The visible hook stays concise while the source-backed explanation
+        # may live in support or voiceover. Include all viewer-facing copy so
+        # a useful narrated Reel is not held as an empty payoff.
+        return " ".join(
+            str(slide.get(key) or "").strip()
+            for key in ("text", "body", "support", "voiceover", "spoken")
+            if str(slide.get(key) or "").strip()
+        )
+
     hook = str(items[0].get("text") or items[0].get("body") or "").strip()
     all_copy = "\n".join([
         hook, str(caption or ""),
-        *[str(s.get("text") or s.get("body") or "") for s in items[1:]],
+        *[beat_copy(s) for s in items[1:]],
     ])
     issues: list[str] = []
     if _SERIAL_OR_BAIT.search(all_copy):
@@ -111,10 +122,10 @@ def editorial_issues(slides: list[dict[str, Any]], caption: str = "") -> list[st
     except Exception:
         pass
     useful = [
-        str(s.get("text") or s.get("body") or "").strip()
+        beat_copy(s)
         for s in items[1:]
-        if len(str(s.get("text") or s.get("body") or "").split()) >= 6
-        and not _PROMO_ONLY.search(str(s.get("text") or s.get("body") or ""))
+        if len(beat_copy(s).split()) >= 6
+        and not _PROMO_ONLY.search(beat_copy(s))
     ]
     if not useful:
         issues.append("The Reel has no concrete source point after the hook.")

@@ -23,7 +23,7 @@ from .config import MAX_POSTS_PER_DAY, settings
 
 _local = threading.local()
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -39,13 +39,14 @@ CREATE TABLE IF NOT EXISTS accounts (
     adapter           TEXT NOT NULL DEFAULT 'graph',   -- graph | private | mock
     ig_user_id        TEXT DEFAULT '',
     fb_page_id        TEXT DEFAULT '',
+    facebook_crosspost INTEGER NOT NULL DEFAULT 1,
     token_enc         TEXT DEFAULT '',
     token_expires_at  INTEGER DEFAULT 0,
     session_enc       TEXT DEFAULT '',                 -- private adapter session blob
     status            TEXT NOT NULL DEFAULT 'draft',   -- draft|active|paused|error
     autopilot         INTEGER NOT NULL DEFAULT 0,
     timezone          TEXT NOT NULL DEFAULT 'UTC',
-    posts_per_day     REAL NOT NULL DEFAULT 2.0,   -- config.DEFAULT_POSTS_PER_DAY
+    posts_per_day     REAL NOT NULL DEFAULT 6.0,   -- config.DEFAULT_POSTS_PER_DAY
     brand_json        TEXT NOT NULL DEFAULT '{}',      -- voice, palette, products, CTAs
     last_error        TEXT DEFAULT '',
     created_at        INTEGER NOT NULL
@@ -133,6 +134,23 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_due ON posts(status, scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_posts_acct ON posts(account_id, scheduled_at DESC);
 
+CREATE TABLE IF NOT EXISTS facebook_crossposts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id          INTEGER NOT NULL UNIQUE REFERENCES posts(id) ON DELETE CASCADE,
+    account_id       INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    page_id          TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'queued',
+    video_id         TEXT NOT NULL DEFAULT '',
+    facebook_post_id TEXT NOT NULL DEFAULT '',
+    error            TEXT NOT NULL DEFAULT '',
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    retry_at         INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_fb_crossposts_due
+    ON facebook_crossposts(status, retry_at, created_at);
+
 -- ── measurement ─────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS metrics (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,6 +163,7 @@ CREATE TABLE IF NOT EXISTS metrics (
     saves        INTEGER DEFAULT 0,
     shares       INTEGER DEFAULT 0,
     plays        INTEGER DEFAULT 0,
+    views_available INTEGER NOT NULL DEFAULT 0,
     watch_s      REAL DEFAULT 0,
     skip_rate    REAL DEFAULT NULL,
     follows      INTEGER DEFAULT 0,
@@ -492,8 +511,10 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("posts", "review_note", "TEXT NOT NULL DEFAULT ''"),
     ("posts", "render_started_at", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "use_trending_audio", "INTEGER NOT NULL DEFAULT 1"),
+    ("accounts", "facebook_crosspost", "INTEGER NOT NULL DEFAULT 1"),
     ("accounts", "trial_rate", "REAL NOT NULL DEFAULT 0.0"),
     ("metrics", "replays", "INTEGER DEFAULT 0"),
+    ("metrics", "views_available", "INTEGER NOT NULL DEFAULT 0"),
     ("metrics", "skip_rate", "REAL DEFAULT NULL"),
     # Trending audio decays fast. `trending_rank` is now the CURRENT rank from
     # the latest pull; `last_trending_at` is when the track was last actually

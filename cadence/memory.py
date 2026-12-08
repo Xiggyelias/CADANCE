@@ -19,7 +19,9 @@ from .config import settings
 from .db import log_event
 
 _lock = threading.Lock()
+_state_lock = threading.Lock()
 _warned_at = 0.0
+_over_budget_proceeding = False
 
 
 def rss_mb() -> float:
@@ -66,7 +68,7 @@ def headroom_ok(need_mb: int = 60) -> bool:
     guards against our own runaway growth, but it cannot veto work on a host
     that demonstrably has room.
     """
-    global _warned_at
+    global _warned_at, _over_budget_proceeding
     import time
 
     ceiling = settings().max_rss_mb
@@ -76,6 +78,8 @@ def headroom_ok(need_mb: int = 60) -> bool:
     # The host is genuinely short. Refuse whatever our own RSS says — this is
     # the case the guard exists for, and deferring really is safe here.
     if available is not None and available < need_mb * 1.5:
+        with _state_lock:
+            _over_budget_proceeding = False
         if time.time() - _warned_at > 300:
             _warned_at = time.time()
             log_event(
@@ -86,25 +90,34 @@ def headroom_ok(need_mb: int = 60) -> bool:
 
     current = rss_mb()
     if current + need_mb <= ceiling:
+        with _state_lock:
+            _over_budget_proceeding = False
         return True
 
     reclaim()  # drop rebuildable caches, not just a bare gc.collect()
     current = rss_mb()
     if current + need_mb <= ceiling:
+        with _state_lock:
+            _over_budget_proceeding = False
         return True
 
     # Over our own ceiling. Proceed anyway when the host has room to spare,
     # rather than stall the queue forever on a number that cannot come down.
     if available is not None and available >= need_mb * 4:
-        if time.time() - _warned_at > 300:
-            _warned_at = time.time()
+        with _state_lock:
+            should_log = not _over_budget_proceeding
+            _over_budget_proceeding = True
+        if should_log:
+            projected = current + need_mb
             log_event(
-                f"over the {ceiling} MB ceiling at {current:.0f} MB, but the host has "
-                f"{available:.0f} MB free — proceeding rather than stalling the queue",
-                level="warn", scope="memory",
+                f"projected RSS {projected:.0f} MB exceeds the {ceiling} MB process budget, "
+                f"but the host has {available:.0f} MB free — proceeding",
+                level="info", scope="memory",
             )
         return True
 
+    with _state_lock:
+        _over_budget_proceeding = False
     if time.time() - _warned_at > 300:
         _warned_at = time.time()
         log_event(

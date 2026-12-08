@@ -43,6 +43,7 @@ NEEDED_SCOPES: dict[str, str] = {
 OPTIONAL_SCOPES: dict[str, str] = {
     "instagram_manage_messages": "answer DMs beyond the comment reply window",
     "business_management": "needed only if the account sits in a Business Portfolio you do not own",
+    "pages_manage_posts": "publish Reels to the linked Facebook Page",
 }
 
 

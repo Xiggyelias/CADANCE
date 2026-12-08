@@ -28,6 +28,8 @@ JOBS: list[dict[str, Any]] = [
      "desc": "Recover posts that fell out of the pipeline"},
     {"id": "publish", "grace": 3600,      "fn": pipeline.job_publish,      "minutes": 2,
      "desc": "Publish posts that are due and approved"},
+    {"id": "facebook_crosspost", "fn": pipeline.job_facebook_crosspost, "minutes": 2,
+     "desc": "Cross-post eligible Reels to linked Facebook Pages"},
     {"id": "token_health", "fn": pipeline.job_token_health, "minutes": 60,
      "desc": "Verify saved Instagram token expiry"},
     {"id": "render", "executor": "heavy",       "fn": pipeline.job_render,       "minutes": 10,
@@ -87,7 +89,7 @@ def start() -> BackgroundScheduler:
     # sits in front of the publish tick, the DM funnel and comment triage —
     # and because `coalesce=True` collapses every run missed meanwhile, those
     # jobs do not catch up afterwards, they simply skip. At 1-2 posts a day
-    # nobody notices. At 10-15 a day the renderer is busy most of the time and
+    # nobody notices. At the six-post daily ceiling the renderer is busy and
     # publishing silently starves, which is exactly what "it stopped" looks
     # like from outside.
     #
