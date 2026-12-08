@@ -786,6 +786,68 @@ except OSError:
 
 
 
+section("Dead links never leave the building")
+
+from cadence.growth import dm as _dm                       # noqa: E402
+
+_dm_settings = _dm.settings
+
+
+class _PubUrl:
+    def __init__(self, inner, url):
+        self._inner, self.public_url = inner, url
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _at_host(url, fn):
+    _dm.settings = lambda: _PubUrl(_dm_settings(), url)
+    try:
+        return fn()
+    finally:
+        _dm.settings = _dm_settings
+
+
+_stale = ("Here is your copy of The Clear Skin Reset ($12.99)" + chr(10)
+          + "http://localhost:8080/l/o6lxj1s" + chr(10) + chr(10) + "Inside you get:")
+
+_live, _dead = _at_host("https://cadence.example",
+                        lambda: _dm.deliverable(_stale))
+check("a rule written on a laptop is re-pointed at the live host",
+      "https://cadence.example/l/o6lxj1s" in _live and _dead == [],
+      "the short link is baked into the reply when the rule is written")
+check("re-pointing keeps the slug intact",
+      "localhost" not in _live and _live.endswith("Inside you get:"))
+
+_same, _still = _at_host("http://localhost:8080",
+                         lambda: _dm.deliverable(_stale))
+check("with nothing public configured the link is reported dead",
+      _still == ["http://localhost:8080/l/o6lxj1s"])
+
+_body, _refusal = _at_host(
+    "http://localhost:8080", lambda: _dm._send_guard(_stale, 1, "keyword RESET"))
+check("a DM carrying a dead link is refused, not sent",
+      _refusal == "unreachable_link",
+      "it spends the one private reply that comment is allowed")
+
+_ok_body, _ok_refusal = _at_host(
+    "https://cadence.example", lambda: _dm._send_guard(_stale, 1, "keyword RESET"))
+check("the same DM goes out once the host is real",
+      _ok_refusal == "" and "cadence.example" in _ok_body)
+
+_plain, _none = _at_host("https://cadence.example",
+                         lambda: _dm.deliverable("No links in this one at all."))
+check("a reply with no link is left exactly as written",
+      _plain == "No links in this one at all." and _none == [])
+
+_ext = "Grab it at https://selar.com/9198zy3x5c today"
+_kept, _fine = _at_host("https://cadence.example", lambda: _dm.deliverable(_ext))
+check("a real external checkout link is not touched",
+      _kept == _ext and _fine == [])
+
+
+
 section("Importing by hand")
 
 import pathlib as _pl                                      # noqa: E402

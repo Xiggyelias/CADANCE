@@ -29,6 +29,7 @@ import re
 from typing import Any
 
 from .. import flags
+from ..config import settings
 from ..db import ex, log_event, now, q, q1
 from ..funnel import links as flinks
 from ..instagram import for_account
@@ -43,6 +44,46 @@ PUBLIC_REPLY_VARIANTS = (
     "On its way to your DMs now!",
 )
 DEFAULT_PUBLIC_REPLY = PUBLIC_REPLY_VARIANTS[0]
+
+
+# A short link is built from CADENCE_PUBLIC_URL and then stored inside the
+# rule's reply text. If that setting was localhost when the rule was written -
+# which is what every rule in this database currently holds - the customer who
+# comments the keyword gets a DM pointing at their own machine. The sale is
+# lost silently: the send succeeds, the link just goes nowhere.
+#
+# So the host is re-pointed at whatever this instance is actually serving on,
+# at the moment of sending rather than the moment of writing, and a body still
+# carrying an unreachable link is not sent at all. A dead link in a stranger's
+# inbox is worse than no reply: it spends the one Private Reply that comment
+# is allowed, and it reads as a scam.
+_UNREACHABLE_HOST = re.compile(
+    r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?", re.I)
+
+
+def deliverable(body: str) -> tuple[str, list[str]]:
+    """The body as it should go out, and any link that still cannot be opened."""
+    root = str(settings().public_url or "").rstrip("/")
+    out = body or ""
+    if root and not _UNREACHABLE_HOST.match(root + "/"):
+        out = _UNREACHABLE_HOST.sub(root, out)
+    dead = [u for u in re.findall(r"https?://[^\s]+", out)
+            if _UNREACHABLE_HOST.match(u)]
+    return out, dead
+
+
+def _send_guard(body: str, account_id: int, label: str) -> tuple[str, str]:
+    """Returns (body_to_send, refusal_reason). A reason means do not send."""
+    body, dead = deliverable(body)
+    if dead:
+        log_event(
+            f"refused to DM {label}: the reply still points at "
+            f"{dead[0]}, which nobody outside this machine can open. "
+            "Set CADENCE_PUBLIC_URL to the public address and re-run "
+            "`python run.py dm-rules --rebuild`.",
+            level="error", scope="dm", account_id=account_id)
+        return body, "unreachable_link"
+    return body, ""
 
 
 def _pick_public_reply(configured: str) -> str:
@@ -401,6 +442,10 @@ def process_comment(
     if not ok:
         return f"ratelimited: {reason}"
 
+    body, refusal = _send_guard(body, account_id, f"keyword {kw_label}")
+    if refusal:
+        return refusal
+
     sent = adapter.private_reply(comment_id, body)
     if sent:
         record(account_id, "dm", ok=True, detail=kw_label)
@@ -457,6 +502,10 @@ def process_direct_dm(account: dict[str, Any], msg: dict[str, Any], adapter) -> 
     ok, reason = check(account_id, "dm")
     if not ok:
         return f"ratelimited: {reason}"
+
+    body, refusal = _send_guard(body, account_id, "an inbox message")
+    if refusal:
+        return refusal
 
     sent = adapter.send_dm(sender_id, body)
     kw = str((rule or {}).get("keyword") or "INBOX")

@@ -9,6 +9,7 @@
   python run.py sync-music             download curated royalty-free Reel beats into data/music
   python run.py fetch-scenes           grow the licensed scene pool (--topic X --count N [--video|--coverr])
   python run.py import-scenes          import downloaded files (--topic X --from DIR --source unsplash)
+  python run.py dm-rules               show the comment-to-DM rules (--rebuild to refresh their links)
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
   python run.py report [handle]        print executive Pitch & Results summary (--save)
@@ -28,6 +29,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 import pathlib
 
@@ -1070,6 +1072,62 @@ def cmd_import_scenes(
     return 0
 
 
+def cmd_dm_rules(rebuild: bool = False, handle: str = "") -> int:
+    """Show the comment-to-DM rules, and whether their links can be opened.
+
+    A rule's reply text is written once and stored, short link included. If
+    CADENCE_PUBLIC_URL was localhost at the time - which is how a rule written
+    on a laptop ends up in production - the customer who comments the keyword
+    receives a link to their own machine and the sale is lost without a trace.
+    --rebuild rewrites them against the address configured now.
+    """
+    from cadence import pipeline
+    from cadence.growth import dm
+
+    init_db()
+    acct = _pick_account_row(handle)
+    if not acct:
+        print("  No account configured yet.")
+        return 1
+    aid = int(acct["id"])
+
+    if rebuild:
+        n = dm.ensure_rules_for_brand(
+            aid, pipeline.brand_for(dict(acct)), update_existing=True)
+        print()
+        print(f"  Rebuilt {n} rule(s) against {settings().public_url or '(unset)'}")
+
+    rows = q("SELECT keyword, active, reply_text FROM dm_rules "
+             "WHERE account_id=? ORDER BY keyword", (aid,))
+    print()
+    if not rows:
+        print("  No DM rules. Nothing happens when somebody comments.")
+        print()
+        return 0
+
+    broken = 0
+    for r in rows:
+        body, dead = dm.deliverable(str(r["reply_text"] or ""))
+        urls = re.findall(r"https?://[^\s]+", body)
+        mark = "ok " if not dead else "DEAD"
+        if dead:
+            broken += 1
+        state = "" if r["active"] else "  (inactive)"
+        print(f"  [{mark}] {r['keyword']:12s} {urls[0] if urls else '(no link)'}{state}")
+
+    print()
+    if broken:
+        print(f"  {broken} rule(s) point somewhere a customer cannot reach.")
+        print("  Nothing will be sent for those - a dead link in a stranger's")
+        print("  inbox spends the one reply that comment is allowed.")
+        print(f"  Set CADENCE_PUBLIC_URL (now: {settings().public_url or 'unset'})")
+        print("  to the public address, then run this with --rebuild.")
+    else:
+        print("  Every rule points somewhere a customer can open.")
+    print()
+    return 0
+
+
 def cmd_generate_reels(
     count: int = 15, days: int = 1, render_now: bool = False, handle: str = ""
 ) -> int:
@@ -1188,6 +1246,7 @@ COMMANDS = {
     "sync-music": cmd_sync_music,
     "fetch-scenes": cmd_fetch_scenes,
     "import-scenes": cmd_import_scenes,
+    "dm-rules": cmd_dm_rules,
     "ads-plan": cmd_ads_plan, "ads-optimize": cmd_ads_optimize, "ads-status": cmd_ads_status,
     "test": cmd_test,
 }
@@ -1246,6 +1305,13 @@ def main() -> int:
         if n <= 0:
             n = 4 if want_video else 12
         return cmd_fetch_scenes(topic, n, want_video, want_coverr)
+    if cmd == "dm-rules":
+        rest = sys.argv[2:]
+        h = ""
+        for i, a in enumerate(rest):
+            if a == "--handle" and i + 1 < len(rest):
+                h = rest[i + 1]
+        return cmd_dm_rules("--rebuild" in rest, h)
     if cmd == "import-scenes":
         rest = sys.argv[2:]
         topic = folder = source = licence = ""
