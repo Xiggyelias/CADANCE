@@ -697,14 +697,67 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     return fb
 
 
-def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill") -> str:
+_LEADING_FILLER = {"the", "a", "an", "and", "&", "of", "for", "your", "my",
+                   "to", "in", "on", "with"}
+
+
+def _book_label(title: str, *, max_chars: int = 42) -> str:
+    """The book's name, short enough to sit on one line under the pill.
+
+    Catalogue titles run long - "The Busy Professional's Clean Eating & Meal
+    Prep Playbook" - and a second row of wrapped type under the call to action
+    turns a mention into a block of advertising. Trim at a word.
+    """
+    name = " ".join(str(title or "").split())
+    if len(name) <= max_chars:
+        return name
+
+    # Trim from the front, not the back. A catalogue title carries its name at
+    # the end - "... & Meal Prep Playbook" - and the qualifier at the start is
+    # the disposable part, so cutting the tail would leave "The Busy
+    # Professional's Clean Eating...", which names no book at all. Dropping
+    # leading words instead lands on "Clean Eating & Meal Prep Playbook",
+    # which is what the thing is actually called.
+    words = name.split()
+    while len(words) > 3 and len(" ".join(words)) > max_chars:
+        words.pop(0)
+    while len(words) > 3 and words[0].lower().strip(".,") in _LEADING_FILLER:
+        words.pop(0)
+    label = " ".join(words)
+    if len(label) <= max_chars:
+        return label
+    cut = label[:max_chars].rsplit(" ", 1)[0].rstrip(" ,&-")
+    return f"{cut}…" if cut else label[:max_chars]
+
+
+def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill",
+                     book: str = "") -> str:
+    """The closing call to action, and under it the name of what it leads to.
+
+    The pill said "for the Guide", which names nothing. A viewer who never
+    comments learns only that the account has something to sell; a viewer who
+    does comment gets a book in their inbox they were never shown. Naming it
+    costs one line and makes the ask concrete, and a concrete ask is the one
+    that gets acted on.
+
+    It stays a second line, smaller and dimmer, deliberately. A Reel that
+    leads with the product is an ad, and an ad does not get watched to the
+    end - which would cost the watch time the whole account is ranked on. The
+    book is mentioned here, at the point someone has already decided to stay.
+    """
+    label = _book_label(book)
+    book_line = (
+        f'<div class="story-cta-book">{_html.escape(label)}</div>' if label else ""
+    )
     if keyword:
         return (
             f'<div class="{cls}" id="cta-pill">'
             f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide'
+            f'{book_line}'
             f'</div>'
         )
-    return f'<div class="{cls}" id="cta-pill">{_html.escape(clean_url)}</div>'
+    return (f'<div class="{cls}" id="cta-pill">{_html.escape(clean_url)}'
+            f'{book_line}</div>')
 
 
 def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
@@ -804,7 +857,10 @@ def _build_full_bleed_cinema(
     # resolved in _spec_for at all — has no prompt to act on. The pill is the
     # only chrome left in this pattern, so it is deliberately small and sits
     # clear of the centred captions.
-    cta_html = _cta_footer_html(str(sp.get("keyword") or ""), clean_url)
+    cta_html = _cta_footer_html(
+        str(sp.get("keyword") or ""), clean_url,
+        book=str(sp.get("book_title") or ""),
+    )
 
     # The opening scene carries the hook. See _hook_card_html for why this had
     # to come back: without it the cover frame is whatever two words of the

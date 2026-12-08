@@ -851,6 +851,8 @@ check("a real external checkout link is not touched",
 section("What earns the first three seconds")
 
 from cadence.content import hooks as _hk                   # noqa: E402
+from cadence.content import story as _story                # noqa: E402
+import random as _random                                   # noqa: E402
 
 # Every one of these is a real hook this system generated and then threw
 # away, because the ban list had grown to hold our own templates.
@@ -944,6 +946,60 @@ check("the film still fits the Reel budget",
 check("there is a beat of silence before the first spoken word",
       _vo.LEAD_IN_S > 0)
 
+
+
+section("The books get a mention, not the microphone")
+
+_cta_html = _aw._cta_footer_html(
+    "PLAYBOOK", "https://balancebodyblueprint.blogspot.com",
+    book="The Busy Professional's Clean Eating & Meal Prep Playbook")
+
+check("the closing frame names the book it leads to",
+      "Clean Eating &amp; Meal Prep Playbook" in _cta_html,
+      "a viewer who never comments should still learn what is on offer")
+check("a long title is trimmed from the front, keeping its name",
+      _aw._book_label("The Busy Professional's Clean Eating & Meal Prep Playbook")
+      == "Clean Eating & Meal Prep Playbook",
+      "cutting the tail would leave a title that names no book")
+check("the ask still leads and the book sits under it",
+      _cta_html.index("Comment") < _cta_html.index("story-cta-book"),
+      "a Reel that leads with the product is an ad")
+check("no book, no empty line",
+      "story-cta-book" not in _aw._cta_footer_html("PLAYBOOK", "https://x.y"))
+check("the closing line is spoken, not just shown",
+      'Comment "PLAYBOOK" for the guide.' in _story._loop_closing_vo(
+          "Keep a savory condiment prepped for busy weekdays",
+          topic="nutrition", product=None, keyword="PLAYBOOK",
+          rng=_random.Random(1)),
+      "the comment-to-DM funnel is the only thing that turns a view into a reader")
+check("the spoken ask claims nothing about price",
+      not any(w in _story._loop_closing_vo(
+                  "Keep a savory condiment prepped", topic="nutrition",
+                  product=None, keyword="PLAYBOOK", rng=_random.Random(1)).lower()
+              for w in ("free", "yours", "no cost")),
+      "the books are paid; the DM tells the truth about that")
+check("with no keyword there is nothing to ask for",
+      _story._loop_closing_vo("Keep a condiment prepped", topic="n",
+                              product=None, keyword="", rng=_random.Random(1))
+      == "Keep a condiment prepped.")
+
+
+section("The voice sets the pace, not the other way round")
+
+_vd = [2.9, 3.4, 3.1, 2.8]
+_slides4 = [
+    {"text": "Everything in this routine works. One thing cancels it out.",
+     "type": "hook"},
+    {"text": "Thirty grams of protein before ten", "type": "body"},
+    {"text": "Steadier energy by three", "type": "body"},
+    {"text": "Full breakdown on the blog", "type": "cta"},
+]
+check("a voiced scene 0 is never stretched to its reading time",
+      _rh._scene_durations(_slides4, voice_durs=_vd)[0] == 2.9,
+      "the audio already exists; holding the card longer slides every later "
+      "scene behind its own narration")
+check("the voiced timeline is the voiceover's timeline, untouched",
+      _rh._scene_durations(_slides4, voice_durs=_vd) == _vd)
 
 
 section("Importing by hand")

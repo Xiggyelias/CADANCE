@@ -238,9 +238,26 @@ def _loop_closing_vo(
     keyword: str,
     rng: random.Random,
 ) -> str:
-    """Use the source payoff as the ending; never add a new health claim."""
-    del topic, product, keyword, rng
-    return _short_clause(payoff_text, max_words=13, punctuate=True)
+    """End on the source payoff, then ask for the comment.
+
+    The closing pill has always been on screen and has never been said. A
+    viewer watching with the sound on and their eyes half elsewhere - which is
+    most of them - got no prompt at all, and the comment-to-DM funnel is the
+    only thing in this system that turns a view into a reader. Saying it costs
+    four words.
+
+    What it does not do is make a claim. The ask is worded exactly as the pill
+    reads, so the spoken line and the frame agree, and neither says the guide
+    is free or promises a result: the books are paid, and the DM that follows
+    tells the whole truth about that. No new health claim is added here, which
+    is the rule this function was written to keep.
+    """
+    del topic, product, rng
+    ending = _short_clause(payoff_text, max_words=13, punctuate=True)
+    key = " ".join(str(keyword or "").split()).upper()
+    if not ending or not key or len(key.split()) > 1:
+        return ending
+    return f'{ending} Comment "{key}" for the guide.'
 
 
 def craft_reel_story(

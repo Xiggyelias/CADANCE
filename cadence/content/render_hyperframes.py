@@ -234,10 +234,15 @@ def _scene_durations(
         return min(READ_FLOOR_MAX_S, 0.6 + n / 2.6)
 
     if not gif_compact and voice_durs and len(voice_durs) == len(slides):
-        out = [round(max(2.4, float(d)), 2) for d in voice_durs]
-        if out and slides:
-            out[0] = round(max(out[0], _read_floor(slides[0].get("text", ""))), 2)
-        return out
+        # No read floor here, and it must stay that way. The voiceover is
+        # synthesized before this runs - these durations come back off an audio
+        # file that already exists - so the visual timeline is derived from the
+        # voice, not the other way round. Stretching scene 0 to its reading
+        # time would hold the opening card past its own narration and slide
+        # every later scene's visuals behind its words. Nor is a floor needed:
+        # a spoken hook takes about as long to say as an unspoken one takes to
+        # read, so the card is already on screen for the length of the line.
+        return [round(max(2.4, float(d)), 2) for d in voice_durs]
 
     durs: list[float] = []
     for i, s in enumerate(slides):
@@ -749,6 +754,14 @@ def build_composition(
     text-shadow: 0 2px 10px rgba(0,0,0,0.65);
   }}
   .story-cta-pill strong {{ font-weight: 800; }}
+  /* The book the keyword leads to. Two thirds the size of the ask above it
+     and a little way off white, so it reads as a label on the offer rather
+     than a second call to action competing with the first. */
+  .story-cta-book {{
+    margin-top: 6px;
+    font-size: 29px; font-weight: 600; letter-spacing: 0.01em;
+    color: rgba(255,255,255,0.80);
+  }}
 </style>
 </head>
 <body>
