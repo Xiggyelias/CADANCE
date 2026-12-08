@@ -854,6 +854,7 @@ from cadence.content import hooks as _hk                   # noqa: E402
 from cadence.content import virality as _vir               # noqa: E402
 from cadence.content import story as _story                # noqa: E402
 import random as _random                                   # noqa: E402
+import re as _re                                           # noqa: E402
 
 # Every one of these is a real hook this system generated and then threw
 # away, because the ban list had grown to hold our own templates.
@@ -1051,6 +1052,26 @@ check("the book is named on the closing frame",
       "Clean Eating &amp; Meal Prep Playbook" in _sections)
 check("the hook card still rides inside scene 0",
       _sections.index("hook-card") < _sections.index("scene-1"))
+
+# A three-scene Reel is now the common case, so the closing ask has to land
+# inside one. The scene list used to be padded out to four, which put the
+# pill at 12.60s in a film that ended at 12.58s - rendered correctly, into
+# dead air, where no viewer could ever see it.
+_3durs = [5.0, 3.8, 3.8]
+_, _s3 = _aw.build_story_scenes(
+    "story_cinema", topic="fitness", pal={}, slides=_bs_slides[:2] + _bs_slides[3:],
+    durs=_3durs, blog_url="balancebodyblueprint.blogspot.com", visual_seed="t")
+_cta_at = float(_re.search(r'data-cta-from="([0-9.]+)"', _s3).group(1))
+
+check("three durations make three scenes, not four",
+      _s3.count("<section") == 3,
+      "a padded scene starts after the video has already ended")
+check("the closing ask starts inside the film",
+      _cta_at < sum(_3durs),
+      f"pill at {_cta_at}s of a {sum(_3durs)}s Reel")
+check("the ask gets real time on screen, not a last gasp",
+      sum(_3durs) - _cta_at >= 2.5,
+      "a prompt nobody has time to read is a prompt nobody acts on")
 
 
 section("The voice sets the pace, not the other way round")

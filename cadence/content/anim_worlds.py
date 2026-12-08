@@ -945,9 +945,13 @@ def build_story_scenes(
     uris = [load_scene_data_uri(f) for f in cuts]
     clips = scene_broll_clips(topic, slides, seed_key=seed_key, count=8)
 
-    trimmed = list(durs[:4])
-    while len(trimmed) < 4:
-        trimmed.append(3.5)
+    # No padding to four. The composition's total length is the sum of the
+    # real durations, so a padded fifth-of-a-film scene starts after the video
+    # has already ended - and since the closing pill is timed from the last
+    # scene, a three-scene Reel put its call to action at 12.60s in a film
+    # that stops at 12.58s. The ask was rendered, correctly, into dead air.
+    # Three scenes means three sections.
+    trimmed = list(durs[:4]) or [3.5]
 
     return _build_full_bleed_cinema(
         topic=topic,
