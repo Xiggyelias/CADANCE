@@ -28,33 +28,48 @@ from ..db import log_event
 
 PAUSE_RE = re.compile(r"\[pause\]", re.I)
 
-# Warm, expressive English neural storytellers matched to pillar tone.
+# The Multilingual variants of the same four voices. They are the warmer,
+# more conversational builds - the plain Neural ones read like an announcer
+# working through a list, which is the single clearest tell that nobody wrote
+# this for you. Same speakers, so the account still sounds like itself.
 TOPIC_VOICES: dict[str, str] = {
-    "skincare":    "en-US-AvaNeural",
-    "weight_loss": "en-US-AndrewNeural",
-    "nutrition":   "en-US-AndrewNeural",
-    "fitness":     "en-US-BrianNeural",
-    "energy":      "en-US-AndrewNeural",
-    "wellbeing":   "en-US-AvaNeural",
-    "general":     "en-US-AndrewNeural",
+    "skincare":    "en-US-AvaMultilingualNeural",
+    "weight_loss": "en-US-AndrewMultilingualNeural",
+    "nutrition":   "en-US-AndrewMultilingualNeural",
+    "fitness":     "en-US-BrianMultilingualNeural",
+    "energy":      "en-US-AndrewMultilingualNeural",
+    "wellbeing":   "en-US-EmmaMultilingualNeural",
+    "general":     "en-US-AndrewMultilingualNeural",
 }
 
-DEFAULT_RATE = "+8%"
-PAUSE_GAP_S = 0.16
+# Was +8%. Speeding a neural voice up is the cheapest way to make it sound
+# synthetic: the pitch holds while the vowels shorten, and the ear reads the
+# result as a machine in a hurry. A person telling you something they think
+# matters speaks at about their normal rate and leaves gaps.
+DEFAULT_RATE = "+2%"
+PAUSE_GAP_S = 0.22
 
 # A silent beat before the first word. Long enough to read a hook, short enough
 # that nobody feels the film stall.
 LEAD_IN_S = 0.6
-BEAT_GAP_S = 0.10
-END_TAIL_S = 0.25
+BEAT_GAP_S = 0.20
+END_TAIL_S = 0.35
 
-# Scene-by-scene punchy conversational prosody: immediate opening hook energy ->
-# sharp twist -> buoyant release -> crisp invitation into the book
+# Scene by scene. The old table ran +7% to +10% throughout - uniformly fast,
+# which is not energy, it is just speed, and over fifteen seconds it reads as
+# a machine rushing to finish.
+#
+# A person telling you something lands the opening line slightly slow, because
+# they want it to register. Then they move through the middle, because that is
+# explanation. Then they slow again at the end, because that is the part they
+# actually want you to do. The small pitch moves are the same idea: barely
+# audible on their own, but together they are the difference between a reading
+# and a sentence someone meant.
 _BEAT_PROSODY: tuple[tuple[str, str], ...] = (
-    ("+10%", "+1Hz"),
-    ("+9%", "+0Hz"),
-    ("+7%", "+2Hz"),
-    ("+9%", "+1Hz"),
+    ("+0%", "+1Hz"),    # the hook, given room to land
+    ("+4%", "-1Hz"),    # the catch, moving
+    ("+3%", "+0Hz"),    # the shift
+    ("+0%", "+2Hz"),    # the ask, slowed and lifted
 )
 
 

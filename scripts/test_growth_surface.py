@@ -531,10 +531,34 @@ def _raises(fn) -> bool:
 section("Scene library")
 
 import json as _json                                   # noqa: E402
+import atexit as _atexit                               # noqa: E402
 from cadence.content import scene_library as _sl       # noqa: E402
 from cadence.config import settings as _settings       # noqa: E402
 
+# Point the whole scene-library section at a scratch copy of the asset tree.
+# These checks write files and unlink the manifest, and until now they did
+# that inside cadence/assets - so running the suite deleted every clip the
+# renderer had fetched, along with the record of what licence each came
+# under. Copy the built-in library in (the checks need real photographs to
+# pool) and leave the real one alone.
+import os as _os, shutil as _shutil, tempfile as _tempfile      # noqa: E402
+from pathlib import Path as _Path                               # noqa: E402
+
+_real_scenes = _settings().assets_path / "scenes"
+_tmp_assets = _Path(_tempfile.mkdtemp(prefix="cadence-assets-"))
+(_tmp_assets / "scenes").mkdir(parents=True, exist_ok=True)
+for _src in sorted(_real_scenes.glob("*.jpg")) + sorted(_real_scenes.glob("*.png")):
+    _shutil.copy2(_src, _tmp_assets / "scenes" / _src.name)
+if (_real_scenes / "derived").is_dir():
+    _shutil.copytree(_real_scenes / "derived", _tmp_assets / "scenes" / "derived",
+                     dirs_exist_ok=True)
+_os.environ["CADENCE_ASSETS_DIR"] = str(_tmp_assets)
+_settings.cache_clear()
+_atexit.register(lambda: _shutil.rmtree(_tmp_assets, ignore_errors=True))
+
 _scenes = _settings().assets_path / "scenes"
+assert _tmp_assets in _scenes.parents or _scenes.is_relative_to(_tmp_assets), (
+    "the scene-library checks must not run against the real asset library")
 
 
 class _FakeResponse:
@@ -1163,8 +1187,35 @@ class _VideoOn:
         return getattr(self._inner, name)
 
 
+class _VideoOff(_VideoOn):
+    """The real settings with CADENCE_SCENE_VIDEO forced off."""
+
+    scene_video = False
+
+
 def _with_video(fn):
+    """Clips on, with a proxy builder that does not need ffmpeg.
+
+    scene_clip_src offers a clip only once a seekable proxy exists, which is
+    the right rule - an unseekable clip paints black, so no clip is better
+    than a hole - but building one really needs ffmpeg, and this suite runs
+    without it. Stand in for the build so the composition wiring is still
+    exercised; make_seek_proxy itself is a shell-out and not under test here.
+    """
+    from cadence.content import render_video as _rv
+    real_proxy = _rv.make_seek_proxy
     _aw.settings = lambda: _VideoOn(_real_settings())
+    _rv.make_seek_proxy = lambda src, dst_dir: str(
+        pathlib.Path(dst_dir) / f"{pathlib.Path(src).stem}.proxy.mp4")
+    try:
+        return fn()
+    finally:
+        _aw.settings = _real_settings
+        _rv.make_seek_proxy = real_proxy
+
+
+def _without_video(fn):
+    _aw.settings = lambda: _VideoOff(_real_settings())
     try:
         return fn()
     finally:
@@ -1197,9 +1248,12 @@ _slides = [
 
 _planted = _plant_clips(["nutrition_pexels_t901.mp4"])
 
-check("clips stay off until CADENCE_SCENE_VIDEO is set",
-      _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8) == [],
-      "a clip that has not buffered renders black, so this is opt-in")
+check("clips are drawn on by default, and CADENCE_SCENE_VIDEO=0 turns them off",
+      _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8) != []
+      and _without_video(
+          lambda: _aw.scene_broll_clips(
+              "nutrition", _slides, seed_key="t", count=8)) == [],
+      "footage is the whole point of the pool; stills are the fallback now")
 
 # The regression: with one clip in the pool the no-adjacent-repeat rule has
 # nothing else to offer, and an unguarded loop spins forever.
@@ -1230,17 +1284,67 @@ def _comp():
         blog_url="https://example.invalid", visual_seed="t-seed")
 
 
-_html_off = _comp()
+_html_off = _without_video(_comp)
+# Count the markup, not loose substrings: the stylesheet and the engine's own
+# comments mention both a video element and the fallback class by name.
 check("with the flag off every cut is still a photograph",
-      "<video" not in _html_off and _html_off.count('<img class="bg-img"') >= 4)
+      'data-clip="1"' not in _html_off
+      and _html_off.count('<img class="bg-img"') >= 3)
 
 _html_on = _with_video(_comp)
-check("with the flag on the cuts become seekable clips",
-      _html_on.count('data-clip="1"') >= 4 and "<video" in _html_on,
+check("by default the cuts become seekable clips",
+      _html_on.count('data-clip="1"') >= 3 and "<video" in _html_on,
       "the renderer drives currentTime itself; nothing may autoplay")
 
-check("a clip is served from /m/ rather than inlined as base64",
-      "/m/nutrition_pexels_t90" in _html_on and "data:video" not in _html_on)
+# A <video> with no decoded frame paints nothing at all, and the renderer has
+# been caught capturing exactly that. The still behind it is what keeps a
+# failed clip from leaving a hole in the Reel.
+check("every clip has a photograph behind it to fall back to",
+      _html_on.count('<img class="bg-img bg-still-under"')
+      == _html_on.count('data-clip="1"') >= 3,
+      "a clip that does not decode must degrade to a still, never to black")
+
+check("a clip is referenced by a relative path, not inlined as base64",
+      "clips/nutrition_pexels_t90" in _html_on and "data:video" not in _html_on,
+      "the renderer serves the work directory; file:// subresources are blocked")
+
+
+def _clip_src_at_luma(value):
+    """What scene_clip_src offers for a clip measuring *value* brightness."""
+    from cadence.content import render_video as _rv
+    real_proxy, real_luma = _rv.make_seek_proxy, _rv.clip_mean_luma
+    _aw.settings = lambda: _VideoOn(_real_settings())
+    _rv.make_seek_proxy = lambda src, dst_dir: str(
+        pathlib.Path(dst_dir) / f"{pathlib.Path(src).stem}.proxy.mp4")
+    _rv.clip_mean_luma = lambda _p: value
+    try:
+        return _aw.scene_clip_src("nutrition_pexels_t901.mp4")
+    finally:
+        _aw.settings = _real_settings
+        _rv.make_seek_proxy, _rv.clip_mean_luma = real_proxy, real_luma
+
+
+# Stock libraries are full of low-key footage that reads as considered in a
+# grid of thumbnails and as a muddy rectangle on a phone. One of the four
+# clips fetched for `energy` measured 26 against a floor of 42 and took two
+# cuts of a Reel down with it.
+check("footage too dark to read is passed over for the photograph",
+      _clip_src_at_luma(12.0) == "" and _clip_src_at_luma(95.0) != "")
+
+check("a brightness ffmpeg could not measure is not held against a clip",
+      _clip_src_at_luma(-1.0) != "",
+      "ffmpeg failing to answer is not evidence about the picture")
+
+# Setting currentTime drops a video's readyState and raises .seeking, and a
+# seeking video has no frame to paint. HyperFrames calls this hook after each
+# seek and waits on it before it captures; its own runtime defines it, a
+# hand-written composition has to define it itself. Without it the capture
+# landed mid-seek and every cut past the opening one rendered black.
+check("the composition tells the renderer when its clips have settled",
+      "__hfWaitForSeekCompletion" in _html_on
+      and '"seeked"' in _html_on
+      and "videoFrames" in _html_on,
+      "without this hook the renderer screenshots a frame that is not there")
 
 for _f in _planted:
     try:

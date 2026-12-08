@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from typing import Any
 
 import httpx
@@ -315,10 +316,21 @@ def resolve_visual_cues(
 
 def _group_karaoke_phrases(
     word_events: list[dict[str, Any]],
-    group_size: int = 2,
-    max_chars: int = 14,
+    group_size: int = 5,
+    max_chars: int = 34,
 ) -> list[dict[str, Any]]:
-    """Group WordBoundary timestamps into DgIS-YrAkxf style 1-3 word centered bursts.
+    """Group WordBoundary timestamps into readable clauses.
+
+    This used to emit one-to-three word bursts at 84px in the dead centre of
+    the frame. That is the house style of every auto-generated Reel on the
+    platform, and it costs twice: a viewer recognises it in well under a
+    second and keeps scrolling, and the text that is left is not a sentence,
+    it is a stutter - "staples", "ready", "page" - which carries no meaning on
+    its own and so gives nobody a reason to stay for the next word.
+
+    Grouping to a clause means the caption says something. It also means it
+    changes about twice a second instead of five times, which is what stops
+    the film feeling frantic.
 
     Covers every scene continuously from t=0.0 through the closing CTA, bridges
     tiny inter-word silences so text never blinks blank between beats, and keeps
@@ -573,7 +585,7 @@ _TIMELINE_ENGINE_JS = r"""
     }
     var txt = parts.join(" ");
     var maxLenWord = parts.reduce(function(m, w){ return Math.max(m, w.length); }, 0);
-    if (txt.length > 13 || maxLenWord >= 10) voDock.classList.add("vo-compact");
+    if (txt.length > 30 || maxLenWord >= 13) voDock.classList.add("vo-compact");
     else voDock.classList.remove("vo-compact");
 
     voDock.style.opacity = "1";
@@ -618,6 +630,62 @@ _TIMELINE_ENGINE_JS = r"""
   renderAt(0);
   window.__timelines = window.__timelines || {};
   window.__timelines[stage.getAttribute("data-composition-id")] = tl;
+
+  // The renderer calls this after every seek and waits on it before it
+  // captures the frame. HyperFrames' own runtime defines it; a hand-written
+  // composition like this one has to define it itself, and until now did not
+  // - so the seek-settle step did nothing and the capture landed while the
+  // clip layers were still seeking. A seeking <video> has no current frame,
+  // which is exactly why every cut past the opening one came out black while
+  // the source clips measured bright on disk. Setting currentTime drops
+  // readyState from 4 to 1 and raises .seeking; we wait for that to unwind,
+  // then give the compositor two frames to actually paint it.
+  window.__hfWaitForSeekCompletion = function(barrier){
+    var opts = barrier || {};
+    if (opts.videoFrames === false) return Promise.resolve();
+    var timeoutMs = Number(opts.timeoutMs);
+    if (!isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = 2000;
+    var vids = Array.prototype.slice.call(
+      document.querySelectorAll("video[data-clip]"));
+    return Promise.all(vids.map(function(v){
+      return new Promise(function(resolve){
+        var done = false, timer = 0;
+        function finish(){
+          if (done) return;
+          done = true;
+          v.removeEventListener("seeked", finish);
+          v.removeEventListener("error", finish);
+          v.removeEventListener("loadeddata", finish);
+          v.removeEventListener("canplay", finish);
+          if (timer) clearTimeout(timer);
+          resolve();
+        }
+        // Already parked on a decoded frame: nothing to wait for.
+        if (!v.seeking && v.readyState >= 2) { resolve(); return; }
+        // A clip that never decodes must not hang the whole render. The
+        // still underneath it covers that case, so a timeout is a soft loss.
+        timer = setTimeout(finish, timeoutMs);
+        v.addEventListener("seeked", finish);
+        v.addEventListener("error", finish);
+        // Mid-render the browser can drop a clip's decoded data entirely,
+        // which leaves it with nothing loaded and no seek outstanding - so
+        // "seeked" would never arrive. Wait for the data instead, and nudge
+        // a source that has gone idle back into loading.
+        if (v.readyState < 2) {
+          v.addEventListener("loadeddata", finish);
+          v.addEventListener("canplay", finish);
+          if (v.networkState === 0 || v.networkState === 3) {
+            try { v.load(); } catch (e) {}
+          }
+        }
+      });
+    })).then(function(){
+      return new Promise(function(r){
+        if (typeof requestAnimationFrame !== "function") { r(); return; }
+        requestAnimationFrame(function(){ requestAnimationFrame(r); });
+      });
+    });
+  };
 })();
 """
 
@@ -663,12 +731,19 @@ def build_composition(
     total_s = round(max(4.0, sum(durs)), 2)
 
     phrases = _group_karaoke_phrases(vo_words) if vo_words else _fallback_phrases_from_slides(trimmed, durs)
-    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=8, phrases=phrases)
+    # Roughly one cut every two and a half seconds, rather than a flat eight.
+    # Eight cuts across a thirteen second Reel is a new picture every 1.6s,
+    # which never lets a shot mean anything - the viewer is shown a kitchen, a
+    # desk and a gym before the first sentence finishes, so none of them
+    # register and the film reads as stock footage shuffled to a timer. At
+    # this spacing a shot is on screen long enough to be looked at.
+    num_cuts = max(3, min(6, round(total_s / 2.5)))
+    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=num_cuts, phrases=phrases)
     cuts_attr = _html.escape(json.dumps(media_cuts), quote=True)
     phrases_json = _html.escape(json.dumps(phrases), quote=False)
 
     media_html, sections_html = build_story_scenes(
-        family, topic=topic, pal=pal, slides=trimmed, durs=durs,
+        family, topic=topic, pal=pal, slides=trimmed, durs=durs, num_cuts=num_cuts,
         blog_url=blog_url or getattr(brand, "blog_url", ""),
         visual_seed=visual_seed,
     )
@@ -706,20 +781,26 @@ def build_composition(
 
   .scene {{ position: absolute; inset: 0; opacity: 0; z-index: 20; pointer-events: none; }}
 
-  /* Centered 1-3 Word Bold White Kinetic Captions (DgIS-YrAkxf Style Pattern) */
+  /* Spoken captions, sitting in the lower third like a caption and not like a
+     billboard. The old rule put 84px/800-weight text through the middle of
+     every frame, which buried the footage behind the words and announced the
+     Reel as machine-made before it had said anything. Down here the picture
+     is the picture and the words support it, which is the arrangement every
+     piece of film that people actually watch has used. */
   #vo-karaoke {{
     position: absolute;
-    left: 72px; right: 72px; top: 50%;
-    transform: translateY(-50%);
+    left: 96px; right: 96px; bottom: 430px;
     text-align: center; z-index: 65; pointer-events: none;
     font-family: "Inter", "Segoe UI", Arial, sans-serif;
-    font-size: 84px; font-weight: 800; line-height: 1.06; letter-spacing: -0.03em;
+    font-size: 56px; font-weight: 700; line-height: 1.22; letter-spacing: -0.015em;
     color: #FFFFFF;
-    text-shadow: 0 4px 22px rgba(0,0,0,0.78), 0 1px 5px rgba(0,0,0,0.94), 0 0 42px rgba(0,0,0,0.44);
+    /* One close shadow to hold it off bright footage, not three stacked
+       glows. The triple shadow was doing the job a scrim should do. */
+    text-shadow: 0 2px 10px rgba(0,0,0,0.70), 0 1px 3px rgba(0,0,0,0.85);
     opacity: 1;
     word-wrap: break-word;
   }}
-  #vo-karaoke.vo-compact {{ font-size: 68px; line-height: 1.08; }}
+  #vo-karaoke.vo-compact {{ font-size: 48px; line-height: 1.24; }}
 
   /* The opening hook. It owns frame 0 on its own: renderCaptions holds the
      karaoke dark until data-hook-until, so the hook and the word bursts never
@@ -737,7 +818,14 @@ def build_composition(
     word-wrap: break-word;
   }}
   /* A clip has to fill the frame exactly as the still it replaces does. */
-  .bg-clip {{ object-fit: cover; width: 100%; height: 100%; display: block; }}
+  /* A clip and the still it falls back to occupy the same box rather than
+     stacking down the page, the clip on top. .bg-img is a plain block in the
+     photograph-only case, so the positioning lives on these two classes. */
+  .bg-still-under {{ position: absolute; inset: 0; z-index: 1; }}
+  .bg-clip {{
+    position: absolute; inset: 0; z-index: 2;
+    object-fit: cover; width: 100%; height: 100%; display: block;
+  }}
 
   .story-hook.hook-md {{ font-size: 72px; letter-spacing: -0.03em; }}
   .story-hook.hook-sm {{ font-size: 60px; letter-spacing: -0.025em; line-height: 1.08; }}
@@ -829,6 +917,40 @@ def _render_via_local_cli(html: str, name: str, *, fmt: str, fps: int,
     with tempfile.TemporaryDirectory(prefix="cadence-hf-", ignore_cleanup_errors=True) as tmp:
         work = pathlib.Path(tmp)
         (work / "index.html").write_text(html, encoding="utf-8")
+
+        # Stage every clip the composition asks for beside the page it is
+        # asked from. HyperFrames serves this directory, so `clips/x.mp4` is
+        # same-origin and loads; an absolute file:// URL from the same served
+        # page does not, and fails without raising anything we could see.
+        staged = 0
+        for ref in sorted(set(re.findall(
+                r'src="clips/([^"]+)"', html))):
+            name_only = urllib.parse.unquote(ref)
+            source = settings().media_path / name_only
+            if not source.exists():
+                continue
+            target = work / "clips" / name_only
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(source, target)
+                staged += 1
+            except OSError:
+                continue
+        if staged:
+            log_event(f"staged {staged} clip(s) for the renderer",
+                      scope="render", level="debug")
+
+        # Set CADENCE_RENDER_DEBUG_DIR to keep a copy of exactly what the
+        # renderer was handed. The work directory is a temp tree that goes
+        # away on return, which makes a bad frame impossible to chase.
+        debug_dir = os.environ.get("CADENCE_RENDER_DEBUG_DIR", "").strip()
+        if debug_dir:
+            try:
+                dbg = pathlib.Path(debug_dir) / safe
+                shutil.rmtree(dbg, ignore_errors=True)
+                shutil.copytree(work, dbg)
+            except OSError:
+                pass
 
         args = [
             *cli, "render", str(work),

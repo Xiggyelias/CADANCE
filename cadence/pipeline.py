@@ -724,14 +724,26 @@ def _render_post_locked(post_id: int) -> bool:
                     )
                     if use_preview_bed and bed_path:
                         choice.baked_music = True
-                    # Keep preview bed whisper-soft under spoken narration (~8-12%)
-                    bed_gain = max(0.08, min(0.14, choice.audio_volume / 100.0 + 0.04))
+                    # The bed used to be held at 8-14%, which is not quiet
+                    # music, it is no music: by the time the ducker had also
+                    # pulled it down under the voice there was nothing left,
+                    # and the narration sat dry over silence. That is a large
+                    # part of why these feel unmade.
+                    #
+                    # Give the bed a real level and let the sidechain do the
+                    # separating. It is audible in the gaps between phrases,
+                    # it gets out of the way the moment anyone speaks, and the
+                    # two never compete - which is what blending means.
+                    bed_gain = max(0.26, min(0.40, choice.audio_volume / 100.0 + 0.18))
                     return render_video.mix_voiceover_and_music(
                         mp4_path,
                         vo_plan.audio_path,
                         music_path=(bed_path if use_preview_bed else None),
                         music_volume=bed_gain,
-                        cut_times=list(cues["cut_times"]),
+                        # No whoosh on every cut. A transition sound effect per
+                        # shot is the audio half of the same tell the captions
+                        # were - it announces an edit instead of making one.
+                        cut_times=None,
                     )
                 if bed_path and use_preview_bed:
                     choice.baked_music = True

@@ -877,7 +877,15 @@ def mix_voiceover_and_music(
             f"afade=t=out:st={fade_out_at:.3f}:d=0.80,"
             f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bgm]"
         )
-        parts.append("[bgm][vo_sc]sidechaincompress=threshold=0.02:ratio=3.0:attack=35:release=280[bgm_ducked]")
+        # Deeper, slower-releasing duck now that the bed has a real level.
+        # Ratio 3 against a bed already faded to a whisper did nothing you
+        # could hear; against an audible bed it has to actually carve a hole
+        # for the voice. The slower release lets the music come back up
+        # between phrases rather than pumping on every syllable, which is the
+        # difference between a mix and a machine riding a fader.
+        parts.append(
+            "[bgm][vo_sc]sidechaincompress="
+            "threshold=0.016:ratio=9:attack=18:release=420:makeup=1[bgm_ducked]")
         mix_inputs.append("[bgm_ducked]")
     else:
         parts.append(f"{vo_chain}[vo_mix]")
@@ -915,3 +923,109 @@ def mix_voiceover_and_music(
     elif tmp.exists():
         tmp.unlink(missing_ok=True)
     return str(vid)
+
+
+# ── render proxies: clips a browser can actually seek ───────────────────────
+# Cuts land every two and a half to three seconds, so seven covers the
+# longest one a Reel can produce with margin. Past the end the composition
+# wraps with a modulo, which would show the clip restarting mid-cut.
+PROXY_MAX_S = 7.0
+# Full phone resolution. These were briefly 720x1280 while the later cuts
+# were rendering black and decode pressure looked like the cause; the real
+# fault was the renderer capturing mid-seek (see __hfWaitForSeekCompletion
+# in render_hyperframes), and shrinking them only made it worse. Every frame
+# of an all-intra proxy is a keyframe, so these files are large for their
+# length - that is the point, it is what makes them seekable.
+PROXY_W, PROXY_H = 1080, 1920
+
+
+def make_seek_proxy(src: str | pathlib.Path, dst_dir: str | pathlib.Path) -> str:
+    """Return an all-intra, phone-shaped copy of *src*, building it if needed.
+
+    Stock clips arrive as 1080p landscape H.264 at four or five megabits with
+    keyframes seconds apart. The composition seeks a clip rather than playing
+    it - the renderer owns the clock - and seeking into a file like that means
+    fetching the previous keyframe and decoding forward to the wanted frame,
+    every frame. The decode never finishes before the capture, so the layer
+    paints black and the finished Reel is a caption over nothing. That is not
+    a buffering race to be waited out; it is the wrong file.
+
+    An all-intra proxy (`-g 1`) has a keyframe at every frame, so a seek is a
+    single decode and lands immediately. Cropped to 9:16 here too, so the
+    browser is not also rescaling 1920x1080 on every paint.
+    """
+    src_p, out_dir = pathlib.Path(src), pathlib.Path(dst_dir)
+    if not src_p.exists() or not ffmpeg_available():
+        return ""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / f"{src_p.stem}.proxy.mp4"
+    if dst.exists() and dst.stat().st_size > 1000 and dst.stat().st_mtime >= src_p.stat().st_mtime:
+        return str(dst)
+
+    cmd = [
+        settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+        "-t", f"{PROXY_MAX_S:.2f}", "-i", str(src_p),
+        "-vf", (f"scale={PROXY_W}:{PROXY_H}:force_original_aspect_ratio=increase,"
+                f"crop={PROXY_W}:{PROXY_H},fps=24"),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+        "-g", "1", "-keyint_min", "1", "-sc_threshold", "0",
+        "-pix_fmt", "yuv420p", "-an",
+        "-threads", str(max(1, settings().ffmpeg_threads)), str(dst),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0 or not dst.exists() or dst.stat().st_size < 1000:
+        dst.unlink(missing_ok=True)
+        return ""
+    return str(dst)
+
+
+# Below this the footage is too dark to read a caption against, let alone to
+# stop a thumb. Stock libraries are full of moody low-key clips that look
+# considered in a grid of thumbnails and arrive as a muddy rectangle on a
+# phone at arm's length. The stills the system draws from sit around 78-87,
+# and render_image already lifts a dark photograph to a floor rather than
+# shipping it; a clip cannot be lifted without washing out, so it is simply
+# passed over and the photograph takes that cut instead.
+CLIP_LUMA_FLOOR = 42.0
+
+
+def clip_mean_luma(path: str | pathlib.Path) -> float:
+    """Mean brightness of a clip, 0-255, or -1.0 when it cannot be measured.
+
+    Cached in a sidecar beside the proxy: this shells out to ffmpeg, and a
+    Reel asks about the same handful of clips over and over.
+    """
+    p = pathlib.Path(path)
+    if not p.exists() or not ffmpeg_available():
+        return -1.0
+    side = p.with_suffix(p.suffix + ".luma")
+    try:
+        if side.exists() and side.stat().st_mtime >= p.stat().st_mtime:
+            return float(side.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pass
+
+    # A handful of 32x32 greyscale frames spread across the clip: enough to
+    # tell dim footage from a merely dark opening shot, and nearly free.
+    cmd = [
+        settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+        "-i", str(p),
+        "-vf", "fps=2,scale=32:32,format=gray",
+        "-frames:v", "12", "-f", "rawvideo", "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return -1.0
+    raw = proc.stdout or b""
+    if proc.returncode != 0 or not raw:
+        return -1.0
+    value = sum(raw) / len(raw)
+    try:
+        side.write_text(f"{value:.2f}", encoding="utf-8")
+    except OSError:
+        pass
+    return value

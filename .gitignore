@@ -17,3 +17,19 @@ graphify-out/
 .DS_Store
 Thumbs.db
 !deploy/files/README.md
+
+# Stock clips and photos pulled from a provider at run time. The built-in
+# library under cadence/assets/scenes is committed; anything fetched is not.
+# 28 Coverr clips alone are 248 MB, and they are reproducible with
+# `python run.py fetch-scenes --coverr`, so they belong on the machine that
+# renders rather than in everybody's clone.
+cadence/assets/scenes/*.mp4
+cadence/assets/scenes/*_coverr_*
+cadence/assets/scenes/*_pexels_*
+cadence/assets/scenes/*_pixabay_*
+
+# The licence manifest for those fetched clips. It only ever describes files
+# that are themselves ignored above, and it is rewritten by fetch-scenes, so
+# it lives beside them on the render machine. Attribution still reaches the
+# caption from this file at render time.
+cadence/assets/scenes/scenes.json

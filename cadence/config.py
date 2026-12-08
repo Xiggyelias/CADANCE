@@ -99,7 +99,15 @@ class Settings(BaseSettings):
     # of the real renderer: HyperFrames composites video happily, but a clip
     # that has not buffered renders as a black frame rather than an error, so
     # this is not a flag to turn on blind.
-    scene_video: bool = Field(False, alias="CADENCE_SCENE_VIDEO")
+    # On by default now. The caution below still holds, which is why the clip
+    # layer seeks rather than plays and why a missing file falls back to the
+    # still: a half-stocked pool lifts the cuts it can instead of holding the
+    # whole Reel back. But a Reel built from photographs that slowly zoom is
+    # recognisable as a slideshow in about a second, and no amount of writing
+    # rescues it. Footage that moves is the difference between something made
+    # and something assembled.
+    scene_video: bool = Field(True, alias="CADENCE_SCENE_VIDEO")
+    assets_dir: str = Field("", alias="CADENCE_ASSETS_DIR")
     groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
 
     # media
@@ -147,6 +155,19 @@ class Settings(BaseSettings):
 
     @property
     def assets_path(self) -> pathlib.Path:
+        # Overridable so a test run can be pointed at a scratch copy. It was
+        # not, and the scene-library tests write and unlink inside it - which
+        # meant `python run.py test` silently deleted every fetched clip and
+        # the manifest recording what licence each one came under. 248 MB of
+        # footage and its provenance, gone, on a machine whose only job is to
+        # render. A test may not reach into the library the product uses.
+        override = (self.assets_dir or "").strip()
+        if override:
+            p = pathlib.Path(override)
+            if not p.is_absolute():
+                p = ROOT / p
+            p.mkdir(parents=True, exist_ok=True)
+            return p
         return ROOT / "cadence" / "assets"
 
     @property

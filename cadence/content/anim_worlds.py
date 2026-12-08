@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html as _html
+import pathlib
 import random
 import shutil
 import urllib.parse
@@ -363,27 +364,76 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big") % pool_size
 
 
-def scene_clip_src(filename: str) -> str:
-    """A URL the renderer can fetch a clip from.
+# Where clip proxies are staged inside the HyperFrames render directory, and
+# the prefix the composition references them by.
+CLIP_STAGE_DIR = "clips"
 
-    Stills are inlined as data URIs. Clips cannot be: eight of them would put
-    tens of megabytes of base64 inside one HTML document. They are copied into
-    the media directory and served from the public /m/ route instead - the same
-    path Instagram already downloads the finished Reel from, and the one
-    HyperFrames localises to disk before it starts rendering.
+
+def remote_render_wanted() -> bool:
+    """True when the sidecar will render, so local file paths are useless."""
+    return bool((settings().hyperframes_url or "").strip())
+
+
+def scene_clip_src(filename: str) -> str:
+    """A URL the renderer can fetch a clip from, or "" to use the photograph.
+
+    There are exactly two cases, and they want different things.
+
+    The sidecar renders on another machine, which cannot see this disk, so it
+    gets the delivery file over the public /m/ route - the same path Instagram
+    downloads the finished Reel from.
+
+    A local Chrome gets a seek-friendly proxy by *relative* path. Both halves
+    of that matter. The composition seeks a clip rather than playing it, and a
+    stock 1080p clip with keyframes seconds apart cannot be seeked fast enough
+    to paint (see render_video.make_seek_proxy). And HyperFrames renders a
+    directory by serving it over http, where a page may not load a file://
+    subresource - the browser refuses it silently, with no network error to
+    log, which is why the clip layer came out black even with a working
+    decoder and a bright source file. A relative path is same-origin;
+    _render_via_local_cli stages the proxy into the render directory under
+    clips/ so the name resolves.
+
+    When no proxy can be built there is no clip to show, and saying so lets
+    the still take the cut. The alternative - handing back a /m/ URL that only
+    resolves while the web server happens to be up - is worse than it looks:
+    HyperFrames fails the whole composition on the first asset it cannot
+    fetch, and the Reel falls back to the weaker built-in renderer with no
+    sign anything went wrong except the file name.
     """
     src = settings().assets_path / "scenes" / filename
-    dst = settings().media_path / filename
-    try:
-        if src.exists() and (not dst.exists() or dst.stat().st_size != src.stat().st_size):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-    except OSError:
-        pass
-    root = (settings().public_url or "").rstrip("/")
-    if root:
+
+    if remote_render_wanted():
+        root = (settings().public_url or "").rstrip("/")
+        if not root:
+            return ""
+        dst = settings().media_path / filename
+        try:
+            if src.exists() and (
+                    not dst.exists() or dst.stat().st_size != src.stat().st_size):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        except OSError:
+            return ""
         return f"{root}/m/{urllib.parse.quote(filename)}"
-    return dst.as_uri() if dst.exists() else ""
+
+    try:
+        from . import render_video as _rv
+        proxy = _rv.make_seek_proxy(src, settings().media_path)
+    except Exception:
+        return ""
+    if not proxy:
+        return ""
+    # Footage too dark to read beats no footage at all only in theory. A
+    # measurement that fails comes back negative and is not held against the
+    # clip - ffmpeg not answering is not evidence about the picture.
+    try:
+        luma = _rv.clip_mean_luma(proxy)
+    except Exception:
+        luma = -1.0
+    if 0.0 <= luma < _rv.CLIP_LUMA_FLOOR:
+        return ""
+    return f"{CLIP_STAGE_DIR}/{urllib.parse.quote(pathlib.Path(proxy).name)}"
 
 
 def effective_topic(topic: str, slides: list[dict[str, Any]] | None = None) -> str:
@@ -846,7 +896,16 @@ def _build_full_bleed_cinema(
         clip = clips[idx_cut] if idx_cut < len(clips) else ""
         clip_src = scene_clip_src(clip) if clip else ""
         if clip_src:
-            layer = (f'      <video class="bg-img bg-clip" src="{clip_src}" '
+            # The photograph stays underneath the clip, always. A <video> that
+            # has not decoded a frame paints nothing, and the renderer has
+            # been caught capturing exactly that - the later cuts of a Reel
+            # came out black while the clips measured bright on disk and the
+            # same page drove correctly in a live browser. With the still
+            # beneath it the worst case is a photographic cut instead of a
+            # hole, and when the clip does decode it covers the still
+            # completely, so this costs nothing anyone can see.
+            layer = (f'      <img class="bg-img bg-still-under" src="{uri}" alt="">\n'
+                     f'      <video class="bg-img bg-clip" src="{clip_src}" '
                      f'muted playsinline preload="auto" data-clip="1"></video>')
         else:
             layer = f'      <img class="bg-img" src="{uri}" alt="">'
@@ -917,6 +976,7 @@ def build_story_scenes(
     durs: list[float],
     blog_url: str = "",
     visual_seed: str = "",
+    num_cuts: int = 8,
 ) -> tuple[str, str]:
     """Unified Full-Bleed Editorial Multi-Cut Pattern across every Reel.
 
@@ -941,9 +1001,15 @@ def build_story_scenes(
 
     seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
     pal = pick_visual_palette(topic, seed_key=seed_key)
-    cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=8)
+    # Exactly as many backgrounds as there are cuts. These were pinned at
+    # eight while the cut count became adaptive, so a five-cut Reel still
+    # built eight layers - and the three spare ones fell outside the cut
+    # table, took their timing from a different formula, and blacked out the
+    # second half of the film.
+    n_cuts = max(1, int(num_cuts or 8))
+    cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=n_cuts)
     uris = [load_scene_data_uri(f) for f in cuts]
-    clips = scene_broll_clips(topic, slides, seed_key=seed_key, count=8)
+    clips = scene_broll_clips(topic, slides, seed_key=seed_key, count=n_cuts)
 
     # No padding to four. The composition's total length is the sum of the
     # real durations, so a padded fifth-of-a-film scene starts after the video
