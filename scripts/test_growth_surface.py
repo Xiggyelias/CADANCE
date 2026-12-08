@@ -892,6 +892,60 @@ check("is_finished_advice reads the line, not the first word",
 
 
 
+section("A label the learner can trust")
+
+check("a hook filed as a number must hold a number",
+      not _hk.style_matches("number", "The marathon myth")
+      and _hk.style_matches("number", "Three things cancel it out."))
+check("a clock time is a moment, not a quantity",
+      not _hk.style_matches("number", "It always hits at 3pm at your desk.")
+      and _hk.detect_style("It always hits at 3pm at your desk.") == "time_anchor")
+check("a count outranks an ambient time of day",
+      _hk.detect_style("Three things cancel out your morning routine.") == "number",
+      "otherwise the word morning sends a list to a time-anchor template")
+check("identity means a stance, not the word your",
+      _hk.detect_style("Eat slowly and chew your food thoroughly.") == "plain"
+      and _hk.detect_style(
+          "If you have ever called a coffee a meal, this is for you.") == "identity")
+check("an earned label is left alone",
+      _hk.honest_style("question", "How long does this actually take?") == "question")
+check("an unearned label is corrected to what was really shown",
+      _hk.honest_style("number", "The marathon myth") == "myth",
+      "the arm is credited for what the viewer saw, not what was ordered")
+
+
+section("Long enough to read")
+
+from cadence.content import render_hyperframes as _rh      # noqa: E402
+
+_pace_slides = [
+    {"text": "Everything in this routine works. One thing cancels it out.",
+     "type": "hook"},
+    {"text": "Thirty grams of protein before ten in the morning", "type": "body"},
+    {"text": "Steadier energy, fewer cravings by three", "type": "body"},
+    {"text": "Full breakdown on the blog", "type": "cta"},
+]
+_durs = _rh._scene_durations(_pace_slides)
+_need = 0.6 + len(_pace_slides[0]["text"].split()) / 2.6
+_hold = _aw._hook_hold_seconds(_pace_slides[0]["text"], _durs[0])
+
+check("a ten-word hook gets long enough on screen to be read",
+      _hold + 0.01 >= _need,
+      "84px type reads at about 2.6 words a second, not 4.2")
+check("the opening card never outlives its own cut",
+      _hold <= _durs[0] + 0.01)
+check("a short hook is not padded out to match",
+      _rh._scene_durations(
+          [{"text": "The mirror feels like a liar.", "type": "hook"}]
+          + _pace_slides[1:])[0] < _durs[0],
+      "it lengthens for the hook that needs it, not for every hook")
+check("the film still fits the Reel budget",
+      sum(_durs) <= _rh.MAX_REEL_S)
+check("there is a beat of silence before the first spoken word",
+      _vo.LEAD_IN_S > 0)
+
+
+
 section("Importing by hand")
 
 import pathlib as _pl                                      # noqa: E402

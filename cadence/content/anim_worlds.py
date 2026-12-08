@@ -758,7 +758,11 @@ def _hook_hold_seconds(title0: Any, scene0_dur: float) -> float:
         text = str(title0 or "")
     words = len([w for w in text.split() if w])
     want = 0.6 + words / 2.6
-    ceiling = max(1.2, min(float(scene0_dur or 3.5), 3.2))
+    # The old ceiling was a flat 3.2s, which clipped any hook past about
+    # seven words no matter how long scene 0 actually ran. Scene 0 is now
+    # sized to its own reading time, so the card may use all of it: the only
+    # rule left is that the hook never outlives its own cut.
+    ceiling = max(1.2, min(float(scene0_dur or 3.5), 5.0))
     return round(max(1.4, min(want, ceiling)), 2)
 
 

@@ -64,6 +64,11 @@ SLIDE_S = 2.4
 GIF_LOOP_SLIDE_S = 1.9
 MAX_REEL_S = 16.5
 
+# The longest the opening card will be held for the sake of reading it. Past
+# this a hook is too long to be a hook, and the answer is a shorter line
+# rather than a slower film.
+READ_FLOOR_MAX_S = 5.0
+
 
 class HyperFramesUnavailable(RuntimeError):
     """Raised when HyperFrames cannot take the job. Always caught by pipeline."""
@@ -217,8 +222,22 @@ def _scene_durations(
     gif_compact: bool = False,
     voice_durs: list[float] | None = None,
 ) -> list[float]:
+    # Body copy is skimmed at roughly 4.2 words a second. The opening card is
+    # not skimmed - it is 84px type that a stranger reads cold, at about 2.6
+    # words a second, while deciding whether to stay. Sizing scene 0 on the
+    # skim rate and then capping it at 3.8s gave a ten-word hook 3.2 seconds
+    # of screen for a 4.4 second read, so the strongest openings - the ones
+    # that run two clauses and turn - were cut off mid-sentence. That is the
+    # "rushed" feeling: not the cutting, the reading.
+    def _read_floor(text: str) -> float:
+        n = max(1, len(str(text or "").split()))
+        return min(READ_FLOOR_MAX_S, 0.6 + n / 2.6)
+
     if not gif_compact and voice_durs and len(voice_durs) == len(slides):
-        return [round(max(2.4, float(d)), 2) for d in voice_durs]
+        out = [round(max(2.4, float(d)), 2) for d in voice_durs]
+        if out and slides:
+            out[0] = round(max(out[0], _read_floor(slides[0].get("text", ""))), 2)
+        return out
 
     durs: list[float] = []
     for i, s in enumerate(slides):
@@ -228,6 +247,8 @@ def _scene_durations(
         else:
             base = 2.3 if i == 0 else 2.2
             d = max(base, min(3.8, 1.7 + words / 4.2))
+            if i == 0:
+                d = max(d, _read_floor(s.get("text", "")))
         durs.append(round(d, 2))
     cap = 8.8 if gif_compact else MAX_REEL_S
     total = sum(durs)

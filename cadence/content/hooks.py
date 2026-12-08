@@ -238,6 +238,82 @@ def first_frame_ok(text: str) -> tuple[bool, str]:
     return True, ""
 
 
+# The bandit picks a hook style, the writer then writes against the source it
+# has, and nobody ever checked that the line delivered the style. "The
+# marathon myth" is filed as `number` and holds no number. That costs twice:
+# the learner credits or blames an arm for a line that was never that style,
+# and choose_archetype reads the same label to pick the visual world - a
+# `number` hook is sent to checklist_card or data_pulse, which are built to
+# show a figure that is not there.
+#
+# A style is only claimed when its signature is actually on the frame.
+_SIGNATURE = {
+    # A clock time is not a quantity. "It always hits at 3pm" is a time
+    # anchor; counting its 3 as a number sends it to a stat template.
+    "number": re.compile(
+        r"(?i)(\d+(?!\s?(?:am|pm)\b)|"
+        r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\b)"),
+    "question": re.compile(r"\?"),
+    "myth": re.compile(
+        r"(?i)\b(myth|everyone (?:says|thinks)|told|supposed to|actually|"
+        r"isn(?:'|’)t|not true|wrong)\b"),
+    "time_anchor": re.compile(
+        r"(?i)(\b\d{1,2}\s?(?:am|pm)\b|\b(morning|afternoon|evening|night|"
+        r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)"),
+    # Identity is a stance - "this is about people like you" - not merely the
+    # word "your". "Eat slowly and chew your food" addresses nobody in
+    # particular, and counting it as identity hands the arm a credit it never
+    # earned.
+    "identity": re.compile(
+        r"(?i)(\bif you\b|\byou(?:'|’)(?:ve|re)\b|\byou have ever\b|"
+        r"\bever (?:called|felt|told|tried|been)\b|\bthis is for you\b|"
+        r"\bpeople like (?:you|us)\b)"),
+    "pov": re.compile(r"(?i)(\byou\b|\byour\b)"),
+}
+
+
+# A moment you could set a watch by, as opposed to a time of day in general.
+_STRONG_TIME = re.compile(
+    r"(?i)(\b\d{1,2}\s?(?:am|pm)\b|\b\d{1,2}:\d{2}\b|"
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)")
+
+
+def style_matches(style: str, text: str) -> bool:
+    """Is this line actually the style it is filed under?
+
+    Styles with no checkable signature always match: there is nothing to be
+    wrong about.
+    """
+    sig = _SIGNATURE.get(str(style or "").strip().lower())
+    return True if sig is None else bool(sig.search(str(text or "")))
+
+
+def detect_style(text: str, fallback: str = "plain") -> str:
+    """The style this line really is, for when the claimed one does not fit."""
+    t = " ".join(str(text or "").split())
+    if not t:
+        return fallback
+    # Order matters, and so does strength of evidence. A clock time or a named
+    # weekday pins a line to a moment; "morning" merely tints it, and letting
+    # that outrank a count turns "Three things cancel out your morning
+    # routine" into a time anchor. Strong time first, then the count, then the
+    # ambient signals.
+    if _SIGNATURE["question"].search(t):
+        return "question"
+    if _STRONG_TIME.search(t):
+        return "time_anchor"
+    for style in ("number", "time_anchor", "myth", "identity"):
+        if _SIGNATURE[style].search(t):
+            return style
+    return "plain"
+
+
+def honest_style(style: str, text: str) -> str:
+    """The style to record: the claimed one if earned, else what it really is."""
+    claimed = str(style or "").strip().lower() or "plain"
+    return claimed if style_matches(claimed, text) else detect_style(text, claimed)
+
+
 def promises_payoff_last(style: str) -> bool:
     return style in PAYOFF_LAST
 

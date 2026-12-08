@@ -1491,6 +1491,21 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         atomizer.mark_used(sorted(used_ids))
         return None
 
+    # The arm named a style before a word was written. Record the style the
+    # opening frame actually turned out to be, not the one that was ordered:
+    # the learner credits this label, and choose_archetype picks the visual
+    # world from it, so a `number` hook holding no number is charged to the
+    # wrong arm and sent to a template built to show a figure it hasn't got.
+    shown_hook = str((slides[0].get("text") if slides else "") or "")
+    honest_hook = psych_hooks.honest_style(hook_style, shown_hook)
+    if honest_hook != hook_style:
+        log_event(
+            f"filed this one as {honest_hook}, not {hook_style}: the opening "
+            f"never delivered {hook_style}",
+            scope="strategy", account_id=account_id,
+        )
+        hook_style = honest_hook
+
     try:
         post_id = ex(
             """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
