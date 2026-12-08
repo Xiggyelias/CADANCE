@@ -475,6 +475,8 @@ _TIMELINE_ENGINE_JS = r"""
   var voDock = document.getElementById("vo-karaoke");
   var hookEl = document.getElementById("hook-card");
   var hookUntil = hookEl ? (parseFloat(hookEl.getAttribute("data-hook-until") || "0") || 0) : 0;
+  var ctaEl = document.getElementById("cta-pill");
+  var ctaFrom = ctaEl ? (parseFloat(ctaEl.getAttribute("data-cta-from") || "0") || 0) : 0;
 
   var phrases = [];
   var rawPhrases = document.getElementById("vo-phrases-data");
@@ -596,6 +598,13 @@ _TIMELINE_ENGINE_JS = r"""
              : (gt >= hookUntil) ? 0
              : 1 - (gt - (hookUntil - fade)) / fade;
       hookEl.style.opacity = clamp01(hv).toFixed(3);
+    }
+    if (ctaEl) {
+      // The call to action lives outside the <section> tracks, so it is this
+      // function's job to time it. Fades in over the closing scene and stays.
+      var cfade = 0.35;
+      var cv = (gt <= ctaFrom) ? 0 : (gt - ctaFrom) / cfade;
+      ctaEl.style.opacity = clamp01(cv).toFixed(3);
     }
     renderCaptions(gt);
   }
@@ -742,6 +751,9 @@ def build_composition(
      comment-to-DM funnel waits on. Bottom-anchored, clear of the centred
      captions, and readable over bright photography without a slab. */
   .story-cta-pill {{
+    /* Hidden until renderAt fades it in at the closing scene - it is no longer
+       inside a <section>, so nothing else controls when it appears. */
+    opacity: 0;
     position: absolute; left: 90px; right: 90px; bottom: 210px;
     z-index: 70; pointer-events: none; text-align: center;
     font-family: "Inter", "Segoe UI", Arial, sans-serif;

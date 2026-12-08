@@ -984,6 +984,35 @@ check("with no keyword there is nothing to ask for",
       == "Keep a condiment prepped.")
 
 
+section("The ask is actually on screen")
+
+_bs_slides = [
+    {"type": "cover", "text": "Everything in this routine works.", "kicker": "NUTRITION"},
+    {"type": "body", "index": 1, "text": "Thirty grams of protein before ten"},
+    {"type": "body", "index": 2, "text": "Steadier energy by three"},
+    {"type": "cta", "index": 3, "text": "Keep a condiment prepped",
+     "keyword": "PLAYBOOK",
+     "product": {"label": "The Busy Professional's Clean Eating & Meal Prep Playbook"}},
+]
+_media, _sections = _aw.build_story_scenes(
+    "story_cinema", topic="nutrition", pal={}, slides=_bs_slides,
+    durs=[4.0, 3.5, 3.5, 3.5], blog_url="balancebodyblueprint.blogspot.com",
+    visual_seed="t")
+
+check("the closing pill is rendered at all", 'id="cta-pill"' in _sections)
+check("the pill is outside the HyperFrames track sections",
+      _sections.index('id="cta-pill"') > _sections.rindex("</section>"),
+      "sections are HyperFrames' own track schema and it drives their "
+      "visibility; a pill parked inside the closing one is never painted")
+check("the pill knows when the closing scene starts",
+      'data-cta-from="11.00"' in _sections,
+      "renderAt times it from here, since no section does")
+check("the book is named on the closing frame",
+      "Clean Eating &amp; Meal Prep Playbook" in _sections)
+check("the hook card still rides inside scene 0",
+      _sections.index("hook-card") < _sections.index("scene-1"))
+
+
 section("The voice sets the pace, not the other way round")
 
 _vd = [2.9, 3.4, 3.1, 2.8]

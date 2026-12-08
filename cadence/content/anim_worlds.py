@@ -749,15 +749,22 @@ def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill",
     book_line = (
         f'<div class="story-cta-book">{_html.escape(label)}</div>' if label else ""
     )
+    # data-layout-ignore, like every other overlay in this composition. The
+    # HyperFrames layout engine claims any element that does not carry it and
+    # lays the element out itself, which moved the pill off the frame - so the
+    # prompt to comment has never once appeared in a rendered Reel, and the
+    # comment-to-DM funnel has been waiting on an ask nobody was ever shown.
+    # The hook card, all eight background cuts and the karaoke dock are all
+    # marked; this was the only overlay that was not.
     if keyword:
         return (
-            f'<div class="{cls}" id="cta-pill">'
+            f'<div class="{cls}" id="cta-pill" data-layout-ignore>'
             f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide'
             f'{book_line}'
             f'</div>'
         )
-    return (f'<div class="{cls}" id="cta-pill">{_html.escape(clean_url)}'
-            f'{book_line}</div>')
+    return (f'<div class="{cls}" id="cta-pill" data-layout-ignore>'
+            f'{_html.escape(clean_url)}{book_line}</div>')
 
 
 def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
@@ -871,14 +878,34 @@ def _build_full_bleed_cinema(
     cursor = 0.0
     sections: list[str] = []
     last = len(durs[:4]) - 1
+    cta_from = 0.0
     for idx, dur in enumerate(durs[:4]):
-        body = (hook_html if idx == 0 else "") + (cta_html if idx == last else "")
+        if idx == last:
+            cta_from = cursor
+        body = hook_html if idx == 0 else ""
         sections.append(
             f'<section class="scene clip" id="scene-{idx}" data-start="{cursor:.2f}" '
             f'data-duration="{dur:.2f}" data-track-index="{idx}">{body}</section>'
         )
         cursor += dur
-    return media_html, "\n    ".join(sections)
+
+    # The call to action sits outside the sections, beside the karaoke dock.
+    #
+    # These <section data-track-index> elements are HyperFrames' own track
+    # schema, not ours, and HyperFrames drives their visibility itself. A
+    # magenta marker placed in all four paints for the opening seconds of
+    # scene 0 and never again - so anything parked in the closing section is
+    # never shown. That is why no Reel has ever displayed the prompt to
+    # comment, and why the comment-to-DM funnel has been waiting on an ask
+    # that was not on screen. The hook card survives only because it happens
+    # to fall inside the window scene 0 is painted for.
+    #
+    # Out here, beside the karaoke dock that updates for the whole film,
+    # renderAt owns the timing: data-cta-from is when the closing scene
+    # begins, and the pill fades in there and stays to the end.
+    cta_timed = cta_html.replace(
+        'id="cta-pill"', f'id="cta-pill" data-cta-from="{cta_from:.2f}"', 1)
+    return media_html, "\n    ".join(sections) + "\n    " + cta_timed
 
 
 def build_story_scenes(
