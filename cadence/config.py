@@ -90,8 +90,8 @@ class Settings(BaseSettings):
     gemini_model: str = Field("gemini-3.1-flash-lite", alias="GEMINI_MODEL")
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
 
-    # Free key from pexels.com/api. Only the scene fetcher reads it; without one
-    # Cadence keeps using the photographs already on disk.
+    # Free keys from pexels.com/api and coverr.co. Only the media library fetchers
+    # read them; without keys Cadence keeps using bundled scenes & photos.
     pexels_api_key: str = Field("", alias="PEXELS_API_KEY")
     coverr_api_key: str = Field("", alias="COVERR_API_KEY")
 
