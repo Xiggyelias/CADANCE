@@ -47,6 +47,8 @@ services:
       CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.1-flash-lite}"
+      COVERR_API_KEY: "${COVERR_API_KEY:-}"
+      PEXELS_API_KEY: "${PEXELS_API_KEY:-}"
       GROQ_API_KEY: "${GROQ_API_KEY:-}"
       GROQ_MODEL: "${GROQ_MODEL:-llama-3.3-70b-versatile}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
