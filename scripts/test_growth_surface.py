@@ -1269,6 +1269,100 @@ except OSError:
 
 
 
+# ---------------------------------------------------------------------------
+# Pixabay. The reason it exists is that Pexels will not issue new keys, so this
+# is the fetcher a fresh install can actually turn on.
+
+class _FakePixabay:
+    """One search page per endpoint, then bytes for any cdn URL."""
+
+    def __init__(self, hits, status=200):
+        self.hits, self.status = hits, status
+        self.n = 0
+        self.seen_params = []
+
+    def get(self, url, params=None, headers=None):
+        if url.startswith("https://pixabay.com/api"):
+            self.seen_params.append(dict(params or {}))
+            if self.status != 200:
+                return _CoverrResponse(status_code=self.status)
+            return _CoverrResponse({"hits": self.hits, "total": len(self.hits)})
+        self.n += 1
+        return _CoverrResponse(content=b"fake-bytes-" + str(self.n).encode())
+
+
+def _pix_video(vid, *, portrait=False):
+    wide = {"url": f"https://cdn.pixabay.com/v/{vid}/large.mp4",
+            "width": 1920, "height": 1080}
+    tall = {"url": f"https://cdn.pixabay.com/v/{vid}/medium.mp4",
+            "width": 1080, "height": 1920}
+    return {"id": vid, "pageURL": f"https://pixabay.com/videos/{vid}/",
+            "user": "Mila", "duration": 12,
+            "videos": {"large": wide, "medium": tall if portrait else wide}}
+
+
+def _pix_image(iid):
+    return {"id": iid, "pageURL": f"https://pixabay.com/photos/{iid}/",
+            "user": "Mila", "largeImageURL": f"https://cdn.pixabay.com/p/{iid}.jpg",
+            "imageWidth": 1280, "imageHeight": 1920}
+
+
+check("fetching Pixabay without a key refuses rather than guessing a licence",
+      _raises(lambda: _sl.fetch_topic_pixabay("nutrition", api_key="", count=1)))
+
+_pix_client = _FakePixabay([_pix_video("p1", portrait=True), _pix_video("p2")])
+_pix = _sl.fetch_topic_pixabay("nutrition", count=10, api_key="test-key",
+                               queries=("breakfast",), client=_pix_client)
+check("Pixabay clips land in the library", _pix["added"] == 2)
+check("a clip is saved as .mp4, not under _safe_name's .jpg",
+      all(f.endswith(".mp4") for f in _pix["files"]))
+check("the video endpoint is asked for film, and not for an orientation "
+      "it does not support",
+      _pix_client.seen_params[0].get("video_type") == "film"
+      and "orientation" not in _pix_client.seen_params[0])
+
+_pix_rows = {r["source_id"]: r for r in _sl.load_library()
+             if r.get("source") == "pixabay"}
+check("a portrait variant is preferred when the clip has one",
+      _pix_rows["p1"]["height"] == 1920 and _pix_rows["p1"]["is_vertical"])
+check("a landscape-only clip is kept, and recorded as landscape rather than "
+      "quietly passed off as vertical",
+      _pix_rows["p2"]["width"] == 1920 and not _pix_rows["p2"]["is_vertical"])
+check("the uploader is credited in the manifest even though the licence "
+      "does not demand it",
+      _pix_rows["p1"]["photographer"] == "Mila"
+      and _pix_rows["p1"]["licence"] == _sl.PIXABAY_LICENCE
+      and _pix_rows["p1"]["attribution_required"] is False)
+check("Pixabay clips reach video_pool with no further wiring",
+      any("pixabay" in f for f in _sl.video_pool("nutrition")))
+
+_img_client = _FakePixabay([_pix_image("i1")])
+_img = _sl.fetch_topic_pixabay("fitness", count=1, api_key="test-key",
+                               queries=("gym",), kind=_sl.KIND_IMAGE,
+                               client=_img_client)
+check("photographs are asked for portrait, which that endpoint does support",
+      _img_client.seen_params[0].get("orientation") == "vertical"
+      and _img_client.seen_params[0].get("image_type") == "photo")
+check("a photograph keeps the .jpg suffix", _img["files"][0].endswith(".jpg"))
+
+_again = _sl.fetch_topic_pixabay("nutrition", count=10, api_key="test-key",
+                                 queries=("breakfast",),
+                                 client=_FakePixabay([_pix_video("p1")]))
+check("an id already held is not downloaded twice", _again["added"] == 0)
+
+_throttled = _sl.fetch_topic_pixabay(
+    "nutrition", count=4, api_key="test-key", queries=("breakfast",),
+    client=_FakePixabay([], status=429))
+check("a 429 stops the run and says so, instead of hammering the endpoint",
+      _throttled["throttled"] and _throttled["added"] == 0)
+
+_broken = _sl.fetch_topic_pixabay(
+    "nutrition", count=4, api_key="test-key", queries=("breakfast",),
+    client=_FakePixabay([], status=500))
+check("a failed search is survived rather than raised",
+      _broken["added"] == 0 and not _broken["throttled"])
+
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")

@@ -432,6 +432,177 @@ def fetch_topic_coverr(
             "throttled": throttled}
 
 
+# ---------------------------------------------------------------------------
+# Pixabay: the fallback that still hands out keys.
+#
+# Pexels stopped issuing new API keys, so fetch_topic above cannot be set up on
+# a fresh account any more, however correct its code is. Pixabay covers the
+# same two needs from one key: photographs and short clips.
+#
+# The photographs can be asked for portrait; the clips cannot. Their image
+# endpoint takes orientation=vertical, their video endpoint has no equivalent
+# and returns mostly 1920x1080, so _pixabay_video_pick prefers a portrait
+# variant where one exists and every row records is_vertical either way. A
+# landscape clip is still usable - the renderer centre-crops to 1080x1920, the
+# same thing it already does with Coverr - but it is a crop, not a framing, and
+# a caller that cares can filter on the flag rather than discover it on screen.
+#
+# The Content License permits commercial use and asks for no attribution. The
+# uploader's name is recorded anyway, for the same reason it is recorded for
+# Pexels: it costs nothing and the manifest is where provenance belongs.
+PIXABAY_LICENCE = "Pixabay Content License"
+PIXABAY_SEARCH = "https://pixabay.com/api/"
+PIXABAY_VIDEO_SEARCH = "https://pixabay.com/api/videos/"
+
+# Their documented ceiling is 100 requests per 60 seconds, answered with a 429.
+# One query per request and a handful of queries per topic stays far below it,
+# so this is handled where it surfaces rather than rate-limited in advance.
+_PIXABAY_RATE_LIMIT_STATUS = 429
+
+# Largest first: the stage is 1080x1920 and upscaling a small variant shows.
+_PIXABAY_VIDEO_PREFERENCE = ("large", "medium", "small", "tiny")
+
+
+def _pixabay_video_pick(videos: Any) -> dict[str, Any]:
+    """The biggest usable variant, preferring one that is taller than it is wide."""
+    if not isinstance(videos, dict):
+        return {}
+    usable = []
+    for name in _PIXABAY_VIDEO_PREFERENCE:
+        v = videos.get(name)
+        if isinstance(v, dict) and str(v.get("url") or "").strip():
+            usable.append(v)
+    if not usable:
+        return {}
+    portrait = [v for v in usable
+                if int(v.get("height") or 0) > int(v.get("width") or 0)]
+    return (portrait or usable)[0]
+
+
+def fetch_topic_pixabay(
+    topic: str,
+    *,
+    count: int = 8,
+    api_key: str = "",
+    queries: tuple[str, ...] | None = None,
+    kind: str = KIND_VIDEO,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Pull up to `count` new Pixabay items for `topic` into the same library.
+
+    `kind` selects photographs or clips; both land in scenes.json beside the
+    Pexels and Coverr rows, so topic_pool() and video_pool() pick them up with
+    no further wiring. Already-held source ids are skipped, and nothing is
+    written to the manifest until the file is on disk.
+    """
+    key = (api_key or getattr(settings(), "pixabay_api_key", "") or "").strip()
+    if not key:
+        raise RuntimeError(
+            "No Pixabay API key. Create a free one at pixabay.com/api/docs and "
+            "set PIXABAY_API_KEY in .env - the fetcher will not guess at a licence."
+        )
+
+    want_video = str(kind).strip().lower() == KIND_VIDEO
+    data = _read_manifest()
+    have = {str(r.get("source_id")) for r in data["images"]
+            if isinstance(r, dict) and str(r.get("source")) == "pixabay"}
+    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+
+    qs = queries or TOPIC_QUERIES.get(
+        str(topic).strip().lower(), TOPIC_QUERIES["general"])
+    added: list[str] = []
+    throttled = False
+    owns_client = client is None
+    c = client or httpx.Client(timeout=60.0)
+    try:
+        for query in qs:
+            if len(added) >= count:
+                break
+            params: dict[str, Any] = {
+                "key": key, "q": query, "per_page": 40, "safesearch": "true",
+            }
+            if want_video:
+                params["video_type"] = "film"
+            else:
+                params["image_type"] = "photo"
+                params["orientation"] = "vertical"
+            try:
+                r = c.get(PIXABAY_VIDEO_SEARCH if want_video else PIXABAY_SEARCH,
+                          params=params)
+                if r.status_code == _PIXABAY_RATE_LIMIT_STATUS:
+                    throttled = True
+                    log_event("pixabay rate limit reached; stopping this run",
+                              level="warn", scope="scenes")
+                    break
+                r.raise_for_status()
+            except Exception as exc:
+                log_event(f"pixabay search failed for {query!r}: {exc}",
+                          level="warn", scope="scenes")
+                continue
+
+            for hit in (r.json().get("hits") or []):
+                if len(added) >= count:
+                    break
+                sid = str(hit.get("id") or "")
+                if not sid or sid in have:
+                    continue
+                if want_video:
+                    variant = _pixabay_video_pick(hit.get("videos"))
+                    url = str(variant.get("url") or "")
+                    width = int(variant.get("width") or 0)
+                    height = int(variant.get("height") or 0)
+                else:
+                    variant = {}
+                    url = str(hit.get("largeImageURL") or hit.get("webformatURL") or "")
+                    width = int(hit.get("imageWidth") or 0)
+                    height = int(hit.get("imageHeight") or 0)
+                if not url:
+                    continue
+                name = _safe_name(topic, "pixabay", sid)
+                if want_video:
+                    name = name.replace(".jpg", ".mp4")
+                try:
+                    blob = c.get(url)
+                    blob.raise_for_status()
+                    (scenes_dir / name).write_bytes(blob.content)
+                except Exception as exc:
+                    log_event(f"pixabay download failed for {sid}: {exc}",
+                              level="warn", scope="scenes")
+                    continue
+                have.add(sid)
+                added.append(name)
+                data["images"].append({
+                    "file": name,
+                    "kind": KIND_VIDEO if want_video else KIND_IMAGE,
+                    "topic": str(topic).strip().lower(),
+                    "licence": PIXABAY_LICENCE,
+                    "source": "pixabay",
+                    "source_id": sid,
+                    "source_url": str(hit.get("pageURL") or ""),
+                    "photographer": str(hit.get("user") or ""),
+                    "attribution_required": False,
+                    "is_vertical": bool(height > width),
+                    "width": width,
+                    "height": height,
+                    "duration": round(float(hit.get("duration") or 0), 2),
+                    "query": query,
+                    "fetched_at": int(time.time()),
+                })
+                _write_manifest(data)
+    finally:
+        if owns_client:
+            c.close()
+
+    if added:
+        log_event(f"scene library: added {len(added)} Pixabay "
+                  f"{'clip' if want_video else 'photo'}(s) for {topic}",
+                  scope="scenes")
+    return {"topic": topic, "added": len(added), "files": added,
+            "kind": KIND_VIDEO if want_video else KIND_IMAGE,
+            "throttled": throttled}
+
+
 def credits_for(files: Any) -> list[str]:
     """Credit lines owed by these files, in manifest order, deduplicated.
 

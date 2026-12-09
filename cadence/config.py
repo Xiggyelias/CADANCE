@@ -90,10 +90,14 @@ class Settings(BaseSettings):
     gemini_model: str = Field("gemini-3.1-flash-lite", alias="GEMINI_MODEL")
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
 
-    # Free keys from pexels.com/api and coverr.co. Only the media library fetchers
-    # read them; without keys Cadence keeps using bundled scenes & photos.
+    # Free keys from pexels.com/api, coverr.co and pixabay.com/api/docs. Only the
+    # media library fetchers read them; without keys Cadence keeps using bundled
+    # scenes & photos. Pexels has paused new key issuance, so on a fresh account
+    # PEXELS_API_KEY cannot be obtained and Pixabay is the way in: one key, and
+    # it serves both the photographs and the clips.
     pexels_api_key: str = Field("", alias="PEXELS_API_KEY")
     coverr_api_key: str = Field("", alias="COVERR_API_KEY")
+    pixabay_api_key: str = Field("", alias="PIXABAY_API_KEY")
 
     # Video b-roll instead of stills. Off until it has been watched coming out
     # of the real renderer: HyperFrames composites video happily, but a clip
