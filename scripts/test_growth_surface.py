@@ -1362,6 +1362,20 @@ _broken = _sl.fetch_topic_pixabay(
 check("a failed search is survived rather than raised",
       _broken["added"] == 0 and not _broken["throttled"])
 
+# Put the scenes directory back. These fetches write into the real
+# cadence/assets/scenes, as every other block here does, so anything left
+# behind is a file called "fake-bytes-1" sitting in the repository.
+for _r in list(_sl.load_library()):
+    if _r.get("source") == "pixabay":
+        try:
+            (_scenes / _r["file"]).unlink()
+        except FileNotFoundError:
+            pass
+try:
+    _sl.manifest_path().unlink()
+except FileNotFoundError:
+    pass
+
 
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
