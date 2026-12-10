@@ -25,6 +25,11 @@ services:
       CADENCE_PORT: "8080"
       CADENCE_DB_PATH: "/app/data/cadence.db"
       CADENCE_MEDIA_DIR: "/app/data/media"
+      # On the volume, not in the image. /app/cadence/assets is root-owned and
+      # the process runs as `cadence`, so fetched photographs failed with
+      # "[Errno 13] Permission denied"; and an image layer is discarded on the
+      # next deploy, so even a writable copy would reset the pool every time.
+      CADENCE_SCENES_DIR: "${CADENCE_SCENES_DIR:-/app/data/scenes}"
 
       # Safety first: the container starts in dry run. Flip it from the
       # dashboard's "Go live" button once the queue looks right — no redeploy.

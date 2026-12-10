@@ -83,8 +83,39 @@ TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
 }
 
 
+_seeded = False
+
+
+def _scenes_dir() -> pathlib.Path:
+    """The writable scene directory, seeded once from the packaged one.
+
+    When the directory is moved off the image - which is the only way fetched
+    photographs survive a deploy, or get written at all as a non-root user -
+    the 27 scenes that ship with the build are still the floor every Reel
+    falls back to, so they are copied across the first time rather than lost.
+    """
+    global _seeded
+    cfg = settings()
+    target = cfg.scenes_path
+    packaged = cfg.packaged_scenes_path
+    if _seeded or target == packaged:
+        return target
+    _seeded = True
+    try:
+        if not (target / MANIFEST_NAME).exists() and packaged.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            for src in packaged.iterdir():
+                if src.is_file() and not (target / src.name).exists():
+                    shutil.copy2(src, target / src.name)
+            log_event(f"seeded the scene library into {target}", scope="scenes")
+    except Exception as exc:
+        log_event(f"could not seed the scene library: {exc}",
+                  level="warn", scope="scenes")
+    return target
+
+
 def manifest_path() -> pathlib.Path:
-    return settings().assets_path / "scenes" / MANIFEST_NAME
+    return _scenes_dir() / MANIFEST_NAME
 
 
 def _read_manifest() -> dict[str, Any]:
@@ -115,7 +146,7 @@ def load_library() -> list[dict[str, Any]]:
     of the manifest is that it is the record; silently defaulting a licence
     would make it a decoration.
     """
-    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir = _scenes_dir()
     out: list[dict[str, Any]] = []
     for row in _read_manifest().get("images", []):
         if not isinstance(row, dict):
@@ -183,7 +214,7 @@ def fetch_topic(
 
     data = _read_manifest()
     have = {str(r.get("source_id")) for r in data["images"] if isinstance(r, dict)}
-    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir = _scenes_dir()
     scenes_dir.mkdir(parents=True, exist_ok=True)
 
     qs = queries or TOPIC_QUERIES.get(
@@ -330,7 +361,7 @@ def fetch_topic_coverr(
     have_ids = {str(r.get("source_id")) for r in data["images"] if isinstance(r, dict)}
     have_sums = {str(r.get("checksum") or "") for r in data["images"]
                  if isinstance(r, dict)} - {""}
-    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir = _scenes_dir()
     scenes_dir.mkdir(parents=True, exist_ok=True)
 
     qs = queries or COVERR_QUERIES.get(
@@ -518,7 +549,7 @@ def fetch_topic_pixabay(
     data = _read_manifest()
     have = {str(r.get("source_id")) for r in data["images"]
             if isinstance(r, dict) and str(r.get("source")) == "pixabay"}
-    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir = _scenes_dir()
     scenes_dir.mkdir(parents=True, exist_ok=True)
 
     qs = queries or TOPIC_QUERIES.get(
@@ -594,6 +625,17 @@ def fetch_topic_pixabay(
                         break
                     blob.raise_for_status()
                     (scenes_dir / name).write_bytes(blob.content)
+                except OSError as exc:
+                    # Not this file's problem either. A directory the process
+                    # cannot write to refuses every image the same way, so
+                    # carrying on just repeats the message once per hit - six
+                    # identical "Permission denied" lines a second, and an
+                    # empty pool at the end of it.
+                    throttled = True
+                    log_event(f"cannot write to the scene library ({exc}); "
+                              f"stopping this run",
+                              level="warn", scope="scenes")
+                    break
                 except Exception as exc:
                     log_event(f"pixabay download failed for {sid}: {exc}",
                               level="warn", scope="scenes")
@@ -798,7 +840,7 @@ def import_folder(
     rows = [r for r in data["images"] if isinstance(r, dict)]
     have = {str(r.get("checksum") or "") for r in rows} - {""}
 
-    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir = _scenes_dir()
     scenes_dir.mkdir(parents=True, exist_ok=True)
     topic_slug = str(topic or "general").strip().lower()
     stem = re.sub(r"[^a-z0-9]+", "", topic_slug) or "general"
@@ -910,7 +952,7 @@ def fetch_topic_videos(
 
     data = _read_manifest()
     have = {str(r.get("source_id")) for r in data["images"] if isinstance(r, dict)}
-    scenes_dir = settings().assets_path / "scenes"
+    scenes_dir = _scenes_dir()
     scenes_dir.mkdir(parents=True, exist_ok=True)
 
     qs = queries or TOPIC_QUERIES.get(

@@ -1707,6 +1707,75 @@ check("a refusal buys quiet, so the next render does not ask again to be refused
       _calls_after_second == _calls_after_first)
 
 
+# ---------------------------------------------------------------------------
+# Where the scene library lives. In the container /app/cadence/assets is owned
+# by root while the process runs as `cadence`, so every fetched photograph died
+# with "[Errno 13] Permission denied" - six identical lines a second, and an
+# empty pool at the end of it.
+
+import shutil as _shutil                                   # noqa: E402
+import tempfile as _tempfile                               # noqa: E402
+
+
+class _MovedScenes:
+    """Real settings with the scene library pointed somewhere writable."""
+
+    def __init__(self, real, target):
+        self._real, self._target = real, pathlib.Path(target)
+
+    def __getattr__(self, name):
+        if name == "scenes_path":
+            self._target.mkdir(parents=True, exist_ok=True)
+            return self._target
+        if name == "pixabay_api_key":
+            return "test-key"
+        return getattr(self._real, name)
+
+
+_tmp_scenes = pathlib.Path(_tempfile.mkdtemp(prefix="cadence-scenes-"))
+_real_settings_fn2 = _sl.settings
+_sl.settings = lambda: _MovedScenes(_real_settings_fn2(), _tmp_scenes)
+_sl._seeded = False
+try:
+    # A path that is already a directory refuses write_bytes with an OSError,
+    # which is the same family as the permission error in production.
+    (_tmp_scenes / "fitness_pixabay_w0.jpg").mkdir(parents=True, exist_ok=True)
+    _unwritable = _ThrottlingPixabay([_pix_image(f"w{i}") for i in range(6)],
+                                     allow_downloads=99)
+    _blocked = _sl.fetch_topic_pixabay("fitness", count=6, api_key="test-key",
+                                       kind=_sl.KIND_IMAGE, queries=("gym",),
+                                       client=_unwritable)
+    _downloads_when_blocked = _unwritable.downloads
+finally:
+    _sl.settings = _real_settings_fn2
+    _sl._seeded = False
+
+check("a directory it cannot write to stops the run instead of failing once "
+      "per image",
+      _downloads_when_blocked == 1)
+
+check("a run that could not write reports itself as stopped",
+      bool(_blocked.get("throttled")) is True
+      and _blocked["added"] == 0)
+
+# Seeding: moving the library must not cost the scenes that ship with the build
+_seed_target = pathlib.Path(_tempfile.mkdtemp(prefix="cadence-seed-"))
+_sl.settings = lambda: _MovedScenes(_real_settings_fn2(), _seed_target)
+_sl._seeded = False
+try:
+    _resolved = _sl._scenes_dir()
+    _seeded_files = len([f for f in _resolved.iterdir() if f.is_file()])
+finally:
+    _sl.settings = _real_settings_fn2
+    _sl._seeded = False
+
+check("moving the library seeds it from the scenes that ship with the build",
+      _seeded_files >= 20)
+
+for _d in (_tmp_scenes, _seed_target):
+    _shutil.rmtree(_d, ignore_errors=True)
+
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")

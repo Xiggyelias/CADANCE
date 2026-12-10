@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     secret_key: str = Field("", alias="CADENCE_SECRET_KEY")
     db_path: str = Field("./data/cadence.db", alias="CADENCE_DB_PATH")
     media_dir: str = Field("./data/media", alias="CADENCE_MEDIA_DIR")
+    scenes_dir: str = Field("", alias="CADENCE_SCENES_DIR")
     mongo_url: str = Field(
         "",
         validation_alias=AliasChoices(
@@ -159,6 +160,34 @@ class Settings(BaseSettings):
     @property
     def assets_path(self) -> pathlib.Path:
         return ROOT / "cadence" / "assets"
+
+    @property
+    def packaged_scenes_path(self) -> pathlib.Path:
+        """The scenes that ship inside the image. Read-only in a container."""
+        return ROOT / "cadence" / "assets" / "scenes"
+
+    @property
+    def scenes_path(self) -> pathlib.Path:
+        """Where the scene library lives, including anything fetched.
+
+        It defaults to the packaged directory, which is right for a checkout
+        and wrong for the container: there /app/cadence/assets is owned by root
+        and the process runs as `cadence`, so every fetched photo failed with
+        "[Errno 13] Permission denied" and the pool never grew. It also sits in
+        an image layer, so even a writable copy would be discarded on the next
+        deploy. Pointing this at the data volume fixes both at once.
+        """
+        raw = str(self.scenes_dir or "").strip()
+        p = pathlib.Path(raw) if raw else (ROOT / "cadence" / "assets" / "scenes")
+        if not p.is_absolute():
+            p = ROOT / p
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # A read-only location is still worth reporting through the normal
+            # path rather than crashing config.
+            pass
+        return p
 
     @property
     def web_path(self) -> pathlib.Path:
