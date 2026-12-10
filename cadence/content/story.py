@@ -332,6 +332,60 @@ def _complete_hook(hook: str) -> str:
             text = tail[0].upper() + tail[1:]
     return text
 
+# A Reddit post opens a loop and closes it. The hook withholds the reason, and
+# the last thing said returns to it -- that return is what makes the ending
+# feel earned rather than an advert bolted onto a story. Checked by content
+# words rather than by phrasing, so the writer is free to say it its own way.
+_LOOP_STOPWORDS = frozenset({
+    "about", "after", "again", "always", "another", "anything", "because",
+    "been", "before", "being", "could", "every", "everyone", "finally",
+    "first", "going", "have", "here", "into", "just", "keep", "kept",
+    "knew", "know", "more", "most", "much", "myself", "never", "nobody",
+    "nothing", "only", "other", "over", "really", "right", "same", "should",
+    "since", "some", "still", "take", "than", "that", "their", "them", "then",
+    "there", "these", "they", "thing", "things", "think", "this", "those",
+    "time", "told", "took", "very", "want", "wanted", "were", "what", "when",
+    "where", "which", "while", "with", "would", "your", "years", "year",
+})
+
+
+def _loop_stem(word: str) -> str:
+    """Enough of a stem to match a callback that reuses a word loosely.
+
+    "mornings" against "morning" and "sleeping" against "sleep" are the same
+    callback; comparing the surface forms would miss both and drop a line that
+    closes the loop perfectly well.
+    """
+    w = word.strip("'")
+    # Strip until it settles. One pass is not enough and quietly breaks the
+    # match it is here to make: "mornings" loses only its "s" and stops at
+    # "morning", while "morning" goes straight to "morn", so the two forms
+    # end up looking like different words.
+    for _ in range(3):
+        for suffix in ("ing", "ies", "ed", "es", "s"):
+            if len(w) - len(suffix) >= 4 and w.endswith(suffix):
+                w = (w[:-3] + "y") if suffix == "ies" else w[: -len(suffix)]
+                break
+        else:
+            break
+    return w
+
+
+def _loop_words(text: str) -> set[str]:
+    """The content words a callback could reach back to."""
+    words = re.findall(r"[A-Za-z']{4,}", str(text or "").lower())
+    return {_loop_stem(w) for w in words
+            if w.strip("'") not in _LOOP_STOPWORDS}
+
+
+def _closes_the_loop(hook: str, close: str) -> bool:
+    """Does the closing line return to what the opening line opened?"""
+    opened = _loop_words(hook)
+    if not opened:
+        return True
+    return bool(opened & _loop_words(close))
+
+
 def _loop_closing_vo(
     payoff_text: str,
     *,
@@ -498,13 +552,38 @@ _RESULT_CLAIM = re.compile(
 # "your favourite local bookstore" slipped past a version of this that did not
 # allow an adjective in the middle. These are digital guides from one Selar
 # storefront; no high street sells them.
+# Every route that sends a viewer somewhere the book is not. These are digital
+# guides sold from one Selar storefront: there is no shelf to find them on and
+# no other retailer carrying them, so "your local bookshop", "wherever you get
+# your books" and "anywhere books are sold" are all false purchase information,
+# not loose phrasing. Rewritten to the one route that works.
 _LOCAL_STORE = re.compile(
     r"\b(?:your|a|the|any)\s+(?:\w+\s+){0,2}"
     r"local\s+(?:book\s?store|book\s?shop)\b"
     r"|\blocal\s+book\s?(?:store|shop)\b"
-    r"|\byour\s+(?:\w+\s+){0,2}book\s?store\b",
+    r"|\byour\s+(?:\w+\s+){0,2}book\s?store\b"
+    r"|\b(?:wherever|anywhere|where\s?ever)\s+(?:you\s+)?"
+    r"(?:can\s+)?(?:get|buy|find|shop\s+for)\s+(?:your\s+|good\s+)?books?\b"
+    r"|\b(?:wherever|anywhere)\s+books?\s+(?:are|is)\s+sold\b"
+    r"|\bany\s+good\s+book\s?(?:store|shop)\b",
     re.IGNORECASE,
 )
+
+
+def _route_to_store(text: str) -> str:
+    """Point a false purchase route at the one storefront that has the book.
+
+    "at your local bookshop" swaps straight for "at our bookstore", but
+    "wherever you get your books" is adverbial, so the noun phrase needs its
+    own preposition or the line comes out as "look for it our bookstore".
+    """
+    def _swap(m: "re.Match[str]") -> str:
+        head = m.group(0).lstrip().lower()
+        if head.startswith(("wherever", "anywhere", "whereever")):
+            return "in our bookstore"
+        return "our bookstore"
+    return _LOCAL_STORE.sub(_swap, str(text or ""))
+
 
 _MENTIONS_PURCHASE_ROUTE = re.compile(
     r"(?i)\b(bookstore|book store|bio|profile|selar|shop|store)\b"
@@ -659,13 +738,13 @@ The `"hook"` MUST start with "I", "My", "We", "For", "Everyone", "Nobody" or a s
 
 STEP 2 — SELECT & EXPAND THE SHARPEST WINNER ("selected"):
 Pick the candidate that reads most like a real post someone would actually write, then expand ONLY that winner into `"selected"` as a SEVEN-BEAT first-person story of roughly 90 seconds:
-1. BEAT 0 — THE LINE THAT STOPS THE SCROLL (0-6s): the post's opening confession. First person, no metaphor, no greeting. Something an honest person admits. e.g. "I told everyone I was a morning person. I was lying."
+1. BEAT 0 — THE LINE THAT STOPS THE SCROLL (0-6s): the post's opening confession, and it must OPEN A LOOP. State the admission and withhold the reason, so the viewer is left holding one specific unanswered question. First person, no metaphor, no greeting. e.g. "I told everyone I was a morning person. I was lying." (unanswered: why was she pretending?) or "I set twelve alarms and ignored every one. It was not laziness." (unanswered: then what was it?)
 2. BEAT 1 — WHO I AM AND WHAT MY DAYS LOOK LIKE (6-22s): the ordinary setup, in concrete daily detail drawn from the source facts.
 3. BEAT 2 — HOW IT GOT WORSE (22-40s): the spiral. What I kept doing, the excuses I made, what it started costing me. Specific, not abstract.
 4. BEAT 3 — THE MOMENT IT BECAME UNDENIABLE (40-55s): the small embarrassing moment that made me stop pretending. One scene, concrete.
 5. BEAT 4 — WHAT I ACTUALLY LEARNED (55-70s): the misconception I had, corrected by the source facts, and {book_instruction}
 6. BEAT 5 — WHAT THE GUIDE COVERS (70-82s): what kind of practical help it lays out for THIS problem. Only what a guide of that title plainly covers. No promises.
-7. BEAT 6 — THE INVITATION (82-92s): warm, direct, honest invitation to get the guide from the bookstore. Not hypey.
+7. BEAT 6 — CLOSE THE LOOP, THEN INVITE (82-95s): FIRST answer the exact question BEAT 0 left hanging, in one plain sentence that reuses the hook's own words, so the post lands where it started. THEN the warm, direct, honest invitation to get the guide from the bookstore. Not hypey. A story that never returns to its opening line reads as an advert stapled to an anecdote.
 CRITICAL: the story ends at deciding to learn, NOT at a result. Never say the book worked, fixed, cured or changed anything for the narrator.
 8. Beat lengths in `"selected"` (total narration 215-250 spoken words, ~90 seconds):
    - "hook": the opening confession, first person (6-14 words, <= 76 chars, grammatically complete).
@@ -681,6 +760,7 @@ CRITICAL: the story ends at deciding to learn, NOT at a result. Never say the bo
    - "value_text": on-screen line on what the guide covers (5-12 words).
    - "value_vo": spoken description of the practical help (26-34 words, one [pause]).
    - "cta_text": on-screen purchase invitation (5-12 words).
+   - "close_loop": the spoken answer to the question BEAT 0 left open, reusing the hook's own words (8-16 words, first person, no claim about a result).
    - "cta_vo": spoken invitation (14-20 words, [pause] before the invite).
    - "visual_queries": Array of 7 short concrete stock-video search phrases (2-3 words each) matching each beat in order.
 
@@ -720,6 +800,7 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
         value_vo = _beat("value_vo")
         cta_t = _beat("cta_text")
         cta_vo = _beat("cta_vo")
+        close_loop = _beat("close_loop", "loop_close", "callback")
 
         if not all([hook, hook_vo, char_t, char_vo, strug_t, strug_vo, cta_t, cta_vo]):
             continue
@@ -759,7 +840,8 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
         # A first-person story must never become a testimonial: the narrator
         # owns the problem, never a result from the guide.
         for _name, _val in (("book_vo", book_vo), ("value_vo", value_vo),
-                            ("cta_vo", cta_vo), ("break_vo", break_vo)):
+                            ("cta_vo", cta_vo), ("break_vo", break_vo),
+                            ("close_loop", close_loop)):
             if _RESULT_CLAIM.search(_val or ""):
                 _val = _RESULT_CLAIM.sub("", _val)
                 _val = " ".join(_val.split())
@@ -769,6 +851,8 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
                 value_vo = _val
             elif _name == "cta_vo":
                 cta_vo = _val
+            elif _name == "close_loop":
+                close_loop = _val
             else:
                 break_vo = _val
 
@@ -785,11 +869,18 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             cta_vo = f"{cta_vo.rstrip('.')} — it is {book_label}."
         # "your local bookstore" is wrong: these are digital guides sold from
         # one Selar storefront. Keep the route honest and say it once.
-        cta_vo = _LOCAL_STORE.sub("our bookstore", cta_vo)
-        cta_t = _LOCAL_STORE.sub("our bookstore", cta_t)
-        value_vo = _LOCAL_STORE.sub("our bookstore", value_vo)
+        cta_vo = _route_to_store(cta_vo)
+        cta_t = _route_to_store(cta_t)
+        value_vo = _route_to_store(value_vo)
         if not _MENTIONS_PURCHASE_ROUTE.search(cta_vo):
             cta_vo = f"{cta_vo.rstrip('.')}. Tap the bookstore link in our bio."
+        # Close the loop the hook opened, then invite. A callback that reaches
+        # back to nothing in the opening line is not a callback, so it is
+        # dropped rather than read out: a non-sequitur before the invitation
+        # is worse than going straight to it.
+        if close_loop and _closes_the_loop(hook, close_loop):
+            if not _closes_the_loop(hook, cta_vo):
+                cta_vo = f"{close_loop.rstrip('.')}. [pause] {cta_vo}"
         cta_vo = " ".join(cta_vo.split())
 
         vq_raw = script.get("visual_queries")

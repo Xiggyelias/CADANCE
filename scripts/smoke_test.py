@@ -2123,6 +2123,38 @@ check("extra clips are dropped rather than emitted as dead video elements",
       _m_html.count('class="clip bg-video"') <= hf_mod.MAX_VIDEO_CUTS,
       f"{_m_html.count('class=\"clip bg-video\"')} video elements emitted")
 
+# A Reddit post opens a loop and closes it. The hook withholds the reason and
+# the last thing said returns to it; without that return the ending reads as
+# an advert stapled to an anecdote.
+check("a callback that reuses the hook's words closes the loop",
+      story_mod._closes_the_loop(
+          "I told everyone I was a morning person. I was lying.",
+          "I was not a morning person. I was an exhausted one."))
+check("a loose reuse still counts as closing the loop",
+      story_mod._closes_the_loop(
+          "I told everyone I was a morning person. I was lying.",
+          "Mornings stopped being the enemy once I understood them."),
+      "'mornings' and 'morning' are the same callback")
+check("an invitation that reaches back to nothing closes no loop",
+      not story_mod._closes_the_loop(
+          "I told everyone I was a morning person. I was lying.",
+          "Grab a copy at our bookstore today."))
+check("stems settle instead of stopping one strip short",
+      story_mod._loop_stem("mornings") == story_mod._loop_stem("morning")
+      and story_mod._loop_stem("sleeping") == story_mod._loop_stem("sleep")
+      and story_mod._loop_stem("stories") == story_mod._loop_stem("story"),
+      "a single pass leaves 'mornings' and 'morning' looking unrelated")
+check("common words are not mistaken for a callback",
+      not story_mod._closes_the_loop("I kept telling myself it was fine.",
+                                     "This book really is worth reading."),
+      "matching on 'really' or 'telling' would pass anything")
+import pathlib as _pl_loop
+_story_src = _pl_loop.Path("cadence/content/story.py").read_text(encoding="utf-8")
+check("the writer is asked to open a loop and close it",
+      "OPEN A LOOP" in _story_src
+      and "CLOSE THE LOOP" in _story_src
+      and '"close_loop"' in _story_src)
+
 # A first-person story must never turn into a testimonial for the product.
 check("a result claimed from the book is stripped out",
       all(story_mod._RESULT_CLAIM.sub("", s) != s for s in (
@@ -2135,6 +2167,25 @@ check("owning the problem and the decision is left alone",
           "That is when I opened the guide.",
           "I finally admitted my routine was upside down.")))
 # These are digital guides sold from one Selar storefront.
+# These are digital guides from one Selar storefront. There is no shelf to
+# find them on and no other retailer carrying them, so a close that says
+# "wherever you get your books" is false purchase information, not loose
+# phrasing. A real Reel closed on exactly that line.
+check("a Reel never sends anyone shopping where the book is not",
+      story_mod._route_to_store(
+          "look for The Clear Skin Reset wherever you get your books")
+      == "look for The Clear Skin Reset in our bookstore"
+      and story_mod._route_to_store("available anywhere books are sold")
+      == "available in our bookstore"
+      and story_mod._route_to_store("pick it up at any good bookshop")
+      == "pick it up at our bookstore")
+check("an adverbial route keeps its preposition when it is rewritten",
+      "it our bookstore" not in story_mod._route_to_store(
+          "look for it wherever you buy books"),
+      "swapping a bare noun phrase in leaves the line ungrammatical")
+check("talking about books in general is left alone",
+      story_mod._route_to_store("I read books wherever I can")
+      == "I read books wherever I can")
 check("a Reel never sends anyone to a local bookstore",
       story_mod._LOCAL_STORE.sub("our bookstore",
           "pick up a copy at your favorite local bookstore")
