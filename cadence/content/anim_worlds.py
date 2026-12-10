@@ -57,7 +57,6 @@ _TOPIC_POOL: dict[str, list[str]] = {
         "nutrition_prep_clean.jpg",
         "nutrition_hook_bowl.jpg",
         "nutrition_plate.jpg",
-        "nutrition_label_scan.jpg",
         "nutrition_slump.jpg",
         "energy_desk.jpg",
     ],
@@ -123,7 +122,6 @@ def pick_visual_palette(topic: str, seed_key: str = "") -> dict[str, Any]:
 SCENE_BROLL: dict[str, tuple[str, str, str, str, str]] = {
     "nutrition": (
         "nutrition_hook_bowl.jpg",
-        "nutrition_label_scan.jpg",
         "nutrition_slump.jpg",
         "nutrition_prep_clean.jpg",
         "nutrition_plate.jpg",
@@ -362,6 +360,15 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big") % pool_size
 
 
+# Bundled stills nothing may select, whatever pool they are listed in.
+# nutrition_label_scan.jpg is named for reading a nutrition label, and the
+# picture is a wine bottle held up in a wine shop with more wine on the
+# shelves behind it. It reached a finished clean-eating Reel. The fetched-clip
+# filter cannot catch this: it matches provider titles, and a bundled still
+# has only a filename, which here describes the intent rather than the image.
+_OFF_BRAND_SCENES = frozenset({"nutrition_label_scan.jpg"})
+
+
 def scene_broll_cuts(
     topic: str,
     slides: list[dict[str, Any]] | None = None,
@@ -395,7 +402,7 @@ def scene_broll_cuts(
         fetched = []
     base_pool = [
         f for f in list(_TOPIC_POOL.get(eff_topic, _TOPIC_POOL["general"])) + fetched
-        if (scenes_dir / f).exists()
+        if (scenes_dir / f).exists() and f not in _OFF_BRAND_SCENES
     ]
     base_pool = list(dict.fromkeys(base_pool))
     # Supplement from clean complementary lifestyle pools when an 8-cut Reel exceeds 6-7 images

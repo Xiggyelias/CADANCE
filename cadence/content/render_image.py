@@ -182,8 +182,8 @@ def _mix(a: tuple, b: tuple, t: float) -> tuple[int, int, int]:
 
 _SCENE_ARCS: dict[str, tuple[str, ...]] = {
     "energy":      ("energy_dark.jpg", "nutrition_slump.jpg", "wellbeing_table.jpg", "energy_sunrise.jpg"),
-    "weight_loss": ("fatloss_burnout.jpg", "nutrition_label_scan.jpg", "nutrition_prep_clean.jpg", "fatloss_shift.jpg"),
-    "nutrition":   ("nutrition_hook_bowl.jpg", "nutrition_label_scan.jpg", "nutrition_prep_clean.jpg", "nutrition_plate.jpg"),
+    "weight_loss": ("fatloss_burnout.jpg", "nutrition_prep_clean.jpg", "fatloss_shift.jpg"),
+    "nutrition":   ("nutrition_hook_bowl.jpg", "nutrition_prep_clean.jpg", "nutrition_plate.jpg"),
     "skincare":    ("skincare_chaos.jpg", "wellbeing_overwhelm.jpg", "energy_sunrise.jpg", "skincare_calm.jpg"),
     "fitness":     ("fitness_heavy.jpg", "fatloss_burnout.jpg", "fatloss_shift.jpg", "fitness_home.jpg"),
     "wellbeing":   ("wellbeing_overwhelm.jpg", "energy_dark.jpg", "energy_sunrise.jpg", "wellbeing_table.jpg"),

@@ -2123,6 +2123,19 @@ check("extra clips are dropped rather than emitted as dead video elements",
       _m_html.count('class="clip bg-video"') <= hf_mod.MAX_VIDEO_CUTS,
       f"{_m_html.count('class=\"clip bg-video\"')} video elements emitted")
 
+# A health account selling a clean-eating guide must not show alcohol. The
+# bundled still named for reading a nutrition label is a wine bottle in a wine
+# shop, and it reached a finished Reel; the provider-title filter cannot catch
+# a bundled file, whose name describes the intent and not the picture.
+check("no Reel can pick a still that is off brand for a health account",
+      all("nutrition_label_scan.jpg"
+          not in _aw_test.scene_broll_cuts(_t, None, seed_key="brand", count=8)
+          for _t in ("nutrition", "weight_loss", "fitness", "general")))
+check("the off-brand still is gone from the picture pools too",
+      "nutrition_label_scan" not in _pl_zz.Path(
+          "cadence/content/render_image.py").read_text(encoding="utf-8"),
+      "it was in the nutrition and weight_loss image pools as well")
+
 # A Reddit post opens a loop and closes it. The hook withholds the reason and
 # the last thing said returns to it; without that return the ending reads as
 # an advert stapled to an anecdote.
