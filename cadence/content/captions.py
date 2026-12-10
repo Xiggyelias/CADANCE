@@ -246,7 +246,23 @@ def compose_offline(
 
     handle = str(getattr(brand, "handle", "") or "").strip().lstrip("@")
     follow = f" Follow @{handle} for more simple, source-based stories." if handle else " Follow for more simple, source-based stories."
-    if cta_keyword:
+    # A Reel caption's links are not clickable, so the caption names the book
+    # and points at the bio, and carries the direct product URL for the
+    # surfaces where a link does work (Stories, profile, cross-posts).
+    prod = product or {}
+    book_name = str(prod.get("label") or "").strip()
+    book_url = str(prod.get("url") or link_url or "").strip()
+    price = prod.get("price")
+
+    if book_name:
+        line = f"Get {book_name}"
+        if price not in (None, ""):
+            try:
+                line += f" (${float(price):.2f})"
+            except (TypeError, ValueError):
+                pass
+        cta = line + " through the bookstore link in my profile." + follow
+    elif cta_keyword:
         cta = f'Comment "{cta_keyword}" and I\'ll send you the full guide.' + follow
     else:
         cta = "Read the full article and find the guides through the link in my profile." + follow
@@ -255,6 +271,8 @@ def compose_offline(
     if body_lines:
         parts += body_lines + [""]
     parts += [cta]
+    if book_url:
+        parts += ["", f"Direct link: {book_url}"]
     if brand.disclaimer:
         parts += ["", brand.disclaimer]
 

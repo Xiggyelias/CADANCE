@@ -696,8 +696,10 @@ def _build_full_bleed_cinema(
     cut_times: list[float] | None = None,
 ) -> tuple[str, str]:
     """Unified full-bleed multi-cut editorial canvas combining Coverr HD video & bright photos."""
-    total_s = max(4.0, float(sum(durs[:4]) or 14.0))
-    n_cuts = max(len(uris), 8)
+    total_s = max(4.0, float(sum(durs) or 14.0))
+    # One cut roughly every four seconds: a 60-second story needs about
+    # fourteen, not the eight a 28-second one used, or the footage sits still.
+    n_cuts = max(len(uris), 8, int(round(total_s / 4.2)))
     cuts = list(cut_times or [])
     if len(cuts) < n_cuts:
         step = total_s / max(1, n_cuts)
@@ -706,7 +708,7 @@ def _build_full_bleed_cinema(
     clips = [c for c in (video_clips or []) if c.get("file")]
     # Place distinct real motion clips on high-leverage editorial slots while
     # alternating crisp macro/editorial photography so zero clips ever repeat.
-    preferred_slots = (0, 2, 4, 6, 1, 3, 5, 7)
+    preferred_slots = tuple(range(0, n_cuts, 2)) + tuple(range(1, n_cuts, 2))
     slot_video: dict[int, dict[str, Any]] = {}
     for ci, clip in enumerate(clips[:n_cuts]):
         slot_video[preferred_slots[ci]] = clip
@@ -763,8 +765,8 @@ def _build_full_bleed_cinema(
 
     cursor = 0.0
     sections: list[str] = []
-    last = len(durs[:4]) - 1
-    for idx, dur in enumerate(durs[:4]):
+    last = len(durs) - 1
+    for idx, dur in enumerate(durs):
         body = (hook_html if idx == 0 else "") + (cta_html if idx == last else "")
         sections.append(
             f'<section class="scene clip" id="scene-{idx}" data-start="{cursor:.2f}" '
@@ -818,13 +820,16 @@ def build_story_scenes(
             from cadence.content import video_library
             story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
             clips = video_library.clips_for_story(
-                topic, count=4, seed_key=seed_key, queries=story_queries or None, auto_fetch=False,
+                topic, count=max(4, len(slides)), seed_key=seed_key,
+                queries=story_queries or None, auto_fetch=False,
             )
         except Exception:
             clips = []
 
-    trimmed = list(durs[:4])
-    while len(trimmed) < 4:
+    # Every beat gets a scene. The story is six beats now; truncating to four
+    # here is what used to cap a Reel at the old length.
+    trimmed = list(durs) or [3.5] * len(slides)
+    while len(trimmed) < max(4, len(slides)):
         trimmed.append(3.5)
 
     return _build_full_bleed_cinema(

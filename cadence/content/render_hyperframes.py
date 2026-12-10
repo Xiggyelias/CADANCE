@@ -62,7 +62,9 @@ _ARCH_FAMILY: dict[str, str] = {
 
 SLIDE_S = 2.4
 GIF_LOOP_SLIDE_S = 1.9
-MAX_REEL_S = 16.5
+# Only the no-voiceover fallback path is capped here; with narration the
+# scene lengths come from the spoken audio. A six-beat sales story runs ~60s.
+MAX_REEL_S = 64.0
 
 
 class HyperFramesUnavailable(RuntimeError):
@@ -762,9 +764,14 @@ def build_composition(
     )
     family = _ARCH_FAMILY.get(arch, "story_cinema")
 
-    trimmed = list(slides[:3]) + ([slides[-1]] if len(slides) > 3 and slides[-1].get("type") == "cta" else [])
+    # Keep every beat. This used to take the first three slides plus the CTA,
+    # which silently dropped the two beats that introduce the book and say what
+    # it gives you -- the whole point of a sales story.
+    trimmed = [s for s in slides if s.get("type") != "cta"]
+    cta_slides = [s for s in slides if s.get("type") == "cta"]
+    trimmed = trimmed + cta_slides[-1:] if cta_slides else trimmed
     if not trimmed:
-        trimmed = slides
+        trimmed = list(slides)
 
     vo_durs: list[float] | None = None
     vo_words: list[dict[str, Any]] = []
@@ -1071,7 +1078,7 @@ def render(
         from cadence.content import video_library
         story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
         v_clips = video_library.clips_for_story(
-            topic, count=4, seed_key=seed_key,
+            topic, count=max(4, len(slides)), seed_key=seed_key,
             queries=story_queries or None, auto_fetch=True,
         )
     except Exception:

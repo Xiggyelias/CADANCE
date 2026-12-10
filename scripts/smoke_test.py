@@ -1154,8 +1154,12 @@ check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
       _af_mean > _amb_mean + 0.05,
       f"afrobeat mean {_af_mean:.3f} vs ambient {_amb_mean:.3f} over 200 draws")
 
-check("Reel duration cap & voiceover pacing tightened for retention",
-      hf_mod.MAX_REEL_S <= 18.0 and vo_mod.PAUSE_GAP_S <= 0.20 and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
+# Reels are ~60-second sales stories now, so the fallback cap has to clear a
+# six-beat narration. Pacing stays tight: the length comes from more story,
+# not from slower delivery.
+check("Reel duration cap allows a six-beat story, pacing still tight",
+      56.0 <= hf_mod.MAX_REEL_S <= 70.0 and vo_mod.PAUSE_GAP_S <= 0.20
+      and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
       f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
 
 from cadence.content import story as story_mod   # noqa: E402
@@ -2011,6 +2015,27 @@ check("a clip is still ranked by what it actually shows",
 # share only "squeezing" -- a single word, so the two-shared-words rule let the
 # second through and it was queued behind the first.
 _soap = {"Squeezing a wet bar of hand soap until it shoots across the tile."}
+# The one thing this engine must never do is invent a product. The model
+# announced "Understanding Blood Sugar and Daily Energy" as the guide when the
+# real book was the Clean Eating & Meal Prep Playbook.
+_real_book = "The Busy Professional's Clean Eating & Meal Prep Playbook"
+check("an invented book title is replaced with the real product",
+      story_mod._strip_invented_titles(
+          "Understanding Blood Sugar and Daily Energy helps you map your meals.",
+          _real_book).startswith(_real_book))
+check("a different real-looking title is also replaced",
+      _real_book in story_mod._strip_invented_titles(
+          "The Clear Skin Reset gives you a routine.", _real_book))
+check("the real title and ordinary prose are left alone",
+      story_mod._strip_invented_titles(f"{_real_book} maps your meals.", _real_book)
+      == f"{_real_book} maps your meals."
+      and story_mod._strip_invented_titles(
+          "He grabs a sweet pastry and a sugary coffee.", _real_book)
+      == "He grabs a sweet pastry and a sugary coffee.")
+check("_names_real_book tells the real product from an invented one",
+      story_mod._names_real_book("Get the Clean Eating & Meal Prep Playbook", _real_book)
+      and not story_mod._names_real_book("Understanding Blood Sugar and Daily Energy", _real_book))
+
 check("a recycled conceit is caught even when only the verb repeats",
       story_mod._metaphor_overlaps_avoid(
           "Squeezing wet sand harder makes it slip faster.", _soap) is True)

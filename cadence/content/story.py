@@ -368,6 +368,63 @@ _OVERUSED_TROPES = (
 # *heads* the model collapses onto; any of them in an opening line means it has
 # reached for the same tired comparison in new clothes. Deliberately excludes
 # words like "clock", which a sleep story may legitimately mean literally.
+# A run of three or more capitalised words reads, in a sales beat, as the name
+# of a thing being sold.
+_TITLE_RUN = re.compile(r"\b([A-Z][\w'&-]*(?:\s+(?:of|the|and|for|to|a|an|&)\s+|\s+)){2,}[A-Z][\w'&-]*")
+# Only words that cannot begin a product name. "Understanding" very much can
+# -- it began the invented title this guard exists to catch -- so it is absent.
+_TITLE_RUN_SKIP = frozenset({
+    "i", "it", "this", "that", "your", "you", "we", "our", "he", "she", "they",
+    "but", "and", "the",
+})
+
+
+def _names_real_book(text: str, book_label: str) -> bool:
+    """Does this beat name the actual product rather than an invented one?"""
+    if not book_label:
+        return True
+    low = " ".join(str(text or "").lower().split())
+    full = " ".join(book_label.lower().split())
+    if full and full in low:
+        return True
+    # Enough of the distinctive words, in any order: a beat may name "the Clean
+    # Eating & Meal Prep Playbook" without the "Busy Professional's" prefix and
+    # still plainly be naming the real product.
+    words = {w for w in re.findall(r"[a-z']{3,}", full) if w not in _TITLE_RUN_SKIP}
+    if not words:
+        return True
+    seen = set(re.findall(r"[a-z']{3,}", low))
+    hits = len(words & seen)
+    return hits >= min(3, len(words)) and hits >= len(words) * 0.4
+
+
+def _strip_invented_titles(text: str, book_label: str) -> str:
+    """Replace any invented product name in a beat with the real one.
+
+    The model happily announces "Understanding Blood Sugar and Daily Energy"
+    as the guide when the actual product is the Clean Eating & Meal Prep
+    Playbook. Inventing a title is the one thing this engine must never do, so
+    any other title-shaped run in a book beat is rewritten to the real name.
+    """
+    if not book_label or not text:
+        return text
+    out = str(text)
+    for match in list(_TITLE_RUN.finditer(out)):
+        phrase = match.group(0).strip()
+        if len(phrase.split()) < 3:
+            continue
+        if _names_real_book(phrase, book_label):
+            continue
+        if phrase.split()[0].lower() in _TITLE_RUN_SKIP and len(phrase.split()) < 4:
+            continue
+        out = out.replace(phrase, book_label, 1)
+    return out
+
+
+_MENTIONS_PURCHASE_ROUTE = re.compile(
+    r"(?i)\b(bookstore|book store|bio|profile|selar|shop|store)\b"
+)
+
 _OVERUSED_TROPE_NOUNS = (
     "engine", "dam", "bucket", "fuel tank", "gas tank", "parking brake",
     "handbrake", "flywheel", "carburettor", "carburetor",
@@ -463,24 +520,27 @@ def _craft_story_llm(
     frame = _STORY_PSYCH_FRAMES[(seed_idx + len(article_title)) % len(_STORY_PSYCH_FRAMES)]
 
     system = (
-        "You are an elite documentary & behavioral-psychology storyteller crafting viral ~21-second "
-        "Instagram Reels for a six-figure everyday health & habits channel watched equally by men and "
-        "women. NEVER open with mode-collapsed clichés ('cold engine', 'parking brake', 'paper dam', "
-        "'leaky bucket', 'broken clock', 'empty tank') or boring wellness tip cards ('Eat protein'). "
-        "Apply Verbalized Sampling (Zhang et al.): first brainstorm 3 wildly distinct, low-probability "
-        "(p <= 0.14) imaginative openings across completely different sensory worlds before selecting "
-        "and writing the strongest 4-beat Reel. NEVER output medical diagnoses, miracle cures, fake "
-        "stats, or spammy phrases like 'buy now', 'link in bio', 'chapter two', or 'follow for part 2'."
+        "You are an elite direct-response health storyteller writing ~60-second Instagram Reels that "
+        "sell a specific ebook through story. Every Reel follows ONE fictional-but-ordinary character "
+        "through a real health problem until the book becomes the obvious next step. NEVER open with "
+        "mode-collapsed clichés ('cold engine', 'parking brake', 'paper dam', 'leaky bucket', 'broken "
+        "clock', 'empty tank') or flat tip cards ('Eat protein'). Apply Verbalized Sampling (Zhang et "
+        "al.): brainstorm 3 wildly distinct, low-probability (p <= 0.14) openings across different "
+        "sensory worlds, then write the strongest 6-beat story. "
+        "HARD RULES, no exceptions: the character is clearly ordinary and unnamed-or-first-name-only; "
+        "NEVER write a testimonial, a quoted customer, a before/after result, a number of pounds or "
+        "weeks, a medical diagnosis, a cure, or any promise of a guaranteed outcome; NEVER claim the "
+        "book contains a feature you were not told about; describe the book only as a guide, plan or "
+        "resource. Persuade by making the problem vivid and the next step obvious, never by promising "
+        "results. No 'buy now', no 'link in bio' inside the narration, no 'follow for part 2'."
     )
 
     book_instruction = (
-        f'Scene 3 snaps the psychological realization into an irresistible close naming "{book_label}" '
-        f'and inviting viewers to comment "{kw}" to receive it via DM (confident & natural, zero hype).'
-        if (book_label and kw)
-        else (
-            f'Scene 3 lands the final takeaway and invites viewers to comment "{kw}" for the checklist.'
-            if kw else "Scene 3 finishes the story with an unforgettable closing realization."
-        )
+        f'Beats 3-4 bring in "{book_label}" as the practical guide this exact character needs, '
+        f'and Beat 5 invites the purchase. Name the book in full once, say plainly what kind of '
+        f'help it gives for THIS problem, and never promise an outcome.'
+        if book_label
+        else "Beats 3-5 land the practical resource and close the story."
     )
 
     avoid_block = (
@@ -511,21 +571,27 @@ Generate 3 radically different opening concepts (`probability` between 0.05 and 
 Each candidate has keys: `"angle"`, `"probability"`, `"hook"`, `"visual"`.
 
 STEP 2 — SELECT & EXPAND THE SHARPEST WINNER ("selected"):
-Choose the most visually magnetic, universally relatable (both men & women) candidate whose metaphor stays 100% pure on Beat 0, then expand ONLY that winner into `"selected"`:
-1. BEAT 0 MUST TRANSPORT THE VIEWER AWAY FIRST: Stay 100% inside that world's own natural physics/verbs (zero wellness buzzwords like 'focus', 'protein', or 'workouts' inside Beat 0; grammatically complete).
-2. BEAT 1 SNAPS THEM BACK WITH PSYCHOLOGY: Unpack why that exact mechanism mirrors their brain/body using real behavioral psychology (contrast effect, ego depletion, reward prediction error, decision fatigue, activation friction, loss aversion, or habit loops) tied straight to the article's mistake.
-3. BEAT 2 DELIVERS THE PSYCHOLOGICAL REFRAME + CONCRETE SHIFT: Combine the mindset flip with the exact source-backed action step.
-4. BEAT 3 CLOSES THE LOOP + BOOK BRIDGE: {book_instruction}
-5. Beat lengths in `"selected"` (total Reel ~19-24 seconds):
-   - "hook": Complete, vivid transportive opening line (5-11 words, <= 64 chars total, grammatically complete — NO "If..." fragments, NO greetings, NO "Chapter").
-   - "hook_vo": Spoken imaginative opener setting up the visual world (7-11 words).
-   - "twist_text": On-screen snap-back line connecting the metaphor to psychology & the topic (7-12 words).
-   - "twist_vo": Spoken psychology reveal + snap-back onto the source problem (13-17 words, include one natural [pause] mid-beat).
-   - "shift_text": Concrete practical brain/habit fix (7-12 words).
-   - "shift_vo": Spoken actionable solution (12-16 words, include one natural [pause] mid-beat).
-   - "cta_text": Memorable close naming the guide + comment keyword (7-12 words).
-   - "cta_vo": Spoken close + natural book invite (11-16 words, include [pause] before the invite).
-   - "visual_queries": Array of 4 short concrete stock-video search phrases (2-3 words each! E.g. ["rain hitting glass", "person staring laptop", "chopping fresh vegetables", "morning sunlight walk"] — query[0] visually films the imaginative opener cleanly!).
+Choose the most visually magnetic, universally relatable (both men & women) candidate whose image stays 100% pure on Beat 0, then expand ONLY that winner into `"selected"` as a SIX-BEAT, roughly 60-second sales story:
+1. BEAT 0 — HOOK (0-5s): transport the viewer. Stay inside that world's own physics/verbs, zero wellness buzzwords, grammatically complete.
+2. BEAT 1 — CHARACTER & PROBLEM (5-18s): introduce one ordinary person (unnamed, or a common first name) and the health problem from the source facts. Make the viewer recognise themselves. Concrete daily detail, not abstraction.
+3. BEAT 2 — THE STRUGGLE (18-32s): what they keep trying, why it keeps failing, what it is costing them. Use the article's real mistake/misconception. No invented results or numbers.
+4. BEAT 3 — THE GUIDE (32-45s): {book_instruction} Make the book arrive as the answer to the struggle just shown, not as an advert bolted on.
+5. BEAT 4 — WHAT IT GIVES THEM (45-55s): what kind of practical help the guide offers for THIS problem — structure, routines, plans, explanations. Describe only what a guide of this title plainly offers. No outcome promises.
+6. BEAT 5 — PURCHASE CTA (55-60s): a warm, direct invitation to get the guide from the bookstore. Honest and specific, never hypey, never 'buy now'.
+7. Beat lengths in `"selected"` (total narration 150-165 spoken words, ~60 seconds):
+   - "hook": vivid transportive opening line (5-11 words, <= 64 chars, grammatically complete — NO "If..." fragments, NO greetings).
+   - "hook_vo": spoken opener (7-12 words).
+   - "character_text": on-screen line naming the person and problem (6-12 words).
+   - "character_vo": spoken character + problem (30-38 words, two natural [pause] marks).
+   - "struggle_text": on-screen line for the struggle (6-12 words).
+   - "struggle_vo": spoken struggle and its cost (32-40 words, two natural [pause] marks).
+   - "book_text": on-screen line introducing the guide (6-12 words).
+   - "book_vo": spoken introduction of the guide as the answer (30-38 words, include one [pause]).
+   - "value_text": on-screen line on what the guide gives (6-12 words).
+   - "value_vo": spoken description of the practical help (24-32 words, include one [pause]).
+   - "cta_text": on-screen purchase invitation (6-12 words).
+   - "cta_vo": spoken purchase invitation (12-18 words, include [pause] before the invite).
+   - "visual_queries": Array of 6 short concrete stock-video search phrases (2-3 words each! E.g. ["rain hitting glass", "tired woman kitchen", "person staring laptop", "open book table", "chopping fresh vegetables", "calm morning sunlight"] — query[0] films the opener cleanly, and queries 3-4 suit the guide beats).
 
 Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."""
 
@@ -535,21 +601,34 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             "" if _attempt == 0
             else "\n\nIMPORTANT: Pick a completely fresh metaphor (NEVER use engine, dam, bucket, clock, or soil), keep 'hook' <= 10 words and <= 60 characters, grammatically complete, zero medical claims."
         )
-        data = llm.complete_json(prompt + extra_note, system=system, max_tokens=1150, temperature=temp)
+        data = llm.complete_json(prompt + extra_note, system=system, max_tokens=2200, temperature=temp)
         if not isinstance(data, dict):
             continue
 
         script = data.get("selected") if isinstance(data.get("selected"), dict) else data
         hook = " ".join(str(script.get("hook") or "").split()).strip()
         hook_vo = " ".join(str(script.get("hook_vo") or hook).split()).strip()
-        twist_t = " ".join(str(script.get("twist_text") or "").split()).strip()
-        twist_vo = " ".join(str(script.get("twist_vo") or "").split()).strip()
-        shift_t = " ".join(str(script.get("shift_text") or "").split()).strip()
-        shift_vo = " ".join(str(script.get("shift_vo") or "").split()).strip()
-        cta_t = " ".join(str(script.get("cta_text") or "").split()).strip()
-        cta_vo = " ".join(str(script.get("cta_vo") or "").split()).strip()
+        def _beat(key: str, *fallbacks: str) -> str:
+            for k in (key, *fallbacks):
+                val = " ".join(str(script.get(k) or "").split()).strip()
+                if val:
+                    return val
+            return ""
 
-        if not all([hook, hook_vo, twist_t, twist_vo, shift_t, shift_vo, cta_t, cta_vo]):
+        # The older 4-beat key names stay as fallbacks: a model that answers in
+        # the previous shape still yields a usable Reel instead of nothing.
+        char_t = _beat("character_text", "twist_text")
+        char_vo = _beat("character_vo", "twist_vo")
+        strug_t = _beat("struggle_text", "shift_text")
+        strug_vo = _beat("struggle_vo", "shift_vo")
+        book_t = _beat("book_text")
+        book_vo = _beat("book_vo")
+        value_t = _beat("value_text")
+        value_vo = _beat("value_vo")
+        cta_t = _beat("cta_text")
+        cta_vo = _beat("cta_vo")
+
+        if not all([hook, hook_vo, char_t, char_vo, strug_t, strug_vo, cta_t, cta_vo]):
             continue
         # The cliché floor applies on every attempt — a retry is no licence to
         # ship "a frozen car engine". Overlap with recent hooks stays soft, so
@@ -561,28 +640,47 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             continue
 
         # Scrub any overly strong phrasing cleanly before validation
-        hook, _ = captions.scrub_claims(hook)
-        hook_vo, _ = captions.scrub_claims(hook_vo)
-        twist_t, _ = captions.scrub_claims(twist_t)
-        twist_vo, _ = captions.scrub_claims(twist_vo)
-        shift_t, _ = captions.scrub_claims(shift_t)
-        shift_vo, _ = captions.scrub_claims(shift_vo)
-        cta_t, _ = captions.scrub_claims(cta_t)
-        cta_vo, _ = captions.scrub_claims(cta_vo)
+        _scrubbed = []
+        for _part in (hook, hook_vo, char_t, char_vo, strug_t, strug_vo,
+                      book_t, book_vo, value_t, value_vo, cta_t, cta_vo):
+            _clean, _ = captions.scrub_claims(_part)
+            _scrubbed.append(_clean)
+        (hook, hook_vo, char_t, char_vo, strug_t, strug_vo,
+         book_t, book_vo, value_t, value_vo, cta_t, cta_vo) = _scrubbed
 
-        if any(t.rstrip().endswith(("...", "…")) or _TRAILING_INCOMPLETE.search(t) for t in (hook, twist_t, shift_t, cta_t)):
+        # Never let a fabricated product name reach a Reel.
+        if book_label:
+            book_t = _strip_invented_titles(book_t, book_label)
+            book_vo = _strip_invented_titles(book_vo, book_label)
+            value_t = _strip_invented_titles(value_t, book_label)
+            value_vo = _strip_invented_titles(value_vo, book_label)
+            cta_t = _strip_invented_titles(cta_t, book_label)
+            cta_vo = _strip_invented_titles(cta_vo, book_label)
+            if book_vo and not _names_real_book(book_vo, book_label):
+                book_vo = f"{book_vo.rstrip('.')}. That guide is {book_label}."
+            if book_t and not _names_real_book(book_t, book_label):
+                book_t = book_label
+
+        _beats = (hook, char_t, strug_t, book_t, value_t, cta_t)
+        if any(b.rstrip().endswith(("...", "…")) or _TRAILING_INCOMPLETE.search(b)
+               for b in _beats if b):
             continue
         if not psych_hooks.first_frame_ok(hook)[0]:
             continue
-        if kw and kw not in cta_vo.upper():
-            cta_vo = f"{cta_vo.rstrip('.')} — comment {kw} and I will send it."
+        # The close is a purchase invitation now, not a DM keyword. A Reel
+        # caption link is not clickable, so the spoken CTA points at the one
+        # destination that works from a Reel: the bookstore link in the bio.
+        if book_label and book_label.lower() not in cta_vo.lower():
+            cta_vo = f"{cta_vo.rstrip('.')} — it is {book_label}, in our bookstore."
+        if not _MENTIONS_PURCHASE_ROUTE.search(cta_vo):
+            cta_vo = f"{cta_vo.rstrip('.')}. Tap the bookstore link in our bio."
 
         vq_raw = script.get("visual_queries")
         vqs = (
             [str(q).strip()[:50] for q in vq_raw if str(q).strip()][:4]
             if isinstance(vq_raw, list) else []
         )
-        while len(vqs) < 4:
+        while len(vqs) < 6:
             defaults = _default_visual_queries(topic)
             vqs.append(defaults[len(vqs) % len(defaults)])
 
@@ -593,23 +691,39 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             "arc_style": hook_style,
             "time_a": "01 · THE CATCH",
             "time_b": "02 · THE SHIFT",
-            "bottle_note": _short_clause(twist_t, max_words=8, punctuate=True),
-            "margin_quote": _short_clause(shift_t, max_words=11, punctuate=False),
-            "chips": [_chip_phrase(twist_t, "THE HIDDEN CAUSE"), _chip_phrase(shift_t, "DAILY SHIFT")],
+            "bottle_note": _short_clause(char_t, max_words=8, punctuate=True),
+            "margin_quote": _short_clause(strug_t, max_words=11, punctuate=False),
+            "chips": [_chip_phrase(char_t, "THE HIDDEN CAUSE"), _chip_phrase(strug_t, "DAILY SHIFT")],
             "step_cards": [
-                ("01", _short_clause(twist_t, max_words=9, punctuate=False), twist_t),
-                ("02", _short_clause(shift_t, max_words=9, punctuate=False), shift_t),
+                ("01", _short_clause(char_t, max_words=9, punctuate=False), char_t),
+                ("02", _short_clause(strug_t, max_words=9, punctuate=False), strug_t),
                 ("03", _short_clause(cta_t, max_words=9, punctuate=False), cta_t),
             ],
             "hero_stat": stat_badge or header_kicker,
             "visual_queries": vqs,
         }
 
+        def _body(idx, label, text, vo, vq, kind, prod=None):
+            return {
+                "type": "body",
+                "index": idx,
+                "label": label,
+                "text": text,
+                "support": _short_clause(text, max_words=10, punctuate=False),
+                "voiceover": vo,
+                "source_kind": kind,
+                "source_quality": 0.9,
+                "creative_strategy": hook_style,
+                "visual_query": vq,
+                "product": prod,
+                "keyword": "",
+            }
+
         slides = [
             {
                 "type": "cover",
                 "text": hook,
-                "support": _short_clause(twist_t, max_words=10, punctuate=False),
+                "support": _short_clause(char_t, max_words=10, punctuate=False),
                 "kicker": header_kicker,
                 "chapter": header_kicker,
                 "voiceover": hook_vo,
@@ -618,49 +732,29 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
                 "visual_query": vqs[0],
                 "visual_spec": visual_spec,
             },
-            {
-                "type": "body",
-                "index": 1,
-                "label": "THE CATCH",
-                "text": twist_t,
-                "support": _short_clause(twist_t, max_words=10, punctuate=False),
-                "voiceover": twist_vo,
-                "source_kind": "mistake",
-                "source_quality": 0.9,
-                "creative_strategy": hook_style,
-                "visual_query": vqs[1],
-                "product": None,
-                "keyword": "",
-            },
-            {
-                "type": "body",
-                "index": 2,
-                "label": "THE SHIFT",
-                "text": shift_t,
-                "support": _short_clause(shift_t, max_words=10, punctuate=False),
-                "voiceover": shift_vo,
-                "source_kind": "tip",
-                "source_quality": 0.9,
-                "creative_strategy": hook_style,
-                "visual_query": vqs[2],
-                "product": None,
-                "keyword": "",
-            },
-            {
-                "type": "cta",
-                "index": 3,
-                "label": "YOUR NEXT MOVE",
-                "text": cta_t,
-                "support": _short_clause(cta_t, max_words=10, punctuate=False),
-                "voiceover": cta_vo,
-                "source_kind": "tip",
-                "source_quality": 0.9,
-                "creative_strategy": hook_style,
-                "visual_query": vqs[3],
-                "product": product,
-                "keyword": keyword,
-            },
+            _body(1, "THE PERSON", char_t, char_vo, vqs[1], "mistake"),
+            _body(2, "THE STRUGGLE", strug_t, strug_vo, vqs[2], "mistake"),
         ]
+        # Beats 3 and 4 are the guide. They only exist when the model answered
+        # in the six-beat shape; a 4-beat answer still renders, one beat shorter.
+        if book_t and book_vo:
+            slides.append(_body(3, "THE GUIDE", book_t, book_vo, vqs[3], "tip", product))
+        if value_t and value_vo:
+            slides.append(_body(4, "WHAT IT GIVES YOU", value_t, value_vo, vqs[4], "tip", product))
+        slides.append({
+            "type": "cta",
+            "index": len(slides),
+            "label": "GET THE GUIDE",
+            "text": cta_t,
+            "support": _short_clause(cta_t, max_words=10, punctuate=False),
+            "voiceover": cta_vo,
+            "source_kind": "tip",
+            "source_quality": 0.9,
+            "creative_strategy": hook_style,
+            "visual_query": vqs[min(5, len(vqs) - 1)],
+            "product": product,
+            "keyword": keyword,
+        })
 
         full_txt = "\n".join(str(s.get(k) or "") for s in slides for k in ("text", "voiceover"))
         if captions.content_review_flags(full_txt):
