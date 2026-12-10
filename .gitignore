@@ -17,3 +17,11 @@ graphify-out/
 .DS_Store
 Thumbs.db
 !deploy/files/README.md
+
+# Scenes the library fetches at runtime, and the manifest that indexes them.
+# ensure_topic_pool() pulls these from Pixabay on demand, so committing them
+# only grows the repository - and committing the images without scenes.json
+# leaves files topic_pool() cannot see at all.
+cadence/assets/scenes/*_pixabay_*
+cadence/assets/scenes/*_coverr_*
+cadence/assets/scenes/scenes.json
