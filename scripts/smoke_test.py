@@ -1605,6 +1605,7 @@ check("job_render requests 45MB headroom when HyperFrames sidecar is configured"
 section("Coverr Video, Storytelling, Voiceover & Brain")
 
 from cadence.content import video_library as _vl_test  # noqa: E402
+_vo_src = pathlib.Path('cadence/content/voiceover.py').read_text(encoding='utf-8')
 from cadence.content import hooks as _hk_test  # noqa: E402
 from cadence.content import virality as _vir_test  # noqa: E402
 from cadence.content import audio as _aud_test  # noqa: E402
@@ -2015,6 +2016,28 @@ check("a clip is still ranked by what it actually shows",
 # share only "squeezing" -- a single word, so the two-shared-words rule let the
 # second through and it was queued behind the first.
 _soap = {"Squeezing a wet bar of hand soap until it shoots across the tile."}
+# A six-beat story that renders as four beats is the failure that produced a
+# 22-second "60-second" Reel: the book beats were dropped before narration,
+# the plan returned four durations, and the renderer fell back to its own.
+_six = [
+    {"type": "cover", "text": "A hook.", "voiceover": "A hook line here."},
+    {"type": "body", "label": "THE PERSON", "text": "p", "voiceover": " ".join(["word"] * 34)},
+    {"type": "body", "label": "THE STRUGGLE", "text": "s", "voiceover": " ".join(["word"] * 36)},
+    {"type": "body", "label": "THE GUIDE", "text": "g", "voiceover": " ".join(["word"] * 32)},
+    {"type": "body", "label": "WHAT IT GIVES YOU", "text": "v", "voiceover": " ".join(["word"] * 26)},
+    {"type": "cta", "text": "c", "voiceover": " ".join(["word"] * 14)},
+]
+_durs = hf_mod._scene_durations(_six)
+check("a six-beat story keeps all six scenes",
+      len(_durs) == 6, f"{len(_durs)} scenes")
+check("a six-beat story paces to roughly a minute, not twenty seconds",
+      45.0 <= sum(_durs) <= 75.0,
+      f"fallback pacing totals {sum(_durs):.1f}s for 142 narrated words")
+_vo_code = "\n".join(l for l in _vo_src.splitlines() if not l.lstrip().startswith("#"))
+check("voiceover narration covers every beat, book beats included",
+      "slides[:3]" not in _vo_code,
+      "synthesize_reel_voiceover must not drop the guide beats")
+
 # The one thing this engine must never do is invent a product. The model
 # announced "Understanding Blood Sugar and Daily Energy" as the guide when the
 # real book was the Clean Eating & Meal Prep Playbook.

@@ -312,11 +312,15 @@ def synthesize_reel_voiceover(
 
     provider = str(getattr(settings(), "voiceover_provider", "auto") or "auto").lower()
     chosen_voice = voice or pick_voice(topic)
-    trimmed = list(slides[:3]) + (
-        [slides[-1]] if len(slides) > 3 and slides[-1].get("type") == "cta" else []
-    )
+    # Narrate every beat. Taking slides[:3] plus the CTA left the two beats that
+    # introduce the book unspoken, and returned four scene durations for a
+    # six-beat story -- which the renderer could not match, so it fell back to
+    # its own pacing and the Reel came out at 22s instead of 60s.
+    trimmed = [s for s in slides if s.get("type") != "cta"]
+    cta_slides = [s for s in slides if s.get("type") == "cta"]
+    trimmed = trimmed + cta_slides[-1:] if cta_slides else trimmed
     if not trimmed:
-        trimmed = slides
+        trimmed = list(slides)
 
     # Synthesize each scene's sub-segments (split on `[pause]`) + measure timeline.
     # The voice used to begin on frame 0, so the Reel started talking before the

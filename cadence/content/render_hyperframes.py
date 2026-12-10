@@ -224,12 +224,20 @@ def _scene_durations(
 
     durs: list[float] = []
     for i, s in enumerate(slides):
-        words = max(1, len((str(s.get("text", "")) + " " + str(s.get("support", ""))).split()))
+        # Pace on what is spoken, falling back to the on-screen line. These were
+        # the same length when a beat was one tip card; in a story beat the
+        # narration is a paragraph and the on-screen line is a few words, so
+        # pacing on the caption alone produced a 13-second "60-second" Reel.
+        spoken = str(s.get("voiceover") or "").replace("[pause]", " ").strip()
+        copy = (str(s.get("text", "")) + " " + str(s.get("support", ""))).strip()
+        words = max(1, len((spoken or copy).split()))
         if gif_compact:
             d = max(1.8, min(2.3, 1.0 + words * 0.08))
         else:
             base = 2.3 if i == 0 else 2.2
-            d = max(base, min(3.8, 1.7 + words / 4.2))
+            # A story beat runs to 40 words now. The old 3.8s ceiling was built
+            # for one-line tip cards and silently crushes a narrated paragraph.
+            d = max(base, min(14.0, 1.7 + words / 2.6))
         durs.append(round(d, 2))
     cap = 8.8 if gif_compact else MAX_REEL_S
     total = sum(durs)
