@@ -703,6 +703,40 @@ def inspect_rendered_frames(video_path: str) -> dict[str, Any]:
     return {"ok": len(issues) == 0, "issues": issues, **metrics}
 
 
+def _refresh_cta_product(slides: list[dict[str, Any]], brand: Brand) -> list[dict[str, Any]]:
+    """Re-resolve the closing slide's product against the live catalog.
+
+    A slide stores a *snapshot* of the product taken when the story was
+    written, so a post queued before the catalog learned the storefront's
+    cover art carries no `cover_path` and renders a text-only CTA however
+    well the compositing works. Match on the product URL, which is stable,
+    and fill in what the catalog now knows without overwriting the copy the
+    story was written around.
+    """
+    if not slides or not getattr(brand, "products", None):
+        return slides
+    cta = slides[-1]
+    if not isinstance(cta, dict) or cta.get("type") != "cta":
+        return slides
+    prod = cta.get("product")
+    if not isinstance(prod, dict) or not prod.get("url"):
+        return slides
+    live = next(
+        (p for p in brand.products
+         if str(p.get("url") or "") == str(prod.get("url") or "")),
+        None,
+    )
+    if not live:
+        return slides
+    merged = {**prod}
+    for key in ("cover_path", "image", "price"):
+        if live.get(key) and not merged.get(key):
+            merged[key] = live[key]
+    if merged == prod:
+        return slides
+    return [*slides[:-1], {**cta, "product": merged}]
+
+
 def build_composition(
     slides: list[dict[str, Any]],
     brand: Brand,
@@ -718,6 +752,7 @@ def build_composition(
     video_clips: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build unified DgIS-YrAkxf style full-bleed multi-cut Coverr+Photo HyperFrames composition."""
+    slides = _refresh_cta_product(slides, brand)
     seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
     topic_key = str(topic or "general").strip().lower()
     grade_vid, grade_img = _TOPIC_GRADES.get(topic_key, _TOPIC_GRADES["general"])

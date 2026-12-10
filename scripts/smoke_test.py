@@ -1952,6 +1952,32 @@ check("ingest.extract_product_cover pulls the storefront's real cover art",
       and ingest.extract_product_cover("<html></html>") == "",
       ingest.extract_product_cover(_cover_html))
 
+# A queued post stores a snapshot of the product from when its story was
+# written. If the catalog learned the cover art afterwards, that post would
+# render a text-only CTA forever unless the renderer re-resolves it.
+_stale_slides = [
+    {"type": "cover", "text": "A hook."},
+    {"type": "cta", "text": "Comment BLUEPRINT.", "keyword": "BLUEPRINT",
+     "product": {"url": "https://selar.com/abc123", "label": "The Blueprint",
+                 "price": 15.99}},
+]
+_live_brand = Brand(name="T", handle="t")
+_live_brand.products = [{
+    "url": "https://selar.com/abc123", "label": "The Blueprint",
+    "price": 15.99, "cover_path": str(_img_a), "topics": ["fitness"],
+}]
+_refreshed = hf_mod._refresh_cta_product(_stale_slides, _live_brand)
+check("renderer re-resolves a stale product snapshot so the cover still shows",
+      (_refreshed[-1]["product"].get("cover_path") == str(_img_a)
+       and _stale_slides[-1]["product"].get("cover_path") is None
+       and _refreshed[-1]["product"]["label"] == "The Blueprint"),
+      str(_refreshed[-1]["product"].get("cover_path")))
+check("product refresh leaves slides alone when nothing matches the catalog",
+      hf_mod._refresh_cta_product(
+          [{"type": "cover"}, {"type": "cta",
+                               "product": {"url": "https://selar.com/zzz"}}],
+          _live_brand)[-1]["product"].get("cover_path") is None)
+
 # ── cliché floor applies in any phrasing, on every attempt ───────────────
 check("story._is_overused_trope catches a reworded mode-collapse metaphor",
       story_mod._is_overused_trope("Turning a frozen car engine to maximum RPM.")
