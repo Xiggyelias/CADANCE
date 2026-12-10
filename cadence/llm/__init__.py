@@ -140,8 +140,14 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
     headers = {"content-type": "application/json"}
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
+    # `data` must exist even if every attempt is retried away, or the return
+    # below raises UnboundLocalError and complete() swallows that into "",
+    # hiding the real HTTP error. That is what made a rate-limited key look
+    # exactly like a working one producing empty output.
+    data: dict[str, Any] | None = None
+    attempts = 2
     with httpx.Client(timeout=httpx.Timeout(_HTTP_TIMEOUT, connect=5.0)) as c:
-        for attempt in range(2):
+        for attempt in range(attempts):
             with _PACE_LOCK:
                 global _LAST_CALL_TS
                 wait = _MIN_CALL_GAP_S - (time.monotonic() - _LAST_CALL_TS)
@@ -158,7 +164,9 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
                     "temperature": temperature,
                 },
             )
-            if r.status_code in (429, 502, 503, 504) and attempt < 2:
+            # Was `attempt < 2` against range(2): both 0 and 1 satisfy it, so
+            # the final attempt retried instead of surfacing the status.
+            if r.status_code in (429, 502, 503, 504) and attempt < attempts - 1:
                 retry_hdr = r.headers.get("retry-after", "")
                 delay = float(retry_hdr) if retry_hdr.isdigit() else (2.5 * (attempt + 1))
                 time.sleep(min(10.0, delay))
@@ -166,7 +174,13 @@ def _openai(prompt: str, system: str, max_tokens: int, temperature: float, *,
             r.raise_for_status()
             data = r.json()
             break
-    return (data["choices"][0]["message"]["content"] or "").strip()
+    if data is None:
+        raise RuntimeError(
+            f"{base_url} gave no usable response after {attempts} attempts")
+    try:
+        return (data["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"unexpected response shape from {base_url}: {exc}") from exc
 
 
 def available() -> bool:

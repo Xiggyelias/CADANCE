@@ -79,7 +79,9 @@ class Settings(BaseSettings):
 
     # llm
     # Optional model calls are off unless an operator explicitly opts in.
-    ai_enabled: bool = Field(False, alias="CADENCE_AI_ENABLED")
+    # On. The offline template engine still backs every call, so a missing
+    # key or a refusing provider costs nothing but the model's contribution.
+    ai_enabled: bool = Field(True, alias="CADENCE_AI_ENABLED")
     llm_provider: str = Field("offline", alias="CADENCE_LLM_PROVIDER")
     anthropic_api_key: str = Field("", alias="ANTHROPIC_API_KEY")
     anthropic_model: str = Field("claude-opus-5", alias="ANTHROPIC_MODEL")
@@ -87,7 +89,12 @@ class Settings(BaseSettings):
     openai_base_url: str = Field("https://api.openai.com/v1", alias="OPENAI_BASE_URL")
     openai_model: str = Field("gpt-4o-mini", alias="OPENAI_MODEL")
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-3.1-flash-lite", alias="GEMINI_MODEL")
+    # The pinned gemini-3.1-flash-lite answers 503 "currently experiencing
+    # high demand" and did so on every retry, while gemini-flash-lite-latest
+    # answered first time. The alias is the point: Google keeps it pointed at
+    # a flash-lite that is actually being served, so this does not rot the
+    # next time a pinned preview is retired or saturated.
+    gemini_model: str = Field("gemini-flash-lite-latest", alias="GEMINI_MODEL")
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
 
     # Free keys from pexels.com/api, coverr.co and pixabay.com/api/docs. Only the
