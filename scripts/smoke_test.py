@@ -2007,6 +2007,19 @@ check("a clip is still ranked by what it actually shows",
           {"title": "Woman washing her face in the bathroom", "query": ""},
           _vl_test.query_variants("woman washing face")) >= 2)
 
+# Mode collapse also shows up as one conceit with the noun swapped. These two
+# share only "squeezing" -- a single word, so the two-shared-words rule let the
+# second through and it was queued behind the first.
+_soap = {"Squeezing a wet bar of hand soap until it shoots across the tile."}
+check("a recycled conceit is caught even when only the verb repeats",
+      story_mod._metaphor_overlaps_avoid(
+          "Squeezing wet sand harder makes it slip faster.", _soap) is True)
+check("an unrelated hook is not mistaken for a recycled conceit",
+      not any(story_mod._metaphor_overlaps_avoid(h, _soap) for h in (
+          "An artisan tuning a grand piano string by a single millimeter.",
+          "A heavy stone bridge swaying just an inch under a heavy truck.",
+          "Your morning routine is quietly undoing itself.")))
+
 check("story._is_overused_trope catches a reworded mode-collapse metaphor",
       story_mod._is_overused_trope("Turning a frozen car engine to maximum RPM.")
       and story_mod._is_overused_trope("Your leaky bucket of habits")

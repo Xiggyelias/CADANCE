@@ -393,11 +393,36 @@ def _metaphor_overlaps_avoid(hook: str, avoid: set[str] | None) -> bool:
     hook_words = {w for w in re.findall(r"[a-z]{5,}", low) if w not in stop}
     if not hook_words:
         return False
+    opener = _opening_conceit(low)
     for prev in avoid:
-        prev_words = {w for w in re.findall(r"[a-z]{5,}", str(prev).lower()) if w not in stop}
+        prev_low = str(prev).lower()
+        prev_words = {w for w in re.findall(r"[a-z]{5,}", prev_low) if w not in stop}
         if len(hook_words & prev_words) >= 2:
             return True
+        # One shared word is enough when it is the verb the image is built on.
+        # "Squeezing a wet bar of hand soap..." and "Squeezing wet sand..." are
+        # the same conceit with the noun swapped, and they share only
+        # "squeezing" -- one word, so the pair rule above let it through.
+        if opener and opener == _opening_conceit(prev_low):
+            return True
     return False
+
+
+def _opening_conceit(hook: str) -> str:
+    """The verb a hook's image is built on, for spotting a recycled conceit."""
+    for word in re.findall(r"[a-z]{4,}", str(hook or "").lower()):
+        if word in _CONCEIT_SKIP:
+            continue
+        return word
+    return ""
+
+
+_CONCEIT_SKIP = frozenset({
+    "that", "this", "your", "these", "those", "there", "when", "what",
+    "with", "from", "they", "them", "then", "than", "into", "onto", "over",
+    "under", "after", "before", "while", "every", "most", "some", "just",
+    "like", "about", "being", "have", "here",
+})
 
 
 def _craft_story_llm(
