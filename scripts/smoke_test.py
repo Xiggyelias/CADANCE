@@ -90,6 +90,8 @@ Educational content, not medical advice.
 
 section("Ingest & atomiser")
 
+from cadence.content import story as _story
+
 check("feed URL normalisation (blogspot)",
       ingest.normalise_feed_url("balancebodyblueprint.blogspot.com")
       == "https://balancebodyblueprint.blogspot.com/feeds/posts/default?alt=rss")
@@ -2122,6 +2124,40 @@ _m_html, _m_sections = _aw_test.build_story_scenes(
 check("extra clips are dropped rather than emitted as dead video elements",
       _m_html.count('class="clip bg-video"') <= hf_mod.MAX_VIDEO_CUTS,
       f"{_m_html.count('class=\"clip bg-video\"')} video elements emitted")
+
+# With the model unavailable the storyteller falls back to the template path,
+# and a hook subject that is a finished instruction fails the first-frame
+# check -- rightly, but the whole story was then discarded. Across the real
+# post table that silently produced nothing for 27 of 42 Reels, so an LLM
+# outage quietly stopped the queue instead of degrading it.
+_instructional_atoms = [
+    {"kind": "tip", "quality": 0.8, "text":
+     "Start small, stay consistent, and give your skin the time it needs."},
+    {"kind": "tip", "quality": 0.8, "text":
+     "Aim for seven to eight hours of restful sleep each night."},
+    {"kind": "tip", "quality": 0.78, "text":
+     "Pair sunscreen with a wide-brimmed hat when the sun is strong."},
+    {"kind": "stat", "quality": 0.7, "text":
+     "Skin cells turn over roughly every twenty-eight days."},
+]
+_offline_story = _story.craft_reel_story(
+    topic="skincare",
+    article_title="Daily habits that support skin health",
+    article_excerpt="",
+    atoms=_instructional_atoms,
+    product=None,
+    keyword="RESET",
+    seed_idx=329,
+    hook_style="plain",
+)
+check("a story still comes back when every strong atom is an instruction",
+      len(_offline_story) >= 4,
+      "the template path returned %d beats; an LLM outage must degrade the "
+      "queue, not stop it" % len(_offline_story))
+check("the repaired hook still passes the first-frame check",
+      bool(_offline_story) and _story.psych_hooks.first_frame_ok(
+          str(_offline_story[0].get("text") or ""))[0],
+      "the repair must find a real opening, not smuggle a rejected one through")
 
 # A health account selling a clean-eating guide must not show alcohol. The
 # bundled still named for reading a nutrition label is a wine bottle in a wine

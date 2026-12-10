@@ -1129,6 +1129,44 @@ def craft_reel_story(
             return []
         else:
             hook = fallback_line
+    # A subject that is a finished instruction fails first_frame_ok, rightly:
+    # "Start small, stay consistent" can be acted on without watching, so
+    # there is nothing to stay for. But the whole story was then thrown away,
+    # and with the model unavailable that meant any article whose strongest
+    # atoms are imperative tips produced no Reel at all -- the offline path
+    # returned nothing for two of every three posts tried.
+    #
+    # Repairing beats rejecting: a held post is one less post. Try the other
+    # lines this article already gave us before giving up. Every candidate is
+    # real article text or its title, so none of this invents a claim.
+    if not hook or not psych_hooks.first_frame_ok(hook)[0]:
+        seen_subjects = {str(hook_subject or "").strip().lower()}
+        for cand_raw in [str(a.get("text") or "") for a in ordered] + [str(article_title or "")]:
+            cand_subject = _short_clause(
+                cand_raw.strip(), max_words=13, punctuate=True, grace=0)
+            key = cand_subject.strip().lower()
+            if not cand_subject or key in seen_subjects:
+                continue
+            seen_subjects.add(key)
+            for attempt in (
+                psych_hooks.build(
+                    effective_style,
+                    topic=topic,
+                    subject=cand_subject,
+                    n_points=3,
+                    payoff_word=payoff_word,
+                    payoff_text=str(payoff_atom.get("text") or ""),
+                    rng=rng,
+                    avoid=avoid,
+                ),
+                psych_hooks._source_line(cand_subject),
+            ):
+                if attempt and psych_hooks.first_frame_ok(attempt)[0]:
+                    hook = attempt
+                    break
+            else:
+                continue
+            break
     if not hook or not psych_hooks.first_frame_ok(hook)[0]:
         return []
 
