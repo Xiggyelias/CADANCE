@@ -603,6 +603,42 @@ def fetch_topic_pixabay(
             "throttled": throttled}
 
 
+def ensure_topic_pool(topic: str, *, want: int = 14, kind: str = KIND_IMAGE,
+                      client: Any | None = None) -> int:
+    """Top the topic up from Pixabay when its pool is too thin to vary.
+
+    This is the call that was missing. The library held 26 photographs in
+    total, six to eight per topic with overlap between them, so an eight-cut
+    Reel had to show the same picture more than once and consecutive Reels on
+    a topic drew from the same handful. A key was set and nothing ever spent
+    it: topic_pool() returned 0 fetched images for every topic.
+
+    Quiet by design. No key, no network, or a refusing endpoint all mean the
+    pool stays as it is and the Reel still renders from what is on disk.
+    """
+    try:
+        have = len(topic_pool(topic, kind=kind))
+    except Exception:
+        have = 0
+    if have >= want:
+        return 0
+    key = ""
+    try:
+        key = str(getattr(settings(), "pixabay_api_key", "") or "").strip()
+    except Exception:
+        key = ""
+    if not key:
+        return 0
+    try:
+        res = fetch_topic_pixabay(topic, count=min(want - have, 10), kind=kind,
+                                  api_key=key, client=client)
+        return int(res.get("added") or 0)
+    except Exception as exc:
+        log_event(f"pixabay top-up skipped for {topic}: {exc}",
+                  level="warn", scope="scenes")
+        return 0
+
+
 def credits_for(files: Any) -> list[str]:
     """Credit lines owed by these files, in manifest order, deduplicated.
 

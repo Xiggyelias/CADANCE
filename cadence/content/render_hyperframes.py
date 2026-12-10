@@ -62,7 +62,11 @@ _ARCH_FAMILY: dict[str, str] = {
 
 SLIDE_S = 2.4
 GIF_LOOP_SLIDE_S = 1.9
-MAX_REEL_S = 16.5
+# 25s is the ceiling now, not 16.5. The cap only binds on the silent path -
+# with narration the timeline comes off the audio - but 16.5 was squeezing a
+# four-beat story into less time than it takes to tell, which is the other half
+# of why these felt rushed.
+MAX_REEL_S = 25.0
 
 # The longest the opening card will be held for the sake of reading it. Past
 # this a hook is too long to be a hook, and the answer is a shorter line

@@ -1165,9 +1165,19 @@ check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
       _af_mean > _amb_mean + 0.05,
       f"afrobeat mean {_af_mean:.3f} vs ambient {_amb_mean:.3f} over 200 draws")
 
-check("Reel duration cap & voiceover pacing tightened for retention",
-      hf_mod.MAX_REEL_S <= 18.0 and vo_mod.PAUSE_GAP_S <= 0.20 and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
-      f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
+# This used to assert the opposite - a cap of 18s and the tightest pacing we
+# could get - on the theory that shorter holds retention. Watching the result
+# said otherwise: 0.10s between beats at +7% to +10% of natural rate reads as
+# hurried, not urgent, and a four-beat story does not fit in 16.5s without
+# clipping its own narration. The ceiling is 25s and the prosody is gentle;
+# what this guards now is that neither drifts back to a rush.
+check("the Reel has room to breathe and is not sped up",
+      18.0 <= hf_mod.MAX_REEL_S <= 26.0
+      and vo_mod.BEAT_GAP_S >= 0.25
+      and vo_mod.END_TAIL_S >= 0.5
+      and all(int(r.rstrip("%")) <= 6 for r, _ in vo_mod._BEAT_PROSODY),
+      f"max={hf_mod.MAX_REEL_S}s beat_gap={vo_mod.BEAT_GAP_S}s "
+      f"tail={vo_mod.END_TAIL_S}s prosody={vo_mod._BEAT_PROSODY}")
 
 from cadence.content import story as story_mod   # noqa: E402
 _clipped = story_mod._short_clause("You do not need to force yourself to snack if your body does not ask", max_words=11)

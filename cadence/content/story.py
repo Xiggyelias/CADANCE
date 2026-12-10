@@ -224,6 +224,39 @@ _SUBORDINATOR = re.compile(
     r"whenever|whereas|as)(?![A-Za-z])")
 
 
+# A hook that trails off into a bare auxiliary says nothing: "...too
+# drastically or do not." is what is left when a trim lands mid-comparison.
+_TRAILING_STUB = re.compile(
+    r"(?i)[,;]?\s+(?:or|and|but)\s+(?:do|does|did|is|are|was|were|can|will|"
+    r"would|should|may|might|have|has|had)\s+not[.!?]?$")
+
+
+def _complete_hook(hook: str) -> str:
+    """Make the first frame a finished thought, or leave it alone.
+
+    Two shapes reach the screen broken, and both were visible on the dashboard:
+    "While reducing caloric intake is a necessary component of weight loss." is
+    a subordinate clause with nothing attached, and "Increased hunger often
+    happens if you cut calories too drastically or do not." trails off into a
+    bare auxiliary. Repairing beats rejecting - a held post is one less post -
+    so take the main clause where there is one and drop the stub where there
+    is not.
+    """
+    text = " ".join(str(hook or "").split())
+    if not text:
+        return ""
+    text = _standalone(text)
+    stubbed = _TRAILING_STUB.sub("", text).strip()
+    if stubbed and len(stubbed.split()) >= 4 and stubbed != text:
+        text = stubbed if stubbed.endswith((".", "!", "?")) else stubbed + "."
+    if _SUBORDINATOR.match(text) and "," in text:
+        head, _, tail = text.partition(",")
+        tail = tail.strip()
+        if tail and len(tail.split()) >= 4 and not _SUBORDINATOR.match(tail):
+            text = tail[0].upper() + tail[1:]
+    return text
+
+
 def _spoken_beat(text: str, lead: str = "", *, max_words: int = 14) -> str:
     """Build crisp spoken voiceover for a scene (never blank silence)."""
     core = _short_clause(text, max_words=max_words, punctuate=True)
@@ -305,6 +338,7 @@ def _loop_closing_vo(
     product: dict[str, Any] | None,
     keyword: str,
     rng: random.Random,
+    hook: str = "",
 ) -> str:
     """End on the source payoff, then ask for the comment.
 
@@ -325,6 +359,12 @@ def _loop_closing_vo(
     key = " ".join(str(keyword or "").split()).upper()
     if not ending or not key or len(key.split()) > 1:
         return ending
+    # The ask used to be "Comment X for the guide" whatever the Reel had just
+    # done. After a question that reads as a non-sequitur - the viewer was
+    # asked something, never told the answer, and then handed an unrelated
+    # word. Name what the comment gets them, so the close answers the open.
+    if str(hook or "").strip().endswith("?"):
+        return f'{ending} Comment "{key}" and I will send you the answer.'
     return f'{ending} Comment "{key}" for the guide.'
 
 
@@ -481,7 +521,7 @@ def craft_reel_story(
     # The first frame has the same problem as the body beats when the atom it
     # came from stored a whole answer: "Yes, plant-based eating aligns with..."
     # opens the Reel by agreeing with nobody.
-    hook = _standalone(hook)
+    hook = _complete_hook(hook)
 
     topic_key = str(topic or "general").strip().lower()
     header_kicker = _TOPIC_TAGS.get(
@@ -526,7 +566,8 @@ def craft_reel_story(
 
     vo_1 = _beat_voice(b1_atom, b1_text)
     vo_2 = _beat_voice(b2_atom, b2_text)
-    vo_3 = _loop_closing_vo(b3_text, topic=topic, product=product, keyword=keyword, rng=rng)
+    vo_3 = _loop_closing_vo(b3_text, topic=topic, product=product,
+                            keyword=keyword, rng=rng, hook=hook)
 
     slides: list[dict[str, Any]] = [
         {

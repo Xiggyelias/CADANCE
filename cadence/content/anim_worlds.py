@@ -475,6 +475,12 @@ def scene_broll_cuts(
     # not one to fix by deleting the only images the pools have.
     from . import scene_library
 
+    # Grow the pool before reading it, or every Reel on this topic keeps
+    # drawing from the same six or seven built-in photographs.
+    try:
+        scene_library.ensure_topic_pool(eff_topic, want=max(14, count * 2))
+    except Exception:
+        pass
     try:
         fetched = scene_library.topic_pool(eff_topic)
     except Exception:
