@@ -454,10 +454,17 @@ _TIMELINE_ENGINE_JS = r"""
   } catch(_) {}
   if (!cuts.length) cuts = [0];
 
+  // Collect every cut layer the composition emitted. This used to stop at a
+  // hardcoded 12, which matched the old eight-cut Reels. A story Reel builds
+  // about twenty, so layers 12 and up were never collected and never driven:
+  // they kept their CSS opacity of 0, activeIdx could not climb past the last
+  // collected layer, and the picture froze there for the rest of the film --
+  // from roughly 45s of an 83-second Reel.
   var bgLayers = [];
-  for (var bi = 0; bi < 12; bi++){
+  for (var bi = 0; ; bi++){
     var el = document.getElementById("bg-cut-" + bi);
-    if (el) bgLayers.push(el);
+    if (!el) break;
+    bgLayers.push(el);
   }
   var scenes = Array.prototype.slice.call(document.querySelectorAll(".scene"));
   var voDock = document.getElementById("vo-karaoke");

@@ -2064,6 +2064,24 @@ check("voiceover narration covers every beat, book beats included",
       "slides[:3]" not in _vo_code,
       "synthesize_reel_voiceover must not drop the guide beats")
 
+import re as _re_zz, pathlib as _pl_zz
+# Every cut layer the composition emits must be driven by the timeline. A
+# hardcoded ceiling here froze the picture partway through a long Reel.
+check("the timeline collects every cut layer, not a fixed number",
+      _re_zz.search(r'for \(var bi = 0; ; bi\+\+\)',
+                    _pl_zz.Path("cadence/content/render_hyperframes.py").read_text(encoding="utf-8"))
+      is not None,
+      "bgLayers collection is still bounded by a literal")
+_long_slides = [dict(_r44_slides[i % len(_r44_slides)]) for i in range(7)]
+_lh, _ = _aw_test.build_story_scenes(
+    "data_pulse", topic="wellbeing",
+    pal=_aw_test.pick_visual_palette("wellbeing", seed_key="long"),
+    slides=_long_slides, durs=[12.0] * 7, blog_url="b.com", visual_seed="long",
+    video_clips=[{"file": f"v{i}.mp4", "duration": 4.5} for i in range(12)])
+_n_layers = len(_re_zz.findall(r'id="bg-cut-(\d+)"', _lh))
+check("a long Reel really does build more than a dozen cut layers",
+      _n_layers > 12, f"only {_n_layers} cut layers for an 84s Reel")
+
 # The CTA pill -- book, cover, where to buy -- lives inside .scene. Background
 # cuts are stacked by script, and while that stack was keyed to the absolute
 # cut index it climbed past .scene once a Reel had more than a dozen cuts, so
