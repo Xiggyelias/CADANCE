@@ -724,8 +724,8 @@ def _render_post_locked(post_id: int) -> bool:
                     )
                     if use_preview_bed and bed_path:
                         choice.baked_music = True
-                    # Keep preview bed whisper-soft under spoken narration (~8-12%)
-                    bed_gain = max(0.08, min(0.14, choice.audio_volume / 100.0 + 0.04))
+                    # Let trending groove sit audibly around phrases while sidechain pockets it under speech
+                    bed_gain = max(0.20, min(0.28, choice.audio_volume / 100.0 + 0.16))
                     return render_video.mix_voiceover_and_music(
                         mp4_path,
                         vo_plan.audio_path,

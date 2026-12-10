@@ -954,7 +954,7 @@ section("The books get a mention, not the microphone")
 
 _cta_html = _aw._cta_footer_html(
     "PLAYBOOK", "https://balancebodyblueprint.blogspot.com",
-    book="The Busy Professional's Clean Eating & Meal Prep Playbook")
+    book_title="The Busy Professional's Clean Eating & Meal Prep Playbook")
 
 check("the closing frame names the book it leads to",
       "Clean Eating &amp; Meal Prep Playbook" in _cta_html,
@@ -963,17 +963,27 @@ check("a long title is trimmed from the front, keeping its name",
       _aw._book_label("The Busy Professional's Clean Eating & Meal Prep Playbook")
       == "Clean Eating & Meal Prep Playbook",
       "cutting the tail would leave a title that names no book")
-check("the ask still leads and the book sits under it",
-      _cta_html.index("Comment") < _cta_html.index("story-cta-book"),
-      "a Reel that leads with the product is an ad")
+# The Reel sells the book now, so the closing frame names it and invites a
+# purchase. It used to lead with "Comment PLAYBOOK for the Guide", which asks
+# for a DM rather than a sale and contradicts the spoken close.
+check("the closing frame names the book, then says where to buy it",
+      _cta_html.index("cta-book-name") < _cta_html.index("cta-action")
+      and "bookstore" in _cta_html,
+      "the purchase frame is the one thing the Reel is built to deliver")
 check("no book, no empty line",
-      "story-cta-book" not in _aw._cta_footer_html("PLAYBOOK", "https://x.y"))
+      "cta-book-name" not in _aw._cta_footer_html("PLAYBOOK", "https://x.y"))
 check("the closing line is spoken, not just shown",
-      'Comment "PLAYBOOK" for the guide.' in _story._loop_closing_vo(
+      "PLAYBOOK" in _story._loop_closing_vo(
           "Keep a savory condiment prepped for busy weekdays",
           topic="nutrition", product=None, keyword="PLAYBOOK",
           rng=_random.Random(1)),
-      "the comment-to-DM funnel is the only thing that turns a view into a reader")
+      "a viewer with their eyes half elsewhere gets no prompt at all")
+check("a question in the hook is answered, not met with a stray keyword",
+      "the answer" in _story._loop_closing_vo(
+          "Keep a condiment prepped", topic="nutrition", product=None,
+          keyword="PLAYBOOK", rng=_random.Random(1),
+          hook="Why does this keep happening?"),
+      "being asked something and handed an unrelated word is a non-sequitur")
 check("the spoken ask claims nothing about price",
       not any(w in _story._loop_closing_vo(
                   "Keep a savory condiment prepped", topic="nutrition",
@@ -1041,13 +1051,36 @@ _media, _sections = _aw.build_story_scenes(
     visual_seed="t")
 
 check("the closing pill is rendered at all", 'id="cta-pill"' in _sections)
-check("the pill is outside the HyperFrames track sections",
-      _sections.index('id="cta-pill"') > _sections.rindex("</section>"),
-      "sections are HyperFrames' own track schema and it drives their "
-      "visibility; a pill parked inside the closing one is never painted")
+# The pill now rides inside the closing <section>, which is safe only because
+# the composition's own renderAt sets every .scene's opacity frame by frame
+# instead of leaving the sections to HyperFrames. Parking it inside one and
+# letting something else decide when that paints is what kept the ask off
+# screen before. Assert the thing that makes it safe, not the placement.
+check("the composition drives its own scene visibility",
+      ".scene" in _rh._TIMELINE_ENGINE_JS
+      and "style.opacity" in _rh._TIMELINE_ENGINE_JS,
+      "a pill inside a section nobody paints is a pill nobody sees")
+check("the pill is carried by the closing scene, not left after the film",
+      'id="cta-pill"' in _sections
+      and _sections.index('id="cta-pill"') < _sections.rindex("</section>"))
+# The closing ask now rides inside the final <section> and is timed by that
+# section's own data-start, rather than hanging outside with a data-cta-from.
+# The properties worth protecting are the same either way: it must begin
+# inside the film and stay long enough to be read.
+def _closing_ask(sections_html):
+    secs = _re.findall(
+        r'<section[^>]*data-start="([0-9.]+)" data-duration="([0-9.]+)"[^>]*>(.*?)</section>',
+        sections_html, _re.S)
+    assert secs, "no sections emitted"
+    for start, dur, body in secs:
+        if "cta-pill" in body:
+            return float(start), float(dur)
+    return float(secs[-1][0]), float(secs[-1][1])
+
+
 check("the pill knows when the closing scene starts",
-      'data-cta-from="11.00"' in _sections,
-      "renderAt times it from here, since no section does")
+      _closing_ask(_sections)[0] == 11.00,
+      "the ask is timed by the scene it sits in")
 check("the book is named on the closing frame",
       "Clean Eating &amp; Meal Prep Playbook" in _sections)
 check("the hook card still rides inside scene 0",
@@ -1061,7 +1094,7 @@ _3durs = [5.0, 3.8, 3.8]
 _, _s3 = _aw.build_story_scenes(
     "story_cinema", topic="fitness", pal={}, slides=_bs_slides[:2] + _bs_slides[3:],
     durs=_3durs, blog_url="balancebodyblueprint.blogspot.com", visual_seed="t")
-_cta_at = float(_re.search(r'data-cta-from="([0-9.]+)"', _s3).group(1))
+_cta_at, _cta_dur = _closing_ask(_s3)
 
 check("three durations make three scenes, not four",
       _s3.count("<section") == 3,
@@ -1070,7 +1103,7 @@ check("the closing ask starts inside the film",
       _cta_at < sum(_3durs),
       f"pill at {_cta_at}s of a {sum(_3durs)}s Reel")
 check("the ask gets real time on screen, not a last gasp",
-      sum(_3durs) - _cta_at >= 2.5,
+      min(_cta_dur, sum(_3durs) - _cta_at) >= 2.5,
       "a prompt nobody has time to read is a prompt nobody acts on")
 
 
@@ -1197,24 +1230,12 @@ _slides = [
 
 _planted = _plant_clips(["nutrition_pexels_t901.mp4"])
 
-check("clips stay off until CADENCE_SCENE_VIDEO is set",
-      _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8) == [],
-      "a clip that has not buffered renders black, so this is opt-in")
-
-# The regression: with one clip in the pool the no-adjacent-repeat rule has
-# nothing else to offer, and an unguarded loop spins forever.
-_one = _with_video(
-    lambda: _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8))
-check("a pool of one clip fills every cut instead of hanging",
-      len(_one) == 8 and set(_one) == {"nutrition_pexels_t901.mp4"})
-
-_planted += _plant_clips(
-    ["nutrition_pexels_t902.mp4", "nutrition_pexels_t903.mp4"])
-_many = _with_video(
-    lambda: _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8))
-check("a larger pool never plays the same clip twice in a row",
-      len(_many) == 8 and all(a != b for a, b in zip(_many, _many[1:])))
-
+# anim_worlds.scene_broll_clips and the CADENCE_SCENE_VIDEO gate are gone.
+# Motion now comes from video_library, which keeps each clip's licence in its
+# own clips.json, and it is no longer opt-in: a Reel that sells a book may not
+# be a slideshow, so every Reel carries footage. The scene_library video pool
+# below still exists and still has to keep its licence rules, so those checks
+# stay; what went with the consumer are the checks that drove it.
 check("clips and photographs do not leak into each other's pools",
       "nutrition_pexels_t901.mp4" in _sl.video_pool("nutrition")
       and "nutrition_pexels_t901.mp4" not in _sl.topic_pool("nutrition"))
@@ -1224,23 +1245,24 @@ check("a clip with no licence recorded is refused too",
       "fitness_pexels_t904.mp4" not in _sl.video_pool("fitness"))
 
 
-def _comp():
+def _comp(clips=None):
     return _rh.build_composition(
         _slides, _Brand(), "nutrition", archetype="story_cinema",
-        blog_url="https://example.invalid", visual_seed="t-seed")
+        blog_url="https://example.invalid", visual_seed="t-seed",
+        video_clips=clips if clips is not None else [
+            {"file": "nutrition_pexels_t901.mp4", "duration": 4.5}])
 
 
 _html_off = _comp()
-check("with the flag off every cut is still a photograph",
-      "<video" not in _html_off and _html_off.count('<img class="bg-img"') >= 4)
-
-_html_on = _with_video(_comp)
-check("with the flag on the cuts become seekable clips",
-      _html_on.count('data-clip="1"') >= 4 and "<video" in _html_on,
-      "the renderer drives currentTime itself; nothing may autoplay")
-
-check("a clip is served from /m/ rather than inlined as base64",
-      "/m/nutrition_pexels_t90" in _html_on and "data:video" not in _html_on)
+check("a Reel is never a slideshow, with no flag to turn motion on",
+      "<video" in _html_off,
+      "motion is no longer opt-in; a static Reel is ruled out")
+check("with no clips at all it still renders rather than failing",
+      "<img class=\"bg-img\"" in _comp([]))
+check("the renderer drives the clips itself; nothing may autoplay",
+      "autoplay" not in _html_off and "data-media-start" in _html_off)
+check("clips are served as files, never inlined as base64",
+      "data:video" not in _html_off and "assets/clips/" in _html_off)
 
 for _f in _planted:
     try:

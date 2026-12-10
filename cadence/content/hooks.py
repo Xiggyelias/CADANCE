@@ -168,6 +168,8 @@ def build(
             return None
         line = fact
     elif style == "myth":
+        if re.match(r"(?i)^(?:aim\s+to|drink|try|start|keep|add|eat|sleep|walk|avoid|choose|pair)\b", fact):
+            return None
         line = f"Myth check: {fact}"
     elif style == "number":
         # The Reel builder places the exact number of source beats in the
@@ -247,6 +249,13 @@ def first_frame_ok(text: str) -> tuple[bool, str]:
         return False, "opens on throat-clearing"
     if t.rstrip().endswith((",", "and", "or", "but", "-", "—")):
         return False, "depends on the next line"
+    if re.search(
+        r"(?i)\b(?:and\s+(?:depends|varies|helps|supports|requires)|"
+        r"can\s+(?:restore|support|help|improve|reduce|provide|prevent|build)|"
+        r"to\s+(?:support|improve|maintain|prevent|reduce|build|restore|protect))\.?$",
+        t,
+    ):
+        return False, "ends mid-predicate"
     return True, ""
 
 

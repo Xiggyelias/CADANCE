@@ -17,8 +17,12 @@ in practice 20-45 s outperforms anything longer for this kind of content.
 """
 from __future__ import annotations
 
+import functools
+import json
+import math
 import pathlib
 import random
+import re
 import shutil
 import subprocess
 import time
@@ -728,6 +732,70 @@ def gif_to_mp4(
     return str(out)
 
 
+_EBUR128_M_RE = re.compile(r"t:\s*([\d.]+)\s+.*?M:\s*(-?[\d.]+)")
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_music_offset(track_path: str, mtime_ns: int, dur_bucket: int) -> float:
+    """Scan a track's 100ms EBU R128 loudness profile and pick its peak-energy window."""
+    if not ffmpeg_available():
+        return 0.0
+    p = pathlib.Path(track_path)
+    if not p.exists():
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [settings().ffmpeg_bin, "-hide_banner", "-i", str(p), "-af", "ebur128", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return 0.0
+
+    raw_points: list[tuple[float, float]] = []
+    for line in (proc.stderr or "").splitlines():
+        m = _EBUR128_M_RE.search(line)
+        if m:
+            raw_points.append((float(m.group(1)), float(m.group(2))))
+    if not raw_points:
+        return 0.0
+
+    total_secs = int(raw_points[-1][0]) + 1
+    per_sec: list[float] = []
+    for sec in range(total_secs):
+        pts = [val for t, val in raw_points if sec <= t < sec + 1 and val > -120.0]
+        per_sec.append((sum(pts) / len(pts)) if pts else -60.0)
+
+    win = max(5, int(dur_bucket))
+    if len(per_sec) <= win:
+        # Track is shorter than video; skip any quiet intro tail before the beat enters
+        for sec, lufs in enumerate(per_sec):
+            if lufs > -36.0 and sec <= max(0, len(per_sec) - 5):
+                return float(sec)
+        return 0.0
+
+    last_start = len(per_sec) - win
+    best_idx = 0
+    best_avg = -999.0
+    for i in range(last_start + 1):
+        avg = sum(per_sec[i : i + win]) / win
+        if avg > best_avg:
+            best_avg = avg
+            best_idx = i
+    return float(best_idx)
+
+
+def best_music_offset(audio_path: str, duration_s: float = 25.0) -> float:
+    """Return the offset (in seconds) of the highest-energy window matching *duration_s*."""
+    p = pathlib.Path(str(audio_path or ""))
+    if not p.exists():
+        return 0.0
+    try:
+        mtime_ns = int(p.stat().st_mtime_ns)
+    except OSError:
+        mtime_ns = 0
+    return _cached_music_offset(str(p.resolve()), mtime_ns, max(5, int(math.ceil(duration_s))))
+
+
 def mux_audio(video_path: str, audio_path: str, *, volume: float = 0.55) -> str:
     """Mux a stereo ambient or licensed local audio track into an existing MP4."""
     vid = pathlib.Path(video_path)
@@ -735,6 +803,7 @@ def mux_audio(video_path: str, audio_path: str, *, volume: float = 0.55) -> str:
     if not vid.exists() or not aud.exists() or not ffmpeg_available():
         return video_path
     dur = probe(str(vid)).get("duration_s", 0.0) or 12.0
+    offset_s = best_music_offset(str(aud), dur)
     tmp = vid.with_suffix(".mux.mp4")
     threads = max(1, settings().ffmpeg_threads)
     fade_out_at = max(0.0, dur - 1.0)
@@ -746,10 +815,11 @@ def mux_audio(video_path: str, audio_path: str, *, volume: float = 0.55) -> str:
         f"afade=t=out:st={fade_out_at:.3f}:d=1.0,"
         "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[aout]"
     )
+    in_args = ["-stream_loop", "-1", *(["-ss", f"{offset_s:.2f}"] if offset_s >= 0.5 else []), "-i", str(aud)]
     cmd = [
         settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(vid),
-        "-stream_loop", "-1", "-i", str(aud),
+        *in_args,
         "-filter_complex", afilter,
         "-map", "0:v", "-map", "[aout]",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
@@ -837,6 +907,7 @@ def mix_voiceover_and_music(
 
     dur = probe(str(vid)).get("duration_s", 0.0) or probe(str(vo)).get("duration_s", 0.0) or 14.0
     has_bgm = bool(music_path and pathlib.Path(music_path).exists())
+    bgm_offset = best_music_offset(str(music_path), dur) if has_bgm else 0.0
     sfx_p: pathlib.Path | None = None
     if cut_times:
         sfx_p = _build_cut_sfx_wav(vid.with_suffix(".sfx.wav"), dur, list(cut_times))
@@ -844,14 +915,14 @@ def mix_voiceover_and_music(
     tmp = vid.with_suffix(".vomix.mp4")
     threads = max(1, settings().ffmpeg_threads)
     fade_out_at = max(0.0, dur - 0.85)
-    bgm_vol = max(0.14, min(0.45, float(music_volume)))
+    bgm_vol = max(0.18, min(0.45, float(music_volume)))
 
     cmd = [settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-i", str(vid), "-i", str(vo)]
     idx_bgm = None
     idx_sfx = None
     next_idx = 2
     if has_bgm:
-        cmd += ["-stream_loop", "-1", "-i", str(music_path)]
+        cmd += ["-stream_loop", "-1", *(["-ss", f"{bgm_offset:.2f}"] if bgm_offset >= 0.5 else []), "-i", str(music_path)]
         idx_bgm = next_idx
         next_idx += 1
     if sfx_p and sfx_p.exists():
@@ -859,10 +930,16 @@ def mix_voiceover_and_music(
         idx_sfx = next_idx
         next_idx += 1
 
+    # Broadcast voice-clarity shaping + vocal pocket carve on BGM so upbeat
+    # hip-hop/afrobeat grooves smoothly while narration stays warm and intelligible.
     vo_chain = (
         f"[1:a]aresample=44100,"
-        f"highpass=f=85,lowpass=f=11000,"
-        f"acompressor=threshold=-16dB:ratio=2.8:attack=15:release=220:makeup=2,"
+        f"highpass=f=82,lowpass=f=12500,"
+        f"equalizer=f=165:t=q:w=1.1:g=1.4,"
+        f"equalizer=f=240:t=q:w=1.2:g=-1.6,"
+        f"equalizer=f=3000:t=q:w=1.2:g=2.2,"
+        f"equalizer=f=7500:t=q:w=0.9:g=1.5,"
+        f"acompressor=threshold=-17dB:ratio=2.4:attack=12:release=180:makeup=2.2,"
         f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
         f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
     )
@@ -872,12 +949,15 @@ def mix_voiceover_and_music(
         parts.append(f"{vo_chain},asplit=2[vo_mix][vo_sc]")
         parts.append(
             f"[{idx_bgm}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+            f"highpass=f=45,"
+            f"equalizer=f=95:t=q:w=0.9:g=1.5,"
+            f"equalizer=f=1200:t=q:w=1.0:g=-2.5,"
             f"loudnorm=I=-15.0:TP=-1.5:LRA=9,"
             f"volume={bgm_vol:.3f},afade=t=in:st=0:d=0.25,"
             f"afade=t=out:st={fade_out_at:.3f}:d=0.80,"
             f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bgm]"
         )
-        parts.append("[bgm][vo_sc]sidechaincompress=threshold=0.02:ratio=3.0:attack=35:release=280[bgm_ducked]")
+        parts.append("[bgm][vo_sc]sidechaincompress=threshold=0.025:ratio=2.4:attack=30:release=320[bgm_ducked]")
         mix_inputs.append("[bgm_ducked]")
     else:
         parts.append(f"{vo_chain}[vo_mix]")

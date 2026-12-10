@@ -118,9 +118,9 @@ def _draw_words(img: Image.Image, draw: ImageDraw.ImageDraw,
 
 
 def _group_word_cues(
-    word_events: list[dict[str, Any]], max_words: int = 4
+    word_events: list[dict[str, Any]], max_words: int = 2
 ) -> list[dict[str, Any]]:
-    """Group WordBoundary events into punchy phrases, splitting cleanly at speech pauses."""
+    """Group WordBoundary events into punchy 1-2 word bursts, splitting at pauses."""
     cleaned = [w for w in (word_events or []) if str(w.get("text") or "").strip()]
     groups: list[dict[str, Any]] = []
     cur: list[dict[str, Any]] = []
@@ -137,7 +137,8 @@ def _group_word_cues(
                 cur = []
         cur.append(w)
         tx = str(w.get("text") or "").strip()
-        if len(cur) >= max_words or tx.endswith((".", "!", "?", ",")):
+        cur_txt = " ".join(str(x.get("text") or "").strip() for x in cur)
+        if len(cur) >= max_words or len(cur_txt) >= 13 or tx.endswith((".", "!", "?", ",")):
             groups.append({
                 "start": float(cur[0].get("start", 0.0)),
                 "end": float(cur[-1].get("end", 0.0)),
@@ -153,6 +154,38 @@ def _group_word_cues(
     return groups
 
 
+def _fallback_cues_from_slides(
+    slides: list[dict[str, Any]],
+    durations: list[float],
+) -> list[dict[str, Any]]:
+    """Synthesize evenly timed 1-2 word bursts when no TTS WordBoundary events exist."""
+    cues: list[dict[str, Any]] = []
+    cursor = 0.0
+    for s, dur in zip(slides, durations):
+        kw = str(s.get("keyword") or "").strip().upper()
+        raw = f"Comment {kw} for the guide." if str(s.get("type") or "").lower() == "cta" and kw else str(s.get("text") or "").strip()
+        tokens = [t for t in raw.split() if t]
+        if not tokens:
+            cursor += dur
+            continue
+        chunks: list[list[str]] = []
+        cur: list[str] = []
+        for tok in tokens:
+            if cur and (len(cur) >= 2 or len(" ".join(cur)) + 1 + len(tok) > 13):
+                chunks.append(cur)
+                cur = []
+            cur.append(tok)
+        if cur:
+            chunks.append(cur)
+        step = max(0.28, dur / max(1, len(chunks)))
+        for idx, ch in enumerate(chunks):
+            st = round(cursor + idx * step, 3)
+            en = round(cursor + (idx + 1) * step, 3)
+            cues.append({"start": st, "end": en, "words": [{"text": w, "start": st, "end": en} for w in ch]})
+        cursor += dur
+    return cues
+
+
 def _draw_live_caption(
     img: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -160,39 +193,34 @@ def _draw_live_caption(
     cues: list[dict[str, Any]],
     pal: Palette,
 ) -> None:
-    """Draw active spoken phrase near lower-third safe zone with active word highlight."""
+    """Draw centered bold white 1-2 word burst with crisp shadow (no dark slab box)."""
     active = None
     for c in cues:
-        if c["start"] - 0.06 <= t_global <= c["end"] + 0.14:
+        if c["start"] - 0.05 <= t_global <= c["end"] + 0.14:
             active = c
             break
     if not active:
         return
 
     words = active["words"]
-    font = load_font(38, "semibold")
+    font = load_font(74, "bold")
     sp = text_size(draw, " ", font)[0]
     widths = [text_size(draw, str(w["text"]).strip(), font)[0] for w in words]
     line_w = sum(widths) + sp * max(0, len(words) - 1)
-    pad_x, pad_y = 26, 14
     w, h = img.size
-    box_w = min(w - MARGIN, line_w + pad_x * 2)
-    box_h = 68
-    bx = (w - box_w) // 2
-    by = h - 355
-    draw.rounded_rectangle(
-        (bx, by, bx + box_w, by + box_h),
-        radius=18,
-        fill=(8, 11, 15),
-        outline=_mix(pal.accent, (255, 255, 255), 0.15),
-        width=2,
-    )
-    cx = bx + max(pad_x, (box_w - line_w) // 2)
-    ty = by + 13
+    if line_w > w - 120:
+        font = load_font(58, "bold")
+        sp = text_size(draw, " ", font)[0]
+        widths = [text_size(draw, str(w["text"]).strip(), font)[0] for w in words]
+        line_w = sum(widths) + sp * max(0, len(words) - 1)
+    cx = (w - line_w) // 2
+    ty = (h // 2) + 90
     for w_item, ww in zip(words, widths):
         tx = str(w_item["text"]).strip()
         is_now = float(w_item.get("start", 0.0)) - 0.04 <= t_global <= float(w_item.get("end", 0.0)) + 0.06
-        col = pal.accent if is_now else (244, 246, 248)
+        col = (255, 216, 107) if is_now else (255, 255, 255)
+        for ox, oy in ((0, 4), (-2, 2), (2, 2), (0, -1)):
+            draw.text((cx + ox, ty + oy), tx, font=font, fill=(0, 0, 0))
         draw.text((cx, ty), tx, font=font, fill=col)
         cx += ww + sp
 
@@ -216,7 +244,7 @@ class Slide:
             "soft" if self.kind in ("cover", "cta") else "flat")
         photo_bg = scene_backdrop_image(
             topic, size, index=index_in_deck, total_slides=total_slides,
-            scrim=(10, 13, 18), scrim_alpha=0.58,
+            scrim=(10, 12, 16), scrim_alpha=0.24,
             visual_seed=visual_seed,
         )
         if photo_bg is not None:
@@ -415,7 +443,8 @@ class Slide:
                 (MARGIN, bar_y, MARGIN + max(6, int(total_w * done)), bar_y + 6),
                 radius=3, fill=pal.accent)
 
-        if self._cues:
+        hook_hold = min(1.4, max(0.75, self.duration * 0.42))
+        if self._cues and not (self.deck_index == 0 and t < hook_hold):
             _draw_live_caption(img, draw, self.t_start + t, self._cues, pal)
 
         footer(
@@ -441,7 +470,7 @@ def render_frames(slides: list[dict[str, Any]], brand: Brand, topic: str,
     out = pathlib.Path(out_dir or tempfile.mkdtemp(prefix="cadence-kin-"))
     out.mkdir(parents=True, exist_ok=True)
 
-    cues = _group_word_cues(word_events or [])
+    cues = _group_word_cues(word_events) if word_events else _fallback_cues_from_slides(slides, durations)
     total = sum(durations)
     built: list[Slide] = []
     elapsed = 0.0

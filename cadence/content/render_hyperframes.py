@@ -62,16 +62,12 @@ _ARCH_FAMILY: dict[str, str] = {
 
 SLIDE_S = 2.4
 GIF_LOOP_SLIDE_S = 1.9
-# 25s is the ceiling now, not 16.5. The cap only binds on the silent path -
-# with narration the timeline comes off the audio - but 16.5 was squeezing a
-# four-beat story into less time than it takes to tell, which is the other half
-# of why these felt rushed.
-MAX_REEL_S = 25.0
-
-# The longest the opening card will be held for the sake of reading it. Past
-# this a hook is too long to be a hook, and the answer is a shorter line
-# rather than a slower film.
-READ_FLOOR_MAX_S = 5.0
+# Only the no-voiceover fallback path is capped here; with narration the scene
+# lengths come from the spoken audio. A Reddit-style story runs ~90s and may
+# run longer; this ceiling only stops a runaway.
+MAX_REEL_S = 130.0
+# Concurrent <video> elements a headless Chrome render paints reliably.
+MAX_VIDEO_CUTS = 12
 
 
 class HyperFramesUnavailable(RuntimeError):
@@ -226,38 +222,25 @@ def _scene_durations(
     gif_compact: bool = False,
     voice_durs: list[float] | None = None,
 ) -> list[float]:
-    # Body copy is skimmed at roughly 4.2 words a second. The opening card is
-    # not skimmed - it is 84px type that a stranger reads cold, at about 2.6
-    # words a second, while deciding whether to stay. Sizing scene 0 on the
-    # skim rate and then capping it at 3.8s gave a ten-word hook 3.2 seconds
-    # of screen for a 4.4 second read, so the strongest openings - the ones
-    # that run two clauses and turn - were cut off mid-sentence. That is the
-    # "rushed" feeling: not the cutting, the reading.
-    def _read_floor(text: str) -> float:
-        n = max(1, len(str(text or "").split()))
-        return min(READ_FLOOR_MAX_S, 0.6 + n / 2.6)
-
     if not gif_compact and voice_durs and len(voice_durs) == len(slides):
-        # No read floor here, and it must stay that way. The voiceover is
-        # synthesized before this runs - these durations come back off an audio
-        # file that already exists - so the visual timeline is derived from the
-        # voice, not the other way round. Stretching scene 0 to its reading
-        # time would hold the opening card past its own narration and slide
-        # every later scene's visuals behind its words. Nor is a floor needed:
-        # a spoken hook takes about as long to say as an unspoken one takes to
-        # read, so the card is already on screen for the length of the line.
         return [round(max(2.4, float(d)), 2) for d in voice_durs]
 
     durs: list[float] = []
     for i, s in enumerate(slides):
-        words = max(1, len((str(s.get("text", "")) + " " + str(s.get("support", ""))).split()))
+        # Pace on what is spoken, falling back to the on-screen line. These were
+        # the same length when a beat was one tip card; in a story beat the
+        # narration is a paragraph and the on-screen line is a few words, so
+        # pacing on the caption alone produced a 13-second "60-second" Reel.
+        spoken = str(s.get("voiceover") or "").replace("[pause]", " ").strip()
+        copy = (str(s.get("text", "")) + " " + str(s.get("support", ""))).strip()
+        words = max(1, len((spoken or copy).split()))
         if gif_compact:
             d = max(1.8, min(2.3, 1.0 + words * 0.08))
         else:
             base = 2.3 if i == 0 else 2.2
-            d = max(base, min(3.8, 1.7 + words / 4.2))
-            if i == 0:
-                d = max(d, _read_floor(s.get("text", "")))
+            # A story beat runs to 40 words now. The old 3.8s ceiling was built
+            # for one-line tip cards and silently crushes a narrated paragraph.
+            d = max(base, min(14.0, 1.7 + words / 2.6))
         durs.append(round(d, 2))
     cap = 8.8 if gif_compact else MAX_REEL_S
     total = sum(durs)
@@ -370,12 +353,12 @@ def _group_karaoke_phrases(
     if not phrases:
         return []
 
-    # Anchor Frame 0 cleanly and bridge sub-0.65s inter-burst gaps to eliminate flicker
+    # Anchor Frame 0 cleanly and bridge scene-boundary pauses up to 1.45s so captions never drop out mid-story
     phrases[0]["start"] = 0.0
     for idx in range(len(phrases) - 1):
         nxt_s = float(phrases[idx + 1]["start"])
         cur_e = float(phrases[idx]["end"])
-        if nxt_s > cur_e and (nxt_s - cur_e) <= 0.65:
+        if nxt_s > cur_e and (nxt_s - cur_e) <= 1.45:
             phrases[idx]["end"] = round(nxt_s, 3)
         elif phrases[idx]["end"] > nxt_s:
             phrases[idx]["end"] = round(nxt_s, 3)
@@ -449,7 +432,7 @@ def _resolve_editorial_cuts(
     return cuts
 
 
-# ── Unified DgIS-YrAkxf Editorial Multi-Cut Engine ───────────────────────────
+# ── Unified DgIS-YrAkxf Editorial Multi-Cut + Video Engine ───────────────────
 _TIMELINE_ENGINE_JS = r"""
 (function(){
   "use strict";
@@ -463,6 +446,7 @@ _TIMELINE_ENGINE_JS = r"""
   var stage = document.getElementById("stage");
   var family = stage.getAttribute("data-family") || "story_cinema";
   var totalDur = parseFloat(stage.getAttribute("data-duration") || "15") || 15;
+  var mainKw = (stage.getAttribute("data-keyword") || "").trim().toUpperCase();
   var cuts = [0];
   try {
     var rawM = stage.getAttribute("data-cuts");
@@ -470,17 +454,28 @@ _TIMELINE_ENGINE_JS = r"""
   } catch(_) {}
   if (!cuts.length) cuts = [0];
 
+  // Collect every cut layer the composition emitted. This used to stop at a
+  // hardcoded 12, which matched the old eight-cut Reels. A story Reel builds
+  // about twenty, so layers 12 and up were never collected and never driven:
+  // they kept their CSS opacity of 0, activeIdx could not climb past the last
+  // collected layer, and the picture froze there for the rest of the film --
+  // from roughly 45s of an 83-second Reel.
   var bgLayers = [];
-  for (var bi = 0; bi < 12; bi++){
+  for (var bi = 0; ; bi++){
     var el = document.getElementById("bg-cut-" + bi);
-    if (el) bgLayers.push(el);
+    if (!el) break;
+    bgLayers.push(el);
   }
   var scenes = Array.prototype.slice.call(document.querySelectorAll(".scene"));
   var voDock = document.getElementById("vo-karaoke");
   var hookEl = document.getElementById("hook-card");
   var hookUntil = hookEl ? (parseFloat(hookEl.getAttribute("data-hook-until") || "0") || 0) : 0;
+  var cutFxEl = document.getElementById("cut-fx");
   var ctaEl = document.getElementById("cta-pill");
-  var ctaFrom = ctaEl ? (parseFloat(ctaEl.getAttribute("data-cta-from") || "0") || 0) : 0;
+  var ctaStart = 0;
+  if (ctaEl && ctaEl.parentElement) {
+    ctaStart = parseFloat(ctaEl.parentElement.getAttribute("data-start") || "0") || 0;
+  }
 
   var phrases = [];
   var rawPhrases = document.getElementById("vo-phrases-data");
@@ -489,6 +484,20 @@ _TIMELINE_ENGINE_JS = r"""
   }
 
   var phaseOffset = (family === "kinetic_poster" || family === "data_pulse") ? 1 : 0;
+  var HI_WORDS = {
+    STOP:1, NEVER:1, REAL:1, SECRET:1, FIX:1, DROP:1, SHIFT:1, RESET:1,
+    GUIDE:1, COMMENT:1, BOOK:1, HABIT:1, SLEEP:1, ENERGY:1, SKIN:1,
+    PROTEIN:1, WATER:1, MORNING:1, TRUTH:1, MYTH:1, PROOF:1
+  };
+  var lastPhraseKey = "";
+
+  function isAccentWord(tok){
+    var clean = String(tok || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (!clean) return false;
+    if (/^\d+/.test(clean)) return true;
+    if (mainKw && clean === mainKw) return true;
+    return !!HI_WORDS[clean];
+  }
 
   function renderEditorialCuts(gt){
     var n = bgLayers.length;
@@ -498,15 +507,16 @@ _TIMELINE_ENGINE_JS = r"""
       if (gt >= cuts[i] - 0.01) activeIdx = i;
     }
 
-    var XFADE = 0.07;
+    var XFADE = 0.08;
     for (var k = 0; k < n; k++){
       var layer = bgLayers[k];
+      var isVideo = layer.tagName === "VIDEO";
       var kStart = cuts[k] !== undefined ? cuts[k] : (k * (totalDur / n));
       var kEnd = (k + 1 < cuts.length) ? cuts[k + 1] : totalDur;
       var inWin = (gt >= kStart - 0.02) && (gt <= kEnd + XFADE);
       if (!inWin && k !== activeIdx) {
         layer.style.opacity = "0";
-        layer.style.zIndex = "1";
+        layer.style.zIndex = "2";
         continue;
       }
 
@@ -520,26 +530,52 @@ _TIMELINE_ENGINE_JS = r"""
 
       var p = seg(gt, kStart, Math.max(kStart + 0.4, kEnd));
       var mode = (k + phaseOffset) % 4;
-      var scale = (mode % 2 === 0) ? (1.02 + 0.07 * p) : (1.09 - 0.06 * p);
-      var tx = (mode === 0) ? (-10 * p) : (mode === 1) ? (10 * p) : (mode === 2) ? (8 - 14 * p) : (-8 + 14 * p);
-      var ty = (mode % 2 === 0) ? (-8 * p) : (6 - 12 * p);
-
-      // A clip layer is seeked, never played: the renderer drives time itself,
-      // so a video running on its own clock desynchronises from the cut.
-      var vid = layer.querySelector("video[data-clip]");
-      if (vid) {
-        var want = Math.max(0, gt - kStart);
-        var vdur = Number(vid.duration);
-        if (isFinite(vdur) && vdur > 0.1) want = want % vdur;
-        if (Math.abs((Number(vid.currentTime) || 0) - want) > 0.03) {
-          try { vid.currentTime = want; } catch (e) {}
-        }
-        if (!vid.paused) { try { vid.pause(); } catch (e) {} }
-      }
+      var scale = isVideo
+        ? (mode % 2 === 0 ? (1.01 + 0.04 * p) : (1.05 - 0.03 * p))
+        : (mode % 2 === 0 ? (1.02 + 0.07 * p) : (1.09 - 0.06 * p));
+      var tx = isVideo
+        ? ((mode % 2 === 0 ? -5 : 5) * p)
+        : ((mode === 0) ? (-10 * p) : (mode === 1) ? (10 * p) : (mode === 2) ? (8 - 14 * p) : (-8 + 14 * p));
+      var ty = isVideo
+        ? ((mode % 2 === 0 ? -4 : 4) * p)
+        : ((mode % 2 === 0) ? (-8 * p) : (6 - 12 * p));
 
       layer.style.opacity = clamp01(alpha).toFixed(4);
-      layer.style.zIndex = String(10 + k + (k === activeIdx ? 10 : 0));
+      // Only the active cut and its crossfade neighbours are ever on screen
+      // together, so stack them relative to the active one inside a tight band.
+      // This used to be the absolute cut index (10 + k + 10), which stayed
+      // under .scene's z-index of 30 only while a Reel had eight cuts. At
+      // twenty it reached 39, so the background painted over the scene layer --
+      // and the CTA pill with the book and cover lives in that layer. The last
+      // cut never fades out by design, so it covered the purchase frame for
+      // the whole close of the Reel.
+      var rel = k - activeIdx;
+      if (rel < -2) rel = -2; else if (rel > 2) rel = 2;
+      layer.style.zIndex = String(12 + rel + (k === activeIdx ? 5 : 0));
       layer.style.transform = "translate3d(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px,0) scale(" + scale.toFixed(4) + ")";
+    }
+
+    if (cutFxEl) {
+      var fxOp = 0;
+      var fxBg = "transparent";
+      for (var m = 1; m < cuts.length; m++){
+        var cT = cuts[m];
+        var dt = gt - cT;
+        if (dt >= 0 && dt <= 0.16) {
+          var env = dt < 0.04 ? (dt / 0.04) : (1 - (dt - 0.04) / 0.12);
+          if (m % 2 === 1) {
+            var sweep = Math.round(dt * 600);
+            fxOp = 0.24 * clamp01(env);
+            fxBg = "linear-gradient(108deg, rgba(255,244,214,0) " + Math.max(0, sweep - 24) + "%, rgba(255,244,214,0.65) " + sweep + "%, rgba(255,244,214,0) " + Math.min(100, sweep + 24) + "%)";
+          } else {
+            fxOp = 0.22 * clamp01(env);
+            fxBg = "rgba(10,12,16,1)";
+          }
+          break;
+        }
+      }
+      cutFxEl.style.opacity = clamp01(fxOp).toFixed(3);
+      cutFxEl.style.background = fxBg;
     }
   }
 
@@ -576,12 +612,32 @@ _TIMELINE_ENGINE_JS = r"""
       if (wd) parts.push(wd);
     }
     var txt = parts.join(" ");
-    var maxLenWord = parts.reduce(function(m, w){ return Math.max(m, w.length); }, 0);
-    if (txt.length > 13 || maxLenWord >= 10) voDock.classList.add("vo-compact");
-    else voDock.classList.remove("vo-compact");
+    var key = active.start + ":" + txt;
+    if (key !== lastPhraseKey) {
+      lastPhraseKey = key;
+      var maxLenWord = parts.reduce(function(m, w){ return Math.max(m, w.length); }, 0);
+      if (txt.length > 13 || maxLenWord >= 10) voDock.classList.add("vo-compact");
+      else voDock.classList.remove("vo-compact");
 
+      voDock.textContent = "";
+      for (var pIdx = 0; pIdx < parts.length; pIdx++){
+        if (pIdx > 0) voDock.appendChild(document.createTextNode(" "));
+        var tok = parts[pIdx];
+        if (isAccentWord(tok)) {
+          var sp = document.createElement("span");
+          sp.className = "kw-hi";
+          sp.textContent = tok;
+          voDock.appendChild(sp);
+        } else {
+          voDock.appendChild(document.createTextNode(tok));
+        }
+      }
+    }
+
+    var popT = seg(gt, active.start, active.start + 0.08);
+    var popScale = 1.07 - 0.07 * easeOutCubic(popT);
     voDock.style.opacity = "1";
-    voDock.textContent = txt;
+    voDock.style.transform = "translateY(-50%) scale(" + popScale.toFixed(4) + ")";
   }
 
   function renderAt(t){
@@ -597,18 +653,21 @@ _TIMELINE_ENGINE_JS = r"""
       sc.style.opacity = active ? "1" : "0";
     }
     if (hookEl) {
-      var fade = 0.3;
+      var fade = 0.28;
       var hv = (gt <= hookUntil - fade) ? 1
              : (gt >= hookUntil) ? 0
              : 1 - (gt - (hookUntil - fade)) / fade;
+      var hIn = easeOutCubic(seg(gt, 0, 0.24));
+      var hScale = 1.035 - 0.035 * hIn;
+      var hLift = (gt > hookUntil - fade) ? (-14 * seg(gt, hookUntil - fade, hookUntil)) : 0;
       hookEl.style.opacity = clamp01(hv).toFixed(3);
+      hookEl.style.transform = "translate3d(0, calc(-50% + " + hLift.toFixed(1) + "px), 0) scale(" + hScale.toFixed(4) + ")";
     }
     if (ctaEl) {
-      // The call to action lives outside the <section> tracks, so it is this
-      // function's job to time it. Fades in over the closing scene and stays.
-      var cfade = 0.35;
-      var cv = (gt <= ctaFrom) ? 0 : (gt - ctaFrom) / cfade;
-      ctaEl.style.opacity = clamp01(cv).toFixed(3);
+      var cProg = easeOutCubic(seg(gt, ctaStart, ctaStart + 0.34));
+      var cY = 26 * (1 - cProg);
+      ctaEl.style.opacity = clamp01(cProg).toFixed(3);
+      ctaEl.style.transform = "translate3d(0, " + cY.toFixed(1) + "px, 0)";
     }
     renderCaptions(gt);
   }
@@ -626,6 +685,88 @@ _TIMELINE_ENGINE_JS = r"""
 """
 
 
+_TOPIC_GRADES: dict[str, tuple[str, str]] = {
+    "nutrition":   ("brightness(1.02) contrast(1.04) saturate(1.12)", "brightness(1.01) contrast(1.04) saturate(1.10)"),
+    "skincare":    ("brightness(1.03) contrast(1.03) saturate(1.10)", "brightness(1.02) contrast(1.03) saturate(1.08)"),
+    "wellbeing":   ("brightness(1.01) contrast(1.04) saturate(1.08) sepia(0.03)", "brightness(1.00) contrast(1.04) saturate(1.07) sepia(0.03)"),
+    "fitness":     ("brightness(0.99) contrast(1.10) saturate(1.09)", "brightness(0.98) contrast(1.09) saturate(1.08)"),
+    "energy":      ("brightness(1.00) contrast(1.09) saturate(1.10)", "brightness(0.99) contrast(1.08) saturate(1.09)"),
+    "weight_loss": ("brightness(1.01) contrast(1.05) saturate(1.09) sepia(0.03)", "brightness(1.00) contrast(1.05) saturate(1.08)"),
+    "general":     ("brightness(1.00) contrast(1.05) saturate(1.08)", "brightness(0.99) contrast(1.05) saturate(1.07)"),
+}
+
+
+def inspect_rendered_frames(video_path: str) -> dict[str, Any]:
+    """Quick OpenMontage-style visual QA check for blank/black/flat rendered frames."""
+    p = pathlib.Path(str(video_path or ""))
+    if not p.exists() or p.stat().st_size < 4096:
+        return {"ok": False, "issues": ["missing_or_empty_output"]}
+    ff_bin = shutil.which(settings().ffmpeg_bin) or settings().ffmpeg_bin
+    if not ff_bin or (not shutil.which(ff_bin) and not pathlib.Path(ff_bin).exists()):
+        return {"ok": True, "issues": []}
+
+    issues: list[str] = []
+    metrics: dict[str, float] = {}
+    for label, ts in (("start", "0.25"), ("mid", "3.0")):
+        tmp_jpg = p.with_suffix(f".qa_{label}.jpg")
+        try:
+            proc = subprocess.run(
+                [ff_bin, "-hide_banner", "-loglevel", "error", "-y", "-ss", ts, "-i", str(p), "-frames:v", "1", str(tmp_jpg)],
+                capture_output=True, text=True, timeout=12,
+            )
+            if proc.returncode == 0 and tmp_jpg.exists():
+                from PIL import Image, ImageStat
+                with Image.open(tmp_jpg) as im:
+                    st = ImageStat.Stat(im.convert("L"))
+                    mean_l = round(float(st.mean[0]), 1)
+                    std_l = round(float(st.stddev[0]), 1)
+                    metrics[f"{label}_luma"] = mean_l
+                    metrics[f"{label}_std"] = std_l
+                    if label == "start" and mean_l < 22.0:
+                        issues.append(f"dark_opening_frame({mean_l})")
+                    if std_l < 5.0:
+                        issues.append(f"flat_or_solid_{label}_frame({std_l})")
+        except Exception:
+            pass
+        finally:
+            tmp_jpg.unlink(missing_ok=True)
+    return {"ok": len(issues) == 0, "issues": issues, **metrics}
+
+
+def _refresh_cta_product(slides: list[dict[str, Any]], brand: Brand) -> list[dict[str, Any]]:
+    """Re-resolve the closing slide's product against the live catalog.
+
+    A slide stores a *snapshot* of the product taken when the story was
+    written, so a post queued before the catalog learned the storefront's
+    cover art carries no `cover_path` and renders a text-only CTA however
+    well the compositing works. Match on the product URL, which is stable,
+    and fill in what the catalog now knows without overwriting the copy the
+    story was written around.
+    """
+    if not slides or not getattr(brand, "products", None):
+        return slides
+    cta = slides[-1]
+    if not isinstance(cta, dict) or cta.get("type") != "cta":
+        return slides
+    prod = cta.get("product")
+    if not isinstance(prod, dict) or not prod.get("url"):
+        return slides
+    live = next(
+        (p for p in brand.products
+         if str(p.get("url") or "") == str(prod.get("url") or "")),
+        None,
+    )
+    if not live:
+        return slides
+    merged = {**prod}
+    for key in ("cover_path", "image", "price"):
+        if live.get(key) and not merged.get(key):
+            merged[key] = live[key]
+    if merged == prod:
+        return slides
+    return [*slides[:-1], {**cta, "product": merged}]
+
+
 def build_composition(
     slides: list[dict[str, Any]],
     brand: Brand,
@@ -638,18 +779,27 @@ def build_composition(
     blog_url: str = "",
     voiceover_plan: Any | None = None,
     visual_seed: str = "",
+    video_clips: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build unified DgIS-YrAkxf style full-bleed multi-cut HyperFrames composition."""
+    """Build unified DgIS-YrAkxf style full-bleed multi-cut Coverr+Photo HyperFrames composition."""
+    slides = _refresh_cta_product(slides, brand)
     seed_key = visual_seed or f"{topic}:{slides[0].get('text', '') if slides else ''}"
+    topic_key = str(topic or "general").strip().lower()
+    grade_vid, grade_img = _TOPIC_GRADES.get(topic_key, _TOPIC_GRADES["general"])
     pal = pick_visual_palette(topic, seed_key=seed_key)
     arch = archetype if archetype in CREATIVE_ARCHETYPES else choose_archetype(
         slides, hook_style=hook_style, topic=topic, prefer_gif_loop=gif_compact,
     )
     family = _ARCH_FAMILY.get(arch, "story_cinema")
 
-    trimmed = list(slides[:3]) + ([slides[-1]] if len(slides) > 3 and slides[-1].get("type") == "cta" else [])
+    # Keep every beat. This used to take the first three slides plus the CTA,
+    # which silently dropped the two beats that introduce the book and say what
+    # it gives you -- the whole point of a sales story.
+    trimmed = [s for s in slides if s.get("type") != "cta"]
+    cta_slides = [s for s in slides if s.get("type") == "cta"]
+    trimmed = trimmed + cta_slides[-1:] if cta_slides else trimmed
     if not trimmed:
-        trimmed = slides
+        trimmed = list(slides)
 
     vo_durs: list[float] | None = None
     vo_words: list[dict[str, Any]] = []
@@ -667,14 +817,28 @@ def build_composition(
     total_s = round(max(4.0, sum(durs)), 2)
 
     phrases = _group_karaoke_phrases(vo_words) if vo_words else _fallback_phrases_from_slides(trimmed, durs)
-    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=8, phrases=phrases)
+    # One cut roughly every 4.2s, so a 60s story is not eight long holds.
+    media_cut_n = max(8, min(18, int(round(total_s / 4.2))))
+    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=media_cut_n, phrases=phrases)
     cuts_attr = _html.escape(json.dumps(media_cuts), quote=True)
-    phrases_json = _html.escape(json.dumps(phrases), quote=False)
+    # NOT html-escaped: an entity inside <script type="application/json"> is
+    # never decoded by the browser, so escaping "&" here put a literal
+    # "&amp; Meal Prep" on screen. Only "<" needs neutralising, to keep the
+    # payload from closing the script element early.
+    phrases_json = json.dumps(phrases).replace("<", "\\u003c")
+
+    cta_kw = ""
+    for s in reversed(trimmed):
+        if str(s.get("keyword") or "").strip():
+            cta_kw = str(s["keyword"]).strip().upper()
+            break
 
     media_html, sections_html = build_story_scenes(
         family, topic=topic, pal=pal, slides=trimmed, durs=durs,
         blog_url=blog_url or getattr(brand, "blog_url", ""),
         visual_seed=visual_seed,
+        video_clips=video_clips,
+        cut_times=media_cuts,
     )
 
     comp_id = f"cadence-{arch}"
@@ -694,21 +858,31 @@ def build_composition(
   }}
   #stage {{ position: relative; width: 1080px; height: 1920px; overflow: hidden; background: #0D0F12; }}
 
+  .bg-wrap-base {{ position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }}
   .bg-wrap {{
     position: absolute; inset: 0; opacity: 0; pointer-events: none; overflow: hidden;
+    will-change: transform, opacity;
+  }}
+  video.bg-video {{
+    position: absolute; left: 0; top: 0; width: 1080px; height: 1920px;
+    object-fit: cover; display: block; opacity: 0; z-index: 2; pointer-events: none;
+    filter: {grade_vid};
     will-change: transform, opacity;
   }}
   #bg-cut-0 {{ opacity: 1; z-index: 10; }}
   .bg-img {{
     width: 100%; height: 100%; object-fit: cover; display: block;
-    filter: brightness(0.97) contrast(1.04) saturate(1.06);
+    filter: {grade_img};
   }}
   .editorial-scrim {{
-    position: absolute; inset: 0; pointer-events: none;
-    background: radial-gradient(ellipse 78% 28% at 50% 50%, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 60%, rgba(0,0,0,0.00) 100%);
+    position: absolute; inset: 0; z-index: 22; pointer-events: none;
+    background: radial-gradient(ellipse 80% 30% at 50% 50%, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 60%, rgba(0,0,0,0.00) 100%);
+  }}
+  #cut-fx {{
+    position: absolute; inset: 0; z-index: 25; opacity: 0; pointer-events: none;
   }}
 
-  .scene {{ position: absolute; inset: 0; opacity: 0; z-index: 20; pointer-events: none; }}
+  .scene {{ position: absolute; inset: 0; opacity: 0; z-index: 30; pointer-events: none; }}
 
   /* Centered 1-3 Word Bold White Kinetic Captions (DgIS-YrAkxf Style Pattern) */
   #vo-karaoke {{
@@ -724,6 +898,10 @@ def build_composition(
     word-wrap: break-word;
   }}
   #vo-karaoke.vo-compact {{ font-size: 68px; line-height: 1.08; }}
+  #vo-karaoke .kw-hi {{
+    color: #FFD86B;
+    text-shadow: 0 4px 24px rgba(0,0,0,0.85), 0 0 28px rgba(255,216,107,0.35);
+  }}
 
   /* The opening hook. It owns frame 0 on its own: renderCaptions holds the
      karaoke dark until data-hook-until, so the hook and the word bursts never
@@ -740,49 +918,59 @@ def build_composition(
     text-shadow: 0 4px 22px rgba(0,0,0,0.78), 0 1px 5px rgba(0,0,0,0.94), 0 0 42px rgba(0,0,0,0.44);
     word-wrap: break-word;
   }}
-  /* A clip has to fill the frame exactly as the still it replaces does. */
-  .bg-clip {{ object-fit: cover; width: 100%; height: 100%; display: block; }}
-
   .story-hook.hook-md {{ font-size: 72px; letter-spacing: -0.03em; }}
   .story-hook.hook-sm {{ font-size: 60px; letter-spacing: -0.025em; line-height: 1.08; }}
   .story-hook.hook-xs {{ font-size: 52px; letter-spacing: -0.02em; line-height: 1.12; }}
   .story-hook .hook-line {{ display: block; }}
-  .story-hook .hook-line + .hook-line {{ opacity: 0.93; }}
+  .story-hook .hook-line + .hook-line {{ opacity: 0.96; }}
+  .story-hook .hook-accent {{
+    font-family: "Playfair Display", Georgia, serif;
+    font-style: italic;
+    color: #FFD86B;
+    font-weight: 700;
+  }}
 
-  /* The closing call to action. The rewrite kept _cta_footer_html and the
-     keyword that feeds it but dropped both the call site and this style, so
-     Reels went out with no prompt to comment — which is what the whole
-     comment-to-DM funnel waits on. Bottom-anchored, clear of the centred
-     captions, and readable over bright photography without a slab. */
+  /* Closing CTA + Book Funnel Pill */
   .story-cta-pill {{
-    /* Hidden until renderAt fades it in at the closing scene - it is no longer
-       inside a <section>, so nothing else controls when it appears. */
-    opacity: 0;
-    position: absolute; left: 90px; right: 90px; bottom: 210px;
+    position: absolute; left: 82px; right: 82px; bottom: 205px;
     z-index: 70; pointer-events: none; text-align: center;
     font-family: "Inter", "Segoe UI", Arial, sans-serif;
-    font-size: 44px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.25;
+    font-size: 40px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.28;
     color: #FFFFFF;
-    padding: 22px 34px; border-radius: 999px;
-    background: rgba(12,10,8,0.58);
-    border: 1px solid rgba(255,255,255,0.22);
-    backdrop-filter: blur(7px);
+    padding: 22px 34px; border-radius: 36px;
+    background: rgba(12,10,8,0.66);
+    border: 1px solid rgba(255,216,107,0.34);
+    backdrop-filter: blur(8px);
     text-shadow: 0 2px 10px rgba(0,0,0,0.65);
   }}
-  .story-cta-pill strong {{ font-weight: 800; }}
-  /* The book the keyword leads to. Two thirds the size of the ask above it
-     and a little way off white, so it reads as a label on the offer rather
-     than a second call to action competing with the first. */
-  .story-cta-book {{
-    margin-top: 6px;
-    font-size: 29px; font-weight: 600; letter-spacing: 0.01em;
-    color: rgba(255,255,255,0.80);
+  .story-cta-pill strong {{ font-weight: 800; color: #FFD86B; }}
+  .story-cta-pill .cta-book-name {{
+    display: block; font-size: 30px; font-weight: 600; color: rgba(255,255,255,0.88);
+    margin-top: 4px;
+  }}
+  /* Real book cover on the closing frame: it rises and settles beside the
+     keyword line, so the Reel presents the book instead of only naming it. */
+  .story-cta-pill.has-cover {{
+    display: flex; align-items: center; gap: 26px; text-align: left;
+  }}
+  .story-cta-pill.has-cover .cta-copy {{ flex: 1; }}
+  .story-cta-pill.has-cover .cta-book-name {{ margin-top: 0; margin-bottom: 6px; }}
+  .story-cta-pill .cta-book-cover {{
+    width: 190px; height: 190px; flex: 0 0 190px;
+    object-fit: cover; border-radius: 18px;
+    border: 1px solid rgba(255,216,107,0.42);
+    box-shadow: 0 18px 44px rgba(0,0,0,0.55);
+    animation: ctaCoverIn 820ms cubic-bezier(0.16, 0.84, 0.24, 1) both;
+  }}
+  @keyframes ctaCoverIn {{
+    from {{ opacity: 0; transform: translateY(42px) scale(0.92) rotate(-3deg); }}
+    to   {{ opacity: 1; transform: translateY(0) scale(1) rotate(0deg); }}
   }}
 </style>
 </head>
 <body>
   <div id="stage" data-composition-id="{comp_id}" data-topic="{_html.escape(topic)}"
-       data-family="{family}" data-cues="{cues_attr}" data-cuts="{cuts_attr}"
+       data-family="{family}" data-keyword="{_html.escape(cta_kw)}" data-cues="{cues_attr}" data-cuts="{cuts_attr}"
        data-start="0" data-duration="{total_s:.2f}"
        data-width="1080" data-height="1920" data-fps="{int(fps)}">
     {media_html}
@@ -818,6 +1006,38 @@ def _render_via_sidecar(html: str, name: str, *, fmt: str, fps: int,
     return str(out)
 
 
+def _stage_referenced_clips(html: str, work: pathlib.Path) -> None:
+    """Copy locally referenced clips and book covers into the render work dir."""
+    refs = set(re.findall(r"assets/clips/([A-Za-z0-9_.-]+\.mp4)", html or ""))
+    if refs:
+        try:
+            from cadence.content import video_library
+
+            dest_dir = work / "assets" / "clips"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for fname in refs:
+                src = video_library.resolve_clip_path(fname)
+                if src is not None and src.exists():
+                    shutil.copy2(src, dest_dir / fname)
+        except Exception:
+            pass
+
+    # Real book cover art for the closing frame. Staged the same way as the
+    # clips so the headless browser loads it from disk, never over the network.
+    covers = set(re.findall(r"assets/covers/([A-Za-z0-9_.-]+\.jpg)", html or ""))
+    if covers:
+        try:
+            cov_dir = work / "assets" / "covers"
+            cov_dir.mkdir(parents=True, exist_ok=True)
+            src_dir = settings().media_path / "covers"
+            for fname in covers:
+                src = src_dir / pathlib.Path(fname).name
+                if src.exists():
+                    shutil.copy2(src, cov_dir / fname)
+        except Exception:
+            pass
+
+
 def _render_via_local_cli(html: str, name: str, *, fmt: str, fps: int,
                           gif_loop: int = 0, timeout_s: float = 420.0) -> str:
     cli = resolve_local_cli()
@@ -832,6 +1052,7 @@ def _render_via_local_cli(html: str, name: str, *, fmt: str, fps: int,
 
     with tempfile.TemporaryDirectory(prefix="cadence-hf-", ignore_cleanup_errors=True) as tmp:
         work = pathlib.Path(tmp)
+        _stage_referenced_clips(html, work)
         (work / "index.html").write_text(html, encoding="utf-8")
 
         args = [
@@ -885,6 +1106,65 @@ def render(
     """Render via sidecar or local HyperFrames CLI. Raises HyperFramesUnavailable on failure."""
     fmt = "gif" if str(output_format).lower() == "gif" else "mp4"
     effective_fps = fps or (15 if fmt == "gif" else 24)
+    seed_key = name or f"{topic}:{slides[0].get('text', '') if slides else ''}"
+    v_clips: list[dict[str, Any]] | None = None
+    try:
+        from cadence.content import video_library
+        story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
+        # Footage has to cover the CUTS, not the beats. A 90-second story is
+        # cut roughly every four seconds, so seven clips left two thirds of the
+        # cuts falling back on the same few stills and the Reel visibly looped.
+        spoken_words = sum(
+            len(str(s.get("voiceover") or "").replace("[pause]", " ").split())
+            for s in slides
+        )
+        est_s = max(20.0, spoken_words / 2.6)
+        # Headless Chrome will not decode an unlimited number of concurrent
+        # <video> elements. At 18 the later ones silently never paint and the
+        # fallback still shows through for most of an 83-second Reel; even 16
+        # degraded over the closing cuts. Twelve renders reliably, and the
+        # remaining cuts fall to the eight distinct scene stills, so the
+        # footage still changes roughly every four seconds.
+        want_clips = max(4, min(MAX_VIDEO_CUTS, len(slides), int(round(est_s / 4.2))))
+        v_clips = video_library.clips_for_story(
+            topic, count=want_clips, seed_key=seed_key,
+            queries=story_queries or None, auto_fetch=True,
+        )
+    except Exception:
+        v_clips = None
+
+    # Write the placement down so the next Reel knows this footage has aired.
+    # Without this the ledger stays empty and selection has nothing to rank on.
+    if v_clips:
+        try:
+            from cadence.content import asset_ledger
+
+            post_id = 0
+            pid = re.search(r"(\d+)", str(name or ""))
+            if pid:
+                post_id = int(pid.group(1))
+            # A re-render replaces this post's visuals, so drop the previous
+            # placements first. Without this a retried render counts the same
+            # footage twice and wrongly benches clips that only aired once.
+            if post_id:
+                asset_ledger.release_post(post_id)
+            for idx, clip in enumerate(v_clips):
+                fname = str(clip.get("file") or "")
+                if not fname:
+                    continue
+                path = video_library.resolve_clip_path(fname)
+                asset_ledger.record_use(
+                    fname, kind="clip", post_id=post_id,
+                    provider=str(clip.get("source") or ""),
+                    topic=str(clip.get("topic") or topic),
+                    query=(story_queries[idx] if idx < len(story_queries)
+                           else str(clip.get("query") or "")),
+                    scene_idx=idx, path=str(path) if path else None,
+                )
+        except Exception as exc:
+            log_event(f"asset ledger update skipped for {name}: {exc}",
+                      level="warn", scope="assets")
+
     composition = build_composition(
         slides, brand, topic,
         archetype=archetype, hook_style=hook_style,
@@ -892,6 +1172,7 @@ def render(
         blog_url=getattr(brand, "blog_url", ""),
         voiceover_plan=voiceover_plan,
         visual_seed=name,
+        video_clips=v_clips,
     )
 
     mode = settings().hyperframes_mode.lower()
@@ -914,10 +1195,19 @@ def render(
         if mode in ("local", "auto") and local_available():
             out = _render_via_local_cli(
                 composition, name, fmt=fmt, fps=effective_fps,
-                gif_loop=gif_loop, timeout_s=min(timeout_s, 420.0),
+                gif_loop=gif_loop,
+                timeout_s=min(timeout_s, settings().hyperframes_timeout_s),
             )
         else:
             raise HyperFramesUnavailable("neither HYPERFRAMES_URL nor local CLI+Chrome available")
+
+    if fmt == "mp4" and out:
+        qa = inspect_rendered_frames(out)
+        if not qa.get("ok"):
+            log_event(
+                f"hyperframes visual QA flagged {name}: {qa.get('issues')}",
+                level="warn", scope="render", backend="hyperframes",
+            )
 
     log_event(
         f"hyperframes rendered {name} ({fmt})",

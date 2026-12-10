@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     host: str = Field("127.0.0.1", alias="CADENCE_HOST")
     port: int = Field(8080, alias="CADENCE_PORT")
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")
+    service_whatsapp: str = Field("", alias="CADENCE_SERVICE_WHATSAPP")
 
     # safety
     # Master stop. Everything outward-facing checks this before acting.
@@ -96,6 +97,13 @@ class Settings(BaseSettings):
     # a flash-lite that is actually being served, so this does not rot the
     # next time a pinned preview is retired or saturated.
     gemini_model: str = Field("gemini-flash-lite-latest", alias="GEMINI_MODEL")
+    # Hosted preview models go 503 for hours under load, and a retired one
+    # answers 404 forever. When the model above is benched the writer walks
+    # this chain instead of silently dropping to the offline template weaver.
+    llm_model_fallbacks: str = Field(
+        "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash",
+        alias="CADENCE_LLM_MODEL_FALLBACKS",
+    )
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
 
     # Free keys from pexels.com/api, coverr.co and pixabay.com/api/docs. Only the
@@ -126,6 +134,13 @@ class Settings(BaseSettings):
         "", validation_alias=AliasChoices("CADENCE_HYPERFRAMES_URL", "HYPERFRAMES_URL")
     )
     hyperframes_mode: str = Field("auto", alias="CADENCE_HYPERFRAMES_MODE")
+    # Ceiling for one local HyperFrames render. A ~25s 1080x1920 Reel captured
+    # through headless Chrome takes several minutes, and longer again when the
+    # host is also encoding or fetching. Past this the renderer falls back to
+    # the builtin Pillow path, which still ships a Reel but loses the motion
+    # graphics — so raise it on a slow or busy box rather than accept the
+    # downgrade.
+    hyperframes_timeout_s: float = Field(420.0, alias="CADENCE_HYPERFRAMES_TIMEOUT_S")
     hyperframes_browser_path: str = Field(
         "",
         validation_alias=AliasChoices(

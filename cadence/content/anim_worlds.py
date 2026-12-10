@@ -8,12 +8,11 @@ and zero duplicated caption blocks. Alternate editorial modes (`paper_journal` a
 """
 from __future__ import annotations
 
+import os as _os
 import base64
 import hashlib
 import html as _html
 import random
-import shutil
-import urllib.parse
 import re
 from functools import lru_cache
 from typing import Any
@@ -363,35 +362,14 @@ def _visual_rotation_index(seed: int | str, pool_size: int) -> int:
     return int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big") % pool_size
 
 
-def scene_clip_src(filename: str) -> str:
-    """A URL the renderer can fetch a clip from.
-
-    Stills are inlined as data URIs. Clips cannot be: eight of them would put
-    tens of megabytes of base64 inside one HTML document. They are copied into
-    the media directory and served from the public /m/ route instead - the same
-    path Instagram already downloads the finished Reel from, and the one
-    HyperFrames localises to disk before it starts rendering.
-    """
-    src = settings().assets_path / "scenes" / filename
-    dst = settings().media_path / filename
-    try:
-        if src.exists() and (not dst.exists() or dst.stat().st_size != src.stat().st_size):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-    except OSError:
-        pass
-    root = (settings().public_url or "").rstrip("/")
-    if root:
-        return f"{root}/m/{urllib.parse.quote(filename)}"
-    return dst.as_uri() if dst.exists() else ""
-
-
-def effective_topic(topic: str, slides: list[dict[str, Any]] | None = None) -> str:
-    """The topic the photography should actually come from.
-
-    A `wellbeing` or `general` post about protein is a nutrition film; reading
-    the slides keeps the pictures on the subject rather than on the label.
-    """
+def scene_broll_cuts(
+    topic: str,
+    slides: list[dict[str, Any]] | None = None,
+    *,
+    seed_key: str = "",
+    count: int = 8,
+) -> list[str]:
+    """Return *count* unique full-bleed topic photography cuts without adjacent repeats."""
     eff_topic = str(topic or "general").strip().lower()
     if slides and eff_topic in ("wellbeing", "general"):
         blob = " ".join(
@@ -403,70 +381,6 @@ def effective_topic(topic: str, slides: list[dict[str, Any]] | None = None) -> s
             eff_topic = "fitness"
         elif re.search(r"\b(skin|skincare|acne|cleanser|serum|barrier|moisturiz\w*|sunscreen|humectant)\b", blob):
             eff_topic = "skincare"
-    return eff_topic
-
-
-def scene_broll_clips(
-    topic: str,
-    slides: list[dict[str, Any]] | None = None,
-    *,
-    seed_key: str = "",
-    count: int = 8,
-) -> list[str]:
-    """Video clips for the cuts, or [] when there are none to use.
-
-    Off unless `CADENCE_SCENE_VIDEO` is set. A clip that has not buffered
-    renders as a black frame rather than an error, so this is not something
-    to switch on without watching the output first.
-    """
-    if not settings().scene_video:
-        return []
-    from . import scene_library
-
-    eff_topic = effective_topic(topic, slides)
-    scenes_dir = settings().assets_path / "scenes"
-    try:
-        pool = [f for f in scene_library.video_pool(eff_topic)
-                if (scenes_dir / f).exists()]
-    except Exception:
-        return []
-    if not pool:
-        return []
-    want = max(1, count)
-    # One clip cannot avoid following itself. Without this the "no adjacent
-    # repeat" rule below rejects the only candidate on every pass and the loop
-    # never terminates.
-    if len(pool) == 1:
-        return [pool[0]] * want
-
-    rng = random.Random(f"clip|{seed_key}|{eff_topic}|{len(pool)}")
-    shuffled = list(pool)
-    rng.shuffle(shuffled)
-    out: list[str] = []
-    while len(out) < want:
-        progressed = False
-        for name in shuffled:
-            if out and name == out[-1]:
-                continue
-            out.append(name)
-            progressed = True
-            if len(out) >= want:
-                break
-        if not progressed:        # belt and braces: never spin
-            out.append(shuffled[0])
-        rng.shuffle(shuffled)
-    return out
-
-
-def scene_broll_cuts(
-    topic: str,
-    slides: list[dict[str, Any]] | None = None,
-    *,
-    seed_key: str = "",
-    count: int = 8,
-) -> list[str]:
-    """Return *count* unique full-bleed topic photography cuts without adjacent repeats."""
-    eff_topic = effective_topic(topic, slides)
 
     scenes_dir = settings().assets_path / "scenes"
     # The built-in list first, then anything `run.py fetch-scenes` has brought
@@ -475,12 +389,6 @@ def scene_broll_cuts(
     # not one to fix by deleting the only images the pools have.
     from . import scene_library
 
-    # Grow the pool before reading it, or every Reel on this topic keeps
-    # drawing from the same six or seven built-in photographs.
-    try:
-        scene_library.ensure_topic_pool(eff_topic, want=max(14, count * 2))
-    except Exception:
-        pass
     try:
         fetched = scene_library.topic_pool(eff_topic)
     except Exception:
@@ -557,17 +465,20 @@ def scene_assets_for(
     *,
     seed_key: str = "",
 ) -> list[str]:
-    """Every library file a render with these inputs could put on screen.
+    """Every scene-library file a render with these inputs could put on screen.
 
     Selection is deterministic in (topic, slides, seed), so this answers the
     question after the fact without the renderer having to report back. It
-    returns the union of the still cuts and the clip cuts rather than the
-    exact set a particular archetype used: crediting a file that did not make
-    the cut costs a line, missing one that did is a licence breach.
+    returns what the cuts could draw on rather than the exact set one
+    archetype used: crediting a file that did not make the cut costs a line,
+    missing one that did is a licence breach.
+
+    Scope note: this covers the scene library only. Motion clips now come from
+    `video_library`, which keeps each clip's licence in its own clips.json and
+    is not represented here, so a Coverr clip's attribution is not produced by
+    this path.
     """
-    out = list(scene_broll_cuts(topic, slides, seed_key=seed_key, count=8))
-    out += list(scene_broll_clips(topic, slides, seed_key=seed_key, count=8))
-    return sorted(set(out))
+    return sorted(set(scene_broll_cuts(topic, slides, seed_key=seed_key, count=8)))
 
 
 def _two_line(text: str, *, max_chars: int = 44) -> tuple[str, str] | None:
@@ -694,6 +605,11 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     fb["bottle_rows"] = vs.get("bottle_rows")
     fb["curve_lbl"] = str(vs.get("hero_stat") or s1.get("label") or "KEY SHIFT")
     fb["book_title"] = str(prod.get("label") or fb["book_title"])
+    # The real cover art, cached locally by the catalog sync. The closing frame
+    # names a specific book, so it should show that book rather than a generic
+    # graphic. Staged into the render work dir as assets/covers/<file>.
+    _cover = str(prod.get("cover_path") or "")
+    fb["book_cover"] = _os.path.basename(_cover) if _cover and _os.path.exists(_cover) else ""
     fb["cta_text"] = str(cta.get("text") or s2.get("text") or "The useful takeaway.")
     fb["keyword"] = str(cta.get("keyword") or "").strip().upper()
     fb["text0_full"] = str(s0.get("text") or "")
@@ -708,22 +624,20 @@ _LEADING_FILLER = {"the", "a", "an", "and", "&", "of", "for", "your", "my",
 
 
 def _book_label(title: str, *, max_chars: int = 42) -> str:
-    """The book's name, short enough to sit on one line under the pill.
+    """The book's name, short enough to sit on one line in the closing pill.
 
     Catalogue titles run long - "The Busy Professional's Clean Eating & Meal
-    Prep Playbook" - and a second row of wrapped type under the call to action
-    turns a mention into a block of advertising. Trim at a word.
+    Prep Playbook" - and three wrapped rows of type turn the closing frame
+    into a block of advertising.
+
+    Trim from the front, not the back. A catalogue title carries its name at
+    the end, so cutting the tail leaves "The Busy Professional's Clean
+    Eating...", which names no book at all. Dropping leading words instead
+    lands on "Clean Eating & Meal Prep Playbook", which is what it is called.
     """
     name = " ".join(str(title or "").split())
     if len(name) <= max_chars:
         return name
-
-    # Trim from the front, not the back. A catalogue title carries its name at
-    # the end - "... & Meal Prep Playbook" - and the qualifier at the start is
-    # the disposable part, so cutting the tail would leave "The Busy
-    # Professional's Clean Eating...", which names no book at all. Dropping
-    # leading words instead lands on "Clean Eating & Meal Prep Playbook",
-    # which is what the thing is actually called.
     words = name.split()
     while len(words) > 3 and len(" ".join(words)) > max_chars:
         words.pop(0)
@@ -736,57 +650,65 @@ def _book_label(title: str, *, max_chars: int = 42) -> str:
     return f"{cut}…" if cut else label[:max_chars]
 
 
-def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill",
-                     book: str = "") -> str:
-    """The closing call to action, and under it the name of what it leads to.
-
-    The pill said "for the Guide", which names nothing. A viewer who never
-    comments learns only that the account has something to sell; a viewer who
-    does comment gets a book in their inbox they were never shown. Naming it
-    costs one line and makes the ask concrete, and a concrete ask is the one
-    that gets acted on.
-
-    It stays a second line, smaller and dimmer, deliberately. A Reel that
-    leads with the product is an ad, and an ad does not get watched to the
-    end - which would cost the watch time the whole account is ranked on. The
-    book is mentioned here, at the point someone has already decided to stay.
-    """
-    label = _book_label(book)
+def _cta_footer_html(
+    keyword: str,
+    clean_url: str,
+    cls: str = "story-cta-pill",
+    *,
+    book_title: str = "",
+    book_cover: str = "",
+) -> str:
+    label = _book_label(book_title)
     book_line = (
-        f'<div class="story-cta-book">{_html.escape(label)}</div>' if label else ""
+        f'<span class="cta-book-name">{_html.escape(label)}</span>'
+        if label else ""
     )
-    # data-layout-ignore, like every other overlay in this composition. The
-    # HyperFrames layout engine claims any element that does not carry it and
-    # lays the element out itself, which moved the pill off the frame - so the
-    # prompt to comment has never once appeared in a rendered Reel, and the
-    # comment-to-DM funnel has been waiting on an ask nobody was ever shown.
-    # The hook card, all eight background cuts and the karaoke dock are all
-    # marked; this was the only overlay that was not.
+    # Real cover artwork, animated in so the closing frame presents the book
+    # rather than only naming it.
+    cover_html = (
+        f'<img class="cta-book-cover" id="cta-cover" '
+        f'src="assets/covers/{_html.escape(book_cover)}" alt="" />'
+        if book_cover else ""
+    )
+    # A Reel sells the book now, so the closing pill is a purchase invitation.
+    # It used to read "Comment KEYWORD for the Guide", which asks for a DM
+    # rather than a sale and contradicts the spoken close.
+    if book_title:
+        return (
+            f'<div class="{cls}{" has-cover" if cover_html else ""}" id="cta-pill" data-layout-ignore>'
+            f'{cover_html}'
+            f'<span class="cta-copy">{book_line}'
+            f'<span class="cta-action">Get it in our bookstore &middot; link in bio</span>'
+            f'</span>'
+            f'</div>'
+        )
     if keyword:
         return (
             f'<div class="{cls}" id="cta-pill" data-layout-ignore>'
-            f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide'
-            f'{book_line}'
+            f'{cover_html}'
+            f'<span class="cta-copy"><span class="cta-action">'
+            f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide</span></span>'
             f'</div>'
         )
-    return (f'<div class="{cls}" id="cta-pill" data-layout-ignore>'
-            f'{_html.escape(clean_url)}{book_line}</div>')
+    return f'<div class="{cls}" id="cta-pill" data-layout-ignore>{cover_html}{_html.escape(clean_url)}</div>'
+
+
+def _format_hook_line(text: str, *, accent_tail: bool = False) -> str:
+    """Highlight the sharpest pivot phrase subtly while keeping clean typographic hierarchy."""
+    escaped = _html.escape(text)
+    if not accent_tail:
+        return escaped
+    words = text.split()
+    if len(words) < 2:
+        return escaped
+    split_at = max(1, len(words) - 2) if len(words) >= 4 else max(1, len(words) - 1)
+    head = _html.escape(" ".join(words[:split_at]))
+    tail = _html.escape(" ".join(words[split_at:]))
+    return f'{head} <span class="hook-accent">{tail}</span>'
 
 
 def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
-    """The opening hook, held on frame 0.
-
-    The unified full-bleed pattern dropped every title card, so the only text in
-    the film was the karaoke caption — and its first burst is one or two words
-    of the voiceover. That made the cover frame, the single thing that has to
-    stop a scroll, read "alarm clock". `_spec_for` was still resolving title0
-    from slide 0 and nothing displayed it, exactly as it was still resolving the
-    CTA keyword that nothing displayed.
-
-    The card carries the post's own opening line, holds long enough to read, and
-    the captions stay dark underneath it (see `data-hook-until`) so the two
-    never stack on the same pixels.
-    """
+    """The opening hook, held cleanly on frame 0 with highlighted focal clause."""
     if isinstance(title0, (tuple, list)):
         lines_out = [str(v).strip() for v in title0]
     else:
@@ -794,12 +716,11 @@ def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
     lines_out = [l for l in lines_out if l][:2]
     if not lines_out:
         return ""
+    last_i = len(lines_out) - 1
     body = "".join(
-        f'<span class="hook-line">{_html.escape(l)}</span>' for l in lines_out
+        f'<span class="hook-line">{_format_hook_line(l, accent_tail=(idx == last_i))}</span>'
+        for idx, l in enumerate(lines_out)
     )
-    # _two_line allows up to 44 characters a line, which at the default 88px
-    # wraps and turns a two-line hook into three ragged ones. Step the type down
-    # so each line survives on one row inside the 936px safe width.
     longest = max(len(l) for l in lines_out)
     size = ("" if longest <= 20 else
             " hook-md" if longest <= 26 else
@@ -840,39 +761,72 @@ def _build_full_bleed_cinema(
     uris: list[str],
     durs: list[float],
     clean_url: str,
-    clips: list[str] | None = None,
+    video_clips: list[dict[str, Any]] | None = None,
+    cut_times: list[float] | None = None,
 ) -> tuple[str, str]:
-    """Unified full-bleed multi-cut editorial canvas matching the DgIS-YrAkxf style pattern."""
-    clips = list(clips or [])
-    media_layers: list[str] = []
-    for idx_cut, uri in enumerate(uris):
-        # A clip where the library has one, the still otherwise. Mixed is fine
-        # and deliberate: a half-stocked video pool should lift the cuts it can
-        # rather than hold the whole Reel back to stills.
-        clip = clips[idx_cut] if idx_cut < len(clips) else ""
-        clip_src = scene_clip_src(clip) if clip else ""
-        if clip_src:
-            layer = (f'      <video class="bg-img bg-clip" src="{clip_src}" '
-                     f'muted playsinline preload="auto" data-clip="1"></video>')
+    """Unified full-bleed multi-cut editorial canvas combining Coverr HD video & bright photos."""
+    total_s = max(4.0, float(sum(durs) or 14.0))
+    # One cut roughly every four seconds: a 60-second story needs about
+    # fourteen, not the eight a 28-second one used, or the footage sits still.
+    n_cuts = max(len(uris), 8, int(round(total_s / 4.2)))
+    cuts = list(cut_times or [])
+    if len(cuts) < n_cuts:
+        step = total_s / max(1, n_cuts)
+        cuts = [round(i * step, 3) for i in range(n_cuts)]
+
+    clips = [c for c in (video_clips or []) if c.get("file")]
+    # Never emit more video elements than a headless render will decode.
+    from .render_hyperframes import MAX_VIDEO_CUTS
+    clips = clips[:MAX_VIDEO_CUTS]
+    # Place distinct real motion clips on high-leverage editorial slots while
+    # alternating crisp macro/editorial photography so zero clips ever repeat.
+    preferred_slots = tuple(range(0, n_cuts, 2)) + tuple(range(1, n_cuts, 2))
+    slot_video: dict[int, dict[str, Any]] = {}
+    for ci, clip in enumerate(clips[:n_cuts]):
+        slot_video[preferred_slots[ci]] = clip
+
+    media_layers: list[str] = [
+        f'    <div id="bg-fallback" class="bg-wrap-base" data-layout-ignore>\n'
+        f'      <img class="bg-img" src="{uris[0]}" alt="">\n'
+        f'    </div>'
+    ]
+    for idx_cut in range(n_cuts):
+        uri = uris[idx_cut % len(uris)]
+        k_start = float(cuts[idx_cut]) if idx_cut < len(cuts) else (idx_cut * total_s / n_cuts)
+        k_end = float(cuts[idx_cut + 1]) if (idx_cut + 1) < len(cuts) else total_s
+        k_dur = max(0.45, round(k_end - k_start, 2))
+        vclip = slot_video.get(idx_cut)
+        if vclip is not None:
+            fname = _html.escape(str(vclip["file"]), quote=True)
+            clip_dur = float(vclip.get("duration_s") or vclip.get("duration") or 4.5)
+            # Never overshoot the encoded clip length or stall on a held tail frame.
+            play_dur = round(min(k_dur + 0.12, max(0.45, clip_dur - 0.1)), 2)
+            m_start = 0.20 if (clip_dur - play_dur) >= 0.40 else 0.0
+            rate = 1.04 if (clip_dur - m_start) >= play_dur * 1.06 else 1.0
+            media_layers.append(
+                f'    <video id="bg-cut-{idx_cut}" class="clip bg-video" '
+                f'src="assets/clips/{fname}" '
+                f'data-start="{k_start:.2f}" data-duration="{play_dur:.2f}" '
+                f'data-media-start="{m_start:.2f}" data-playback-rate="{rate:.2f}" '
+                f'muted playsinline data-track-index="0" data-layout-ignore></video>'
+            )
         else:
-            layer = f'      <img class="bg-img" src="{uri}" alt="">'
-        media_layers.append(
-            f'    <div id="bg-cut-{idx_cut}" class="bg-wrap bg-full" data-layout-ignore>\n'
-            f'{layer}\n'
-            f'      <div class="editorial-scrim"></div>\n'
-            f'    </div>'
-        )
+            media_layers.append(
+                f'    <div id="bg-cut-{idx_cut}" class="bg-wrap bg-full" data-layout-ignore>\n'
+                f'      <img class="bg-img" src="{uri}" alt="">\n'
+                f'    </div>'
+            )
+    media_layers.append('    <div id="editorial-scrim-global" class="editorial-scrim" data-layout-ignore></div>')
+    media_layers.append('    <div id="cut-fx" data-layout-ignore></div>')
     media_html = "\n" + "\n".join(media_layers)
 
-    # The closing scene carries the call to action. Without it the Reel never
-    # tells anyone to comment the keyword, and the comment-to-DM funnel — the
-    # best-converting thing in the system, and the reason the keyword is
-    # resolved in _spec_for at all — has no prompt to act on. The pill is the
-    # only chrome left in this pattern, so it is deliberately small and sits
-    # clear of the centred captions.
+    # The closing scene carries the call to action + book bridge. Without it the Reel
+    # never tells anyone which guide the DM automation sends when they comment.
     cta_html = _cta_footer_html(
-        str(sp.get("keyword") or ""), clean_url,
-        book=str(sp.get("book_title") or ""),
+        str(sp.get("keyword") or ""),
+        clean_url,
+        book_title=str(sp.get("book_title") or ""),
+        book_cover=str(sp.get("book_cover") or ""),
     )
 
     # The opening scene carries the hook. See _hook_card_html for why this had
@@ -883,35 +837,15 @@ def _build_full_bleed_cinema(
 
     cursor = 0.0
     sections: list[str] = []
-    last = len(durs[:4]) - 1
-    cta_from = 0.0
-    for idx, dur in enumerate(durs[:4]):
-        if idx == last:
-            cta_from = cursor
-        body = hook_html if idx == 0 else ""
+    last = len(durs) - 1
+    for idx, dur in enumerate(durs):
+        body = (hook_html if idx == 0 else "") + (cta_html if idx == last else "")
         sections.append(
             f'<section class="scene clip" id="scene-{idx}" data-start="{cursor:.2f}" '
             f'data-duration="{dur:.2f}" data-track-index="{idx}">{body}</section>'
         )
         cursor += dur
-
-    # The call to action sits outside the sections, beside the karaoke dock.
-    #
-    # These <section data-track-index> elements are HyperFrames' own track
-    # schema, not ours, and HyperFrames drives their visibility itself. A
-    # magenta marker placed in all four paints for the opening seconds of
-    # scene 0 and never again - so anything parked in the closing section is
-    # never shown. That is why no Reel has ever displayed the prompt to
-    # comment, and why the comment-to-DM funnel has been waiting on an ask
-    # that was not on screen. The hook card survives only because it happens
-    # to fall inside the window scene 0 is painted for.
-    #
-    # Out here, beside the karaoke dock that updates for the whole film,
-    # renderAt owns the timing: data-cta-from is when the closing scene
-    # begins, and the pill fades in there and stays to the end.
-    cta_timed = cta_html.replace(
-        'id="cta-pill"', f'id="cta-pill" data-cta-from="{cta_from:.2f}"', 1)
-    return media_html, "\n    ".join(sections) + "\n    " + cta_timed
+    return media_html, "\n    ".join(sections)
 
 
 def build_story_scenes(
@@ -923,14 +857,16 @@ def build_story_scenes(
     durs: list[float],
     blog_url: str = "",
     visual_seed: str = "",
+    video_clips: list[dict[str, Any]] | None = None,
+    cut_times: list[float] | None = None,
 ) -> tuple[str, str]:
     """Unified Full-Bleed Editorial Multi-Cut Pattern across every Reel.
 
     Every video follows one clean, cohesive visual grammar inspired by crisp
-    overhead/lifestyle creator reels: 8 bright full-bleed photography cuts with
-    smooth alternating organic motion and zero UI boxes, paper borders, doodles,
-    split frames, or 3D book popups — letting the centered kinetic word bursts
-    carry attention cleanly over vibrant topic photography.
+    overhead/lifestyle creator reels: 8 bright full-bleed Coverr HD motion &
+    photography cuts with smooth alternating organic motion and zero UI boxes,
+    paper borders, doodles, split frames, or 3D book popups — letting centered
+    kinetic word bursts carry attention cleanly into the matching book CTA.
     """
     from urllib.parse import urlsplit
 
@@ -949,15 +885,26 @@ def build_story_scenes(
     pal = pick_visual_palette(topic, seed_key=seed_key)
     cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=8)
     uris = [load_scene_data_uri(f) for f in cuts]
-    clips = scene_broll_clips(topic, slides, seed_key=seed_key, count=8)
 
-    # No padding to four. The composition's total length is the sum of the
-    # real durations, so a padded fifth-of-a-film scene starts after the video
-    # has already ended - and since the closing pill is timed from the last
-    # scene, a three-scene Reel put its call to action at 12.60s in a film
-    # that stops at 12.58s. The ask was rendered, correctly, into dead air.
-    # Three scenes means three sections.
-    trimmed = list(durs[:4]) or [3.5]
+    clips = list(video_clips) if video_clips is not None else None
+    if clips is None:
+        try:
+            from cadence.content import video_library
+            story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
+            clips = video_library.clips_for_story(
+                topic, count=max(4, min(12, len(slides) * 2)), seed_key=seed_key,
+                queries=story_queries or None, auto_fetch=False,
+            )
+        except Exception:
+            clips = []
+
+    # Every beat gets a scene, and no scene is invented. Truncating to four
+    # here is what used to cap a Reel at the old length; padding up to four is
+    # the opposite mistake, and worse. The durations come from the narration,
+    # so an invented fifth scene is stage time the voice never fills: a
+    # three-beat Reel grew a fourth scene at 12.60s over audio that stopped at
+    # 12.58s, and the closing ask was rendered, correctly, into dead air.
+    trimmed = list(durs) or [3.5] * max(1, len(slides))
 
     return _build_full_bleed_cinema(
         topic=topic,
@@ -966,5 +913,6 @@ def build_story_scenes(
         uris=uris,
         durs=trimmed,
         clean_url=clean_url,
-        clips=clips,
+        video_clips=clips,
+        cut_times=cut_times,
     )

@@ -246,7 +246,23 @@ def compose_offline(
 
     handle = str(getattr(brand, "handle", "") or "").strip().lstrip("@")
     follow = f" Follow @{handle} for more simple, source-based stories." if handle else " Follow for more simple, source-based stories."
-    if cta_keyword:
+    # A Reel caption's links are not clickable, so the caption names the book
+    # and points at the bio, and carries the direct product URL for the
+    # surfaces where a link does work (Stories, profile, cross-posts).
+    prod = product or {}
+    book_name = str(prod.get("label") or "").strip()
+    book_url = str(prod.get("url") or link_url or "").strip()
+    price = prod.get("price")
+
+    if book_name:
+        line = f"Get {book_name}"
+        if price not in (None, ""):
+            try:
+                line += f" (${float(price):.2f})"
+            except (TypeError, ValueError):
+                pass
+        cta = line + " through the bookstore link in my profile." + follow
+    elif cta_keyword:
         cta = f'Comment "{cta_keyword}" and I\'ll send you the full guide.' + follow
     else:
         cta = "Read the full article and find the guides through the link in my profile." + follow
@@ -255,6 +271,8 @@ def compose_offline(
     if body_lines:
         parts += body_lines + [""]
     parts += [cta]
+    if book_url:
+        parts += ["", f"Direct link: {book_url}"]
     if brand.disclaimer:
         parts += ["", brand.disclaimer]
 
@@ -369,16 +387,58 @@ Return JSON: {{"hook": "...", "body": "...", "cta": "..."}}"""
     }
 
 
+def ensure_purchase_block(result: dict[str, Any],
+                          product: dict[str, Any] | None) -> dict[str, Any]:
+    """Guarantee the caption names the book, its verified price and its link.
+
+    Applied to whichever writer produced the caption. Patching only the
+    template path left every LLM-written caption without a price or a product
+    link, which is the path that actually runs.
+    """
+    prod = product or {}
+    name = str(prod.get("label") or "").strip()
+    url = str(prod.get("url") or "").strip()
+    if not result or not name:
+        return result
+    body = str(result.get("caption_body") or result.get("caption") or "")
+    tags = list(result.get("hashtags") or [])
+
+    price_txt = ""
+    try:
+        if prod.get("price") not in (None, ""):
+            price_txt = f" (${float(prod['price']):.2f})"
+    except (TypeError, ValueError):
+        price_txt = ""
+
+    head = name.split(":")[0].strip()
+    if head and head.lower() not in body.lower():
+        body = body.rstrip() + f"\n\nThe guide is {name}{price_txt} — through the bookstore link in my profile."
+    elif price_txt and price_txt.strip("() ") not in body:
+        body = body.rstrip() + f"\n\n{name}{price_txt} — bookstore link in my profile."
+    if url and url not in body:
+        body = body.rstrip() + f"\n\nDirect link: {url}"
+
+    tail = ("\n\n" + " ".join(tags)) if tags else ""
+    room = MAX_CAPTION - len(tail)
+    if len(body) > room:
+        body = body[:max(0, room)].rstrip()
+    result = dict(result)
+    result["caption_body"] = body
+    result["caption"] = (body + tail)[:MAX_CAPTION]
+    return result
+
+
 def compose(**kwargs) -> dict[str, Any]:
     """LLM first when configured, templates otherwise. Never raises."""
+    product = kwargs.get("product")
     try:
         result = compose_llm(**{k: v for k, v in kwargs.items() if k != "seed"})
         if result:
-            return result
+            return ensure_purchase_block(result, product)
     except Exception as exc:
         log_event(f"LLM caption failed, using templates: {exc}",
                   level="warn", scope="captions")
-    return compose_offline(**kwargs)
+    return ensure_purchase_block(compose_offline(**kwargs), product)
 
 
 def preview_first_line(caption: str) -> str:

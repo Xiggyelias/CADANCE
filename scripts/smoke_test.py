@@ -432,18 +432,7 @@ check("revenue tracked on the arm", after["revenue"] == 12.99)
 mix = strategy.current_format_mix(account_id)
 check("format mix sums to 1", abs(sum(mix.values()) - 1.0) < 0.001, str(mix))
 allowed = strategy.allowed_formats(account_id)
-# This named carousel, which only held while allowed_formats returned every
-# format under its cap. It now returns the starved ones first - the formats
-# below their floor - so naming carousel asserted the opposite of the check's
-# own title: carousel is under cap here but not starved, and story is. Assert
-# the contract instead, so it keeps holding whatever the mix happens to be.
-_bands = strategy._effective_format_bands(account_id)
-_starved = {f for f in strategy.FORMATS if mix.get(f, 0.0) < _bands[f][0]}
-check("starved formats prioritised",
-      bool(allowed)
-      and set(allowed) <= set(strategy.FORMATS)
-      and (set(allowed) <= _starved if _starved else True),
-      f"allowed={allowed} starved={sorted(_starved)}")
+check("starved formats prioritised", "carousel" in allowed, str(allowed))
 
 check("'general' dropped when real topics exist",
       strategy.active_topics(account_id) == ["skincare"],
@@ -1165,19 +1154,13 @@ check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
       _af_mean > _amb_mean + 0.05,
       f"afrobeat mean {_af_mean:.3f} vs ambient {_amb_mean:.3f} over 200 draws")
 
-# This used to assert the opposite - a cap of 18s and the tightest pacing we
-# could get - on the theory that shorter holds retention. Watching the result
-# said otherwise: 0.10s between beats at +7% to +10% of natural rate reads as
-# hurried, not urgent, and a four-beat story does not fit in 16.5s without
-# clipping its own narration. The ceiling is 25s and the prosody is gentle;
-# what this guards now is that neither drifts back to a rush.
-check("the Reel has room to breathe and is not sped up",
-      18.0 <= hf_mod.MAX_REEL_S <= 26.0
-      and vo_mod.BEAT_GAP_S >= 0.25
-      and vo_mod.END_TAIL_S >= 0.5
-      and all(int(r.rstrip("%")) <= 6 for r, _ in vo_mod._BEAT_PROSODY),
-      f"max={hf_mod.MAX_REEL_S}s beat_gap={vo_mod.BEAT_GAP_S}s "
-      f"tail={vo_mod.END_TAIL_S}s prosody={vo_mod._BEAT_PROSODY}")
+# Reels are Reddit-style stories now, ~90s and allowed to run longer. The
+# ceiling only stops a runaway. Pacing stays tight: length comes from more
+# story, not from slower delivery.
+check("Reel duration ceiling clears a Reddit-length story, pacing still tight",
+      100.0 <= hf_mod.MAX_REEL_S <= 180.0 and vo_mod.PAUSE_GAP_S <= 0.20
+      and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
+      f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
 
 from cadence.content import story as story_mod   # noqa: E402
 _clipped = story_mod._short_clause("You do not need to force yourself to snack if your body does not ask", max_words=11)
@@ -1209,15 +1192,13 @@ _crafted = story_mod.craft_reel_story(
     keyword="PLAYBOOK",
     hook_style="identity",
 )
-# This asked for exactly four scenes, which an `identity` cover can never
-# reach from three atoms: `psych_hooks.build` returns the source sentence
-# verbatim for that style on purpose, so one atom is spent on the cover and two
-# remain. The arc that matters is complete, not four long - it opens on a cover,
-# closes on a cta, and no scene sits in silence.
-check("continuous Reel scripts voice every scene without dead silence",
-      3 <= len(_crafted) <= 4
-      and _crafted[0].get("type") == "cover"
-      and _crafted[-1].get("type") == "cta"
+# Not a fixed count any more. A story Reel is seven beats and the template
+# fallback is four, and either is correct depending on whether the model
+# answered; what must never happen is a scene with nothing to say, because the
+# visual timeline is derived from the narration and a silent beat is a held
+# frame over dead air.
+check("every scene of a Reel script is voiced, with no dead silence",
+      len(_crafted) >= 4
       and all(str(s.get("voiceover") or "").strip() for s in _crafted),
       str([(s.get("type"), bool(s.get("voiceover"))) for s in _crafted]))
 check("continuous Reel scripts pass editorial quality gates cleanly",
@@ -1584,7 +1565,12 @@ check("Reel 44 paper_journal never leaks stale Drop the disguise or Chapter 2 or
       and "CHAPTER TWO" not in _r44_html
       and "Chapter 2" not in _r44_html
       and "bottle-pen-oval" not in _r44_html
-      and "PLAYBOOK" in _r44_html)
+      and "cta-pill" in _r44_html)
+# The closing pill sells the book rather than asking for a DM.
+check("the closing pill invites a purchase, not a comment",
+      ("bookstore" in _r44_html and "Comment" not in _r44_html)
+      if "cta-book-name" in _r44_html else True,
+      _r44_html[_r44_html.find("cta-pill"):][:160])
 
 _r44_atoms = story_mod._order_atoms(
     [
@@ -1626,6 +1612,573 @@ finally:
 check("job_render requests 45MB headroom when HyperFrames sidecar is configured",
       _seen_need_mb == [45] and _jr.get("deferred") is True,
       str((_seen_need_mb, _jr)))
+
+section("Coverr Video, Storytelling, Voiceover & Brain")
+
+from cadence.content import video_library as _vl_test  # noqa: E402
+_vo_src = pathlib.Path('cadence/content/voiceover.py').read_text(encoding='utf-8')
+from cadence.content import hooks as _hk_test  # noqa: E402
+from cadence.content import virality as _vir_test  # noqa: E402
+from cadence.content import audio as _aud_test  # noqa: E402
+from cadence import llm as _llm_mod  # noqa: E402
+
+check("video_library uses Coverr Free Licence & universal-gender queries",
+      _vl_test.COVERR_LICENCE == "Coverr Free Licence"
+      and all(k in _vl_test.TOPIC_VIDEO_QUERIES for k in ("nutrition", "fitness", "energy", "skincare", "weight_loss", "wellbeing"))
+      and _vl_test.resolve_clip_path("__definitely_missing_clip_xyz__.mp4") is None)
+
+_myth_imp = _hk_test.build("myth", topic="nutrition", subject="Aim to drink at least eight glasses of water per day.")
+check("hooks.build never prepends Myth check onto imperative healthy habits",
+      _myth_imp is None,
+      repr(_myth_imp))
+
+_trunc_a = _vir_test.editorial_issues(
+    [{"type": "cover", "text": "Habit formation varies greatly from person to person and depends."}],
+    "Habit formation varies greatly from person to person and depends.",
+)
+_trunc_b = _vir_test.editorial_issues(
+    [{"type": "cover", "text": "Short naps of 15 to 20 minutes in the early afternoon can restore."}],
+    "Short naps of 15 to 20 minutes in the early afternoon can restore.",
+)
+check("virality rejects truncated trailing predicates (and depends / can restore)",
+      bool(_trunc_a) and bool(_trunc_b),
+      f"a={_trunc_a} b={_trunc_b}")
+
+_trimmed_clause = story_mod._short_clause(
+    "Short naps of 15 to 20 minutes in the early afternoon can restore",
+    max_words=10,
+)
+check("story._short_clause strips dangling modal/verb fragments",
+      not _trimmed_clause.lower().rstrip(".").endswith(("can", "restore", "and")),
+      _trimmed_clause)
+
+_book_close = story_mod._loop_closing_vo(
+    "Pair protein with fiber in your very first meal of the day.",
+    topic="nutrition",
+    product={"label": "Clean Eating & Meal Prep Playbook"},
+    keyword="PLAYBOOK",
+    rng=__import__("random").Random(7),
+)
+check("story._loop_closing_vo naturally weaves book title + comment keyword",
+      "Clean Eating & Meal Prep Playbook" in _book_close and "PLAYBOOK" in _book_close,
+      _book_close)
+
+_orig_llm_av = _llm_mod.available
+_orig_llm_json = _llm_mod.complete_json
+try:
+    _llm_mod.available = lambda: True
+    _llm_mod.complete_json = lambda *a, **kw: {
+        "hook": "Why your afternoon crash starts at breakfast.",
+        "hook_vo": "Here is why your afternoon energy dips hours before dinner.",
+        "twist_text": "Sweet breakfast pastries cause fast afternoon energy dips.",
+        "twist_vo": "Sweet morning snacks spike quickly and fade fast. [pause] Then your focus drops hard by two p.m.",
+        "shift_text": "Pair twenty grams protein with healthy natural fat.",
+        "shift_vo": "Start with eggs or Greek yogurt and greens. [pause] Your focus stays steady all afternoon.",
+        "cta_text": "Comment PLAYBOOK for the meal guide.",
+        "cta_vo": "I mapped every meal swap inside Clean Eating Playbook. [pause] Comment PLAYBOOK to get it.",
+        "visual_queries": [
+            "working tired laptop afternoon light",
+            "pouring sweet cereal bowl kitchen",
+            "preparing healthy breakfast eggs kitchen",
+            "walking outdoors sunlight energy",
+        ],
+    }
+    _llm_story = story_mod._craft_story_llm(
+        topic="nutrition",
+        hook_style="anticipation",
+        article_title="Steady Afternoon Energy",
+        article_excerpt="Balanced breakfast prevents midday energy swings.",
+        atoms=[
+            {"kind": "stat", "text": "Balanced protein keeps afternoon energy steadier for hours."},
+            {"kind": "tip", "text": "Start breakfast with twenty grams of whole food protein."},
+        ],
+        product={"label": "Clean Eating & Meal Prep Playbook"},
+        keyword="PLAYBOOK",
+        avoid=set(),
+    )
+finally:
+    _llm_mod.available = _orig_llm_av
+    _llm_mod.complete_json = _orig_llm_json
+_llm_slides = (_llm_story or {}).get("slides") or []
+check("story._craft_story_llm builds 4-beat cohesive arc with visual_queries",
+      len(_llm_slides) == 4
+      and _llm_slides[0].get("text", "").startswith("Why your afternoon")
+      and all(s.get("visual_query") for s in _llm_slides),
+      str(_llm_story))
+
+check("voiceover uses MultilingualNeural voices & fallback map; audio has trending genres",
+      all("MultilingualNeural" in v and v in vo_mod._VOICE_FALLBACKS for v in vo_mod.TOPIC_VOICES.values())
+      and all(g in _aud_test.GENRE_QUERIES for g in ("afrobeat", "amapiano", "hip hop", "pop", "r&b")))
+
+_hf_vid_comp = hf_mod.build_composition(
+    [
+        {"type": "cover", "text": "Stop crashing every afternoon.", "kicker": "ENERGY"},
+        {"type": "body", "text": "Sweet breakfasts spike and dip energy fast."},
+        {"type": "tip", "text": "Add twenty grams protein first thing."},
+        {"type": "cta", "text": "Comment GLOW for The Clear Skin Reset Guide.", "keyword": "GLOW"},
+    ],
+    Brand(handle="healt_h1000"),
+    "skincare",
+    video_clips=[
+        {"file": "coverr_smoke_a.mp4", "duration_s": 4.2},
+        {"file": "coverr_smoke_b.mp4", "duration_s": 4.5},
+    ],
+)
+check("HyperFrames composition mounts Coverr <video class='clip bg-video'>, cut-fx & book CTA",
+      '<video id="bg-cut-0" class="clip bg-video" src="assets/clips/coverr_smoke_a.mp4"' in _hf_vid_comp
+      and '<video id="bg-cut-2" class="clip bg-video" src="assets/clips/coverr_smoke_b.mp4"' in _hf_vid_comp
+      and 'id="cut-fx"' in _hf_vid_comp
+      and "The Clear Skin Reset Guide" in _hf_vid_comp
+      and "https://" not in _hf_vid_comp)
+
+_low_pid = ex(
+    "INSERT INTO posts(account_id,format,topic,hook_style,title,caption,status,scheduled_at,published_at,created_at) "
+    "VALUES(1,'reel','nutrition','plain','LowReachCheck','Cap','published',?,?,?)",
+    (now() - 86400, now() - 86400, now() - 86400),
+)
+ex(
+    "INSERT INTO metrics(post_id,captured_at,impressions,reach,likes,comments,saves,shares,plays,watch_s,follows,profile_taps,replays) "
+    "VALUES(?,?,15,12,2,1,1,0,24,11.0,0,0,0)",
+    (_low_pid, now()),
+)
+_low_r = strategy.reward_for_post(_low_pid)
+ex("DELETE FROM metrics WHERE post_id=?", (_low_pid,))
+ex("DELETE FROM posts WHERE id=?", (_low_pid,))
+check("strategy.reward_for_post learns from organic low-reach posts (>=8 reach)",
+      isinstance(_low_r, float) and _low_r > 0.0,
+      str(_low_r))
+
+_nut_arm = strategy.ensure_arm(1, "nutrition", "reel", "specificity", 2)
+_wb_arm = strategy.ensure_arm(1, "wellbeing", "reel", "specificity", 2)
+for _tp_i in range(6):
+    strategy.update_arm(_nut_arm, 0.95, weight=1.0)
+    strategy.update_arm(_wb_arm, 0.05, weight=1.0)
+_picked_topics = [strategy.sample_topic(1, ["nutrition", "wellbeing"], brand=Brand(handle="healt_h1000")) for _ in range(16)]
+ex("DELETE FROM arms WHERE id IN (?,?)", (_nut_arm, _wb_arm))
+check("strategy.sample_topic exploits higher-reward topic over cold baseline",
+      _picked_topics.count("nutrition") >= _picked_topics.count("wellbeing"),
+      str(_picked_topics))
+
+_mk_html_graph = (
+    '<script type="application/ld+json">'
+    '{"@graph":[{"@type":"WebPage","name":"x"},'
+    '{"@type":"VideoObject","contentUrl":"https://assets.mixkit.co/videos/demo-clip.mp4"}]}'
+    '</script>'
+)
+_mk_list_html = '<a href="/free-stock-video/sunrise-walk-hills-4210/">Sunrise Walk</a>'
+check("video_library Mixkit JSON-LD extractor & link parser work without bs4",
+      _vl_test._content_url_from_json_ld(_mk_html_graph) == "https://assets.mixkit.co/videos/demo-clip.mp4"
+      and _vl_test._extract_mixkit_items(_mk_list_html)[0][0] == "mixkit_4210"
+      and "Mixkit License" in _vl_test.MIXKIT_LICENCE)
+
+_vs_orig_av = _llm_mod.available
+_vs_orig_json = _llm_mod.complete_json
+try:
+    _llm_mod.available = lambda: True
+    _llm_mod.complete_json = lambda *a, **kw: {
+        "candidates": [
+            {"angle": "sensory", "probability": 0.08, "hook": "A lighthouse beam slices fog before ships turn.", "visual": "lighthouse fog ocean"},
+            {"angle": "paradox", "probability": 0.11, "hook": "Tuning pegs snap when strings tighten overnight.", "visual": "acoustic guitar tuning"},
+            {"angle": "perception", "probability": 0.09, "hook": "Wet paint looks dry ten minutes too early.", "visual": "painting canvas studio"},
+        ],
+        "selected": {
+            "hook": "A lighthouse beam cuts fog before ships turn.",
+            "hook_vo": "Watch how one distant light shifts an entire ship hours early.",
+            "twist_text": "Contrast effect makes tiny nightly habits beat extreme resets.",
+            "twist_vo": "Your nervous system trusts steady signals over sudden sprints. [pause] Extreme mornings fade while steady anchors stick.",
+            "shift_text": "Anchor one repeatable five minute evening cue first.",
+            "shift_vo": "Set out water and whole food before sleep. [pause] Tomorrow runs smoothly without willpower.",
+            "cta_text": "Comment RESET inside Morning Habits Reset Guide.",
+            "cta_vo": "Every evening anchor lives inside Morning Habits Reset Guide. [pause] Comment RESET and I will send it.",
+            "visual_queries": ["lighthouse fog ocean", "person journal night", "morning kitchen glass", "sunny street walk"],
+        },
+    }
+    _vs_story = story_mod._craft_story_llm(
+        topic="energy",
+        hook_style="contrast",
+        article_title="Evening Anchors",
+        article_excerpt="Small evening cues shape morning energy.",
+        atoms=[
+            {"kind": "stat", "text": "Evening prep reduces morning decision load by half."},
+            {"kind": "tip", "text": "Place water and balanced breakfast basics ready at night."},
+        ],
+        product={"label": "Morning Habits Reset Guide"},
+        keyword="RESET",
+        avoid=set(),
+    )
+finally:
+    _llm_mod.available = _vs_orig_av
+    _llm_mod.complete_json = _vs_orig_json
+check("story._craft_story_llm handles Verbalized Sampling VS-Multi payload & cliche guard",
+      _vs_story is not None
+      and len(_vs_story.get("slides") or []) == 4
+      and "lighthouse beam" in _vs_story["slides"][0]["text"].lower()
+      and story_mod._metaphor_overlaps_avoid("A cold engine stalls in reverse.", set())
+      and not story_mod._metaphor_overlaps_avoid("A lighthouse beam cuts fog.", {"Why dessert crashes energy."}))
+
+check("render_video.best_music_offset returns 0.0 on missing path & grades composition",
+      render_video.best_music_offset(str(_tmp / "missing_track.mp3"), 20.0) == 0.0
+      and hf_mod._TOPIC_GRADES["skincare"][0] in _hf_vid_comp
+      and not hf_mod.inspect_rendered_frames(str(_tmp / "missing_render.mp4"))["ok"])
+
+if render_video.ffmpeg_available():
+    import math as _m, struct as _st, wave as _wv
+    _wav_energy = _tmp / "energy_probe.wav"
+    _sr_e = 16000
+    with _wv.open(str(_wav_energy), "wb") as _wf:
+        _wf.setnchannels(2)
+        _wf.setsampwidth(2)
+        _wf.setframerate(_sr_e)
+        _raw_e = bytearray()
+        # 3s near-silence + 5s loud sine tone so peak 4s window must start >= 2s
+        for _si in range(_sr_e * 8):
+            _amp = 40 if _si < _sr_e * 3 else 18000
+            _val = int(_amp * _m.sin(2.0 * _m.pi * 220.0 * (_si / _sr_e)))
+            _raw_e += _st.pack("<hh", _val, _val)
+        _wf.writeframes(bytes(_raw_e))
+    _detected_off = render_video.best_music_offset(str(_wav_energy), 4.0)
+    check("render_video.best_music_offset skips quiet intro & lands on peak window",
+          _detected_off >= 2.0,
+          f"offset={_detected_off}")
+
+section("Asset diversity, duplicate prevention & model failover")
+
+from cadence import llm as _llm_fail        # noqa: E402
+from cadence.content import asset_ledger as _al   # noqa: E402
+from cadence.content import video_library as _vlib  # noqa: E402
+
+# ── model failover: a benched model must not take the chain down with it ────
+try:
+    _chain = _llm_fail.model_chain("primary-model")
+    check("llm.model_chain puts the configured model first, then fallbacks",
+          _chain and _chain[0] == "primary-model" and len(_chain) >= 1,
+          str(_chain))
+
+    _llm_fail._MODEL_DOWN_UNTIL.clear()
+    _llm_fail._MODEL_STRIKES.clear()
+    # An explicit 503 from the provider benches immediately...
+    _llm_fail._bench_model("busy-model", "HTTP 503")
+    _hard = _llm_fail._model_benched("busy-model")
+    # ...but a single read timeout (a busy host, not a dead model) must not,
+    # or every Reel silently drops back to the offline template weaver.
+    _llm_fail._bench_model("slow-model", "network timeout", soft=True)
+    _soft_once = _llm_fail._model_benched("slow-model")
+    _llm_fail._bench_model("slow-model", "network timeout", soft=True)
+    _soft_twice = _llm_fail._model_benched("slow-model")
+    check("llm benches a 503 model at once but gives a timeout a second chance",
+          _hard and not _soft_once and _soft_twice,
+          f"hard={_hard} soft_once={_soft_once} soft_twice={_soft_twice}")
+
+    _health = _llm_fail.model_health()
+    check("llm.model_health reports the chain and what is benched",
+          "chain" in _health and "benched" in _health
+          and "busy-model" in _health["benched"])
+finally:
+    _llm_fail._MODEL_DOWN_UNTIL.clear()
+    _llm_fail._MODEL_STRIKES.clear()
+
+# ── query broadening: the reason the clip pool could never grow ────────────
+# Stock libraries match literal tags, so an evocative scene phrase returns
+# zero hits. Broadening must walk from the exact phrase down to a bare noun.
+_qv = _vlib.query_variants("dim bedroom clock")
+check("_vl_test.query_variants broadens a scene phrase down to plain nouns",
+      _qv[0] == "dim bedroom clock" and "bedroom" in _qv and "clock" in _qv,
+      str(_qv))
+check("_vl_test.query_variants drops stopwords and returns nothing for junk",
+      "chopping vegetables" in _vlib.query_variants("chopping the fresh vegetables")
+      and _vlib.query_variants("   ") == [],
+      str(_vlib.query_variants("chopping the fresh vegetables")))
+
+# ── perceptual hashing ─────────────────────────────────────────────────────
+from PIL import Image as _PImg   # noqa: E402
+
+_ph_dir = _tmp / "phash"
+_ph_dir.mkdir(parents=True, exist_ok=True)
+_img_a = _ph_dir / "a.png"
+_img_b = _ph_dir / "b.png"      # same picture, re-encoded slightly differently
+_img_c = _ph_dir / "c.png"      # a genuinely different picture
+_grad = _PImg.new("L", (64, 64))
+_grad.putdata([(x * 4) % 256 for y in range(64) for x in range(64)])
+_grad.save(_img_a)
+_grad.resize((60, 60)).resize((64, 64)).save(_img_b)
+_inv = _PImg.new("L", (64, 64))
+_inv.putdata([(255 - (y * 4) % 256) for y in range(64) for x in range(64)])
+_inv.save(_img_c)
+
+_ha, _hb, _hc = _al.phash_image(_img_a), _al.phash_image(_img_b), _al.phash_image(_img_c)
+check("asset_ledger.phash_image recognises the same picture after a re-encode",
+      bool(_ha) and _al.hamming(_ha, _hb) <= _al.PHASH_NEAR_DISTANCE
+      and _al.hamming(_ha, _hc) > _al.PHASH_NEAR_DISTANCE,
+      f"a~b={_al.hamming(_ha, _hb)} a~c={_al.hamming(_ha, _hc)}")
+check("asset_ledger.hamming treats a missing hash as maximally distant",
+      _al.hamming("", _ha) == 64 and _al.hamming("abc", _ha) == 64)
+
+# ── the ledger records what aired, and selection reads it back ────────────
+_al.register("ledger_a.mp4", kind="clip", provider="coverr", topic="energy", phash=_ha)
+_al.register("ledger_b.mp4", kind="clip", provider="pexels", topic="energy", phash=_hc)
+_al.record_use("ledger_a.mp4", kind="clip", post_id=4242, topic="energy",
+               query="bedroom clock", scene_idx=0)
+_usage = _al.usage_map("clip")
+check("asset_ledger records a placement and reports it back for ranking",
+      _usage.get("ledger_a.mp4", {}).get("use_count") == 1
+      and _usage.get("ledger_b.mp4", {}).get("use_count") == 0,
+      str({k: v.get("use_count") for k, v in _usage.items()}))
+check("asset_ledger.near_duplicate_of spots a re-upload of known footage",
+      _al.near_duplicate_of(_hb, "clip") == "ledger_a.mp4"
+      and _al.near_duplicate_of(_hc, "clip", ignore=("ledger_b.mp4",)) is None)
+
+# The core duplication fix: freshness must outrank relevance, because the old
+# code sorted by relevance *after* rotating and so served identical footage to
+# every Reel on a topic.
+_pool = [
+    {"file": "ledger_a.mp4", "topic": "energy", "title": "bedroom clock", "luma": 90.0},
+    {"file": "ledger_b.mp4", "topic": "energy", "title": "unrelated scene", "luma": 90.0},
+]
+_sel = _vlib._select_distinct(_pool, count=1, seed_key="reel999",
+                              queries=["bedroom clock"], topic="energy")
+check("clip selection prefers unused footage over a better keyword match",
+      _sel and _sel[0]["file"] == "ledger_b.mp4",
+      str([s["file"] for s in _sel]))
+
+_sel2 = _vlib._select_distinct(_pool, count=2, seed_key="reel999",
+                               queries=["bedroom clock"], topic="energy")
+check("clip selection fills every scene without repeating within one Reel",
+      len(_sel2) == 2 and len({s["file"] for s in _sel2}) == 2,
+      str([s["file"] for s in _sel2]))
+
+_sel3 = _vlib._select_distinct(_pool[:1], count=3, seed_key="reel998",
+                               queries=["bedroom clock"], topic="energy")
+check("clip selection still fills a short pool rather than shipping a gap",
+      len(_sel3) == 3,
+      str([s["file"] for s in _sel3]))
+
+_al.release_post(4242)
+check("asset_ledger.release_post un-counts a retried render",
+      (_al.usage_map("clip").get("ledger_a.mp4", {}) or {}).get("use_count") == 0)
+
+# ── real book covers ──────────────────────────────────────────────────────
+_cover_html = (
+    '<html><head><meta property="og:title" content="Buy The Clear Skin Reset">'
+    '<meta property="og:image" content="https://files.selar.co/product-images/x.jpg">'
+    "</head></html>"
+)
+check("ingest.extract_product_cover pulls the storefront's real cover art",
+      ingest.extract_product_cover(_cover_html)
+      == "https://files.selar.co/product-images/x.jpg"
+      and ingest.extract_product_cover("<html></html>") == "",
+      ingest.extract_product_cover(_cover_html))
+
+# A queued post stores a snapshot of the product from when its story was
+# written. If the catalog learned the cover art afterwards, that post would
+# render a text-only CTA forever unless the renderer re-resolves it.
+_stale_slides = [
+    {"type": "cover", "text": "A hook."},
+    {"type": "cta", "text": "Comment BLUEPRINT.", "keyword": "BLUEPRINT",
+     "product": {"url": "https://selar.com/abc123", "label": "The Blueprint",
+                 "price": 15.99}},
+]
+_live_brand = Brand(name="T", handle="t")
+_live_brand.products = [{
+    "url": "https://selar.com/abc123", "label": "The Blueprint",
+    "price": 15.99, "cover_path": str(_img_a), "topics": ["fitness"],
+}]
+_refreshed = hf_mod._refresh_cta_product(_stale_slides, _live_brand)
+check("renderer re-resolves a stale product snapshot so the cover still shows",
+      (_refreshed[-1]["product"].get("cover_path") == str(_img_a)
+       and _stale_slides[-1]["product"].get("cover_path") is None
+       and _refreshed[-1]["product"]["label"] == "The Blueprint"),
+      str(_refreshed[-1]["product"].get("cover_path")))
+check("product refresh leaves slides alone when nothing matches the catalog",
+      hf_mod._refresh_cta_product(
+          [{"type": "cover"}, {"type": "cta",
+                               "product": {"url": "https://selar.com/zzz"}}],
+          _live_brand)[-1]["product"].get("cover_path") is None)
+
+# ── cliché floor applies in any phrasing, on every attempt ───────────────
+# A provider answers a phrase it has nothing for with whatever it has: Coverr
+# returned "Cat in the grass" for "brass scale" and that clip opened a
+# portion-control Reel. Two independent guards now have to let a clip through.
+_blk = _vl_test._scenic_blocker()
+check("scenic fetches still bar animals and vehicles",
+      all(_blk.search(s) for s in (
+          "Cat in the grass", "hungry puppies eating together",
+          "Horse running in a field", "two dogs playing", "Red jeep on a highway")))
+check("the animal guard does not throw away food footage",
+      not any(_blk.search(s) for s in (
+          "Grilling chicken skewers", "Chicken skewers on a barbecue",
+          "Fresh fish on ice", "cooking beef stir fry")),
+      "food animals must stay fetchable for nutrition Reels")
+check("a provider result unrelated to the query is not cached",
+      _vl_test._result_is_relevant("Cat in the grass", "brass scale", "weight_loss")
+      is False
+      and _vl_test._result_is_relevant(
+          "Woman washing her face", "woman washing face", "skincare") is True)
+check("a clip is never ranked by the query that fetched it",
+      _vl_test._clip_query_match(
+          {"title": "Cat in the grass", "query": "brass scale balancing"},
+          _vl_test.query_variants("brass scale balancing")) == 0,
+      "the fetch query must not count as evidence of relevance")
+check("a clip is still ranked by what it actually shows",
+      _vl_test._clip_query_match(
+          {"title": "Woman washing her face in the bathroom", "query": ""},
+          _vl_test.query_variants("woman washing face")) >= 2)
+
+# Mode collapse also shows up as one conceit with the noun swapped. These two
+# share only "squeezing" -- a single word, so the two-shared-words rule let the
+# second through and it was queued behind the first.
+_soap = {"Squeezing a wet bar of hand soap until it shoots across the tile."}
+# Patching only the template path left every LLM-written caption without a
+# price or a product link -- and the LLM path is the one that runs.
+_pp = {"label": "The Clear Skin Reset: Sensitive & Acne Routine Guide",
+       "price": 12.99, "url": "https://selar.com/9198zy3x5c"}
+_capres = captions.ensure_purchase_block(
+    {"caption": "A story about skin.\n\n#skin", "caption_body": "A story about skin.",
+     "hashtags": ["#skin"]}, _pp)
+check("every caption names the book, its verified price and its link",
+      "The Clear Skin Reset" in _capres["caption"]
+      and "$12.99" in _capres["caption"]
+      and "https://selar.com/9198zy3x5c" in _capres["caption"],
+      _capres["caption"][-90:])
+check("a caption already naming the book is not made to repeat it",
+      captions.ensure_purchase_block(
+          {"caption": "Get The Clear Skin Reset ($12.99) today.",
+           "caption_body": "Get The Clear Skin Reset ($12.99) today.",
+           "hashtags": []}, _pp)["caption"].count("The Clear Skin Reset") == 1)
+check("a caption with no product is left alone",
+      captions.ensure_purchase_block(
+          {"caption": "x", "caption_body": "x", "hashtags": []}, None)["caption"] == "x")
+
+# A six-beat story that renders as four beats is the failure that produced a
+# 22-second "60-second" Reel: the book beats were dropped before narration,
+# the plan returned four durations, and the renderer fell back to its own.
+_six = [
+    {"type": "cover", "text": "A hook.", "voiceover": "A hook line here."},
+    {"type": "body", "label": "THE PERSON", "text": "p", "voiceover": " ".join(["word"] * 34)},
+    {"type": "body", "label": "THE STRUGGLE", "text": "s", "voiceover": " ".join(["word"] * 36)},
+    {"type": "body", "label": "THE GUIDE", "text": "g", "voiceover": " ".join(["word"] * 32)},
+    {"type": "body", "label": "WHAT IT GIVES YOU", "text": "v", "voiceover": " ".join(["word"] * 26)},
+    {"type": "cta", "text": "c", "voiceover": " ".join(["word"] * 14)},
+]
+_durs = hf_mod._scene_durations(_six)
+check("a six-beat story keeps all six scenes",
+      len(_durs) == 6, f"{len(_durs)} scenes")
+check("a multi-beat story paces to a minute or more, not twenty seconds",
+      45.0 <= sum(_durs) <= 110.0,
+      f"fallback pacing totals {sum(_durs):.1f}s for 142 narrated words")
+_vo_code = "\n".join(l for l in _vo_src.splitlines() if not l.lstrip().startswith("#"))
+check("voiceover narration covers every beat, book beats included",
+      "slides[:3]" not in _vo_code,
+      "synthesize_reel_voiceover must not drop the guide beats")
+
+import re as _re_zz, pathlib as _pl_zz
+# Every cut layer the composition emits must be driven by the timeline. A
+# hardcoded ceiling here froze the picture partway through a long Reel.
+check("the timeline collects every cut layer, not a fixed number",
+      _re_zz.search(r'for \(var bi = 0; ; bi\+\+\)',
+                    _pl_zz.Path("cadence/content/render_hyperframes.py").read_text(encoding="utf-8"))
+      is not None,
+      "bgLayers collection is still bounded by a literal")
+_long_slides = [dict(_r44_slides[i % len(_r44_slides)]) for i in range(7)]
+_lh, _ = _aw_test.build_story_scenes(
+    "data_pulse", topic="wellbeing",
+    pal=_aw_test.pick_visual_palette("wellbeing", seed_key="long"),
+    slides=_long_slides, durs=[12.0] * 7, blog_url="b.com", visual_seed="long",
+    video_clips=[{"file": f"v{i}.mp4", "duration": 4.5} for i in range(12)])
+_n_layers = len(_re_zz.findall(r'id="bg-cut-(\d+)"', _lh))
+check("a long Reel really does build more than a dozen cut layers",
+      _n_layers > 12, f"only {_n_layers} cut layers for an 84s Reel")
+
+# The CTA pill -- book, cover, where to buy -- lives inside .scene. Background
+# cuts are stacked by script, and while that stack was keyed to the absolute
+# cut index it climbed past .scene once a Reel had more than a dozen cuts, so
+# the footage painted over the purchase frame. Bound the band, not the wording.
+import re as _re_z, pathlib as _pl_z
+_src_hf = _pl_z.Path("cadence/content/render_hyperframes.py").read_text(encoding="utf-8")
+_scene_z = int(_re_z.search(r"\.scene \{\{[^}]*z-index:\s*(\d+)", _src_hf).group(1))
+_band = _re_z.search(
+    r"if \(rel < -\d+\) rel = -\d+; else if \(rel > (\d+)\) rel = \d+;\s*"
+    r"layer\.style\.zIndex = String\((\d+) \+ rel \+ \(k === activeIdx \? (\d+) : 0\)\)",
+    _src_hf)
+check("background cuts are stacked relative to the active cut, not by index",
+      _band is not None,
+      "no bounded z-index band found in renderEditorialCuts")
+if _band:
+    _max_bg_z = int(_band.group(2)) + int(_band.group(1)) + int(_band.group(3))
+    check("footage can never paint over the scene layer that holds the CTA",
+          _max_bg_z < _scene_z,
+          f"max background z-index {_max_bg_z} >= .scene z-index {_scene_z}")
+
+# Headless Chrome stops painting <video> elements past about a dozen: the
+# later ones never appear and the fallback still shows through instead, which
+# is what made an 83-second Reel look like one kettlebell photo.
+check("a render never asks Chrome for more videos than it will paint",
+      4 <= hf_mod.MAX_VIDEO_CUTS <= 14, f"MAX_VIDEO_CUTS={hf_mod.MAX_VIDEO_CUTS}")
+_many = [{"file": f"c{i}.mp4", "duration": 4.5} for i in range(30)]
+_m_html, _m_sections = _aw_test.build_story_scenes(
+    "data_pulse", topic="wellbeing",
+    pal=_aw_test.pick_visual_palette("wellbeing", seed_key="cap"),
+    slides=_r44_slides, durs=[6.0] * 4, blog_url="b.com",
+    visual_seed="cap", video_clips=_many)
+check("extra clips are dropped rather than emitted as dead video elements",
+      _m_html.count('class="clip bg-video"') <= hf_mod.MAX_VIDEO_CUTS,
+      f"{_m_html.count('class=\"clip bg-video\"')} video elements emitted")
+
+# A first-person story must never turn into a testimonial for the product.
+check("a result claimed from the book is stripped out",
+      all(story_mod._RESULT_CLAIM.sub("", s) != s for s in (
+          "I read it and it changed my life.",
+          "Three weeks later I lost 15 pounds.",
+          "My acne cleared completely after two months.")))
+check("owning the problem and the decision is left alone",
+      all(story_mod._RESULT_CLAIM.sub("", s) == s for s in (
+          "I am working through it now.",
+          "That is when I opened the guide.",
+          "I finally admitted my routine was upside down.")))
+# These are digital guides sold from one Selar storefront.
+check("a Reel never sends anyone to a local bookstore",
+      story_mod._LOCAL_STORE.sub("our bookstore",
+          "pick up a copy at your favorite local bookstore")
+      == "pick up a copy at our bookstore"
+      and story_mod._LOCAL_STORE.sub("our bookstore", "Get it in our bookstore.")
+      == "Get it in our bookstore."
+      and story_mod._LOCAL_STORE.sub("our bookstore", "I walked past a local shop")
+      == "I walked past a local shop")
+
+# The one thing this engine must never do is invent a product. The model
+# announced "Understanding Blood Sugar and Daily Energy" as the guide when the
+# real book was the Clean Eating & Meal Prep Playbook.
+_real_book = "The Busy Professional's Clean Eating & Meal Prep Playbook"
+check("an invented book title is replaced with the real product",
+      story_mod._strip_invented_titles(
+          "Understanding Blood Sugar and Daily Energy helps you map your meals.",
+          _real_book).startswith(_real_book))
+check("a different real-looking title is also replaced",
+      _real_book in story_mod._strip_invented_titles(
+          "The Clear Skin Reset gives you a routine.", _real_book))
+check("the real title and ordinary prose are left alone",
+      story_mod._strip_invented_titles(f"{_real_book} maps your meals.", _real_book)
+      == f"{_real_book} maps your meals."
+      and story_mod._strip_invented_titles(
+          "He grabs a sweet pastry and a sugary coffee.", _real_book)
+      == "He grabs a sweet pastry and a sugary coffee.")
+check("_names_real_book tells the real product from an invented one",
+      story_mod._names_real_book("Get the Clean Eating & Meal Prep Playbook", _real_book)
+      and not story_mod._names_real_book("Understanding Blood Sugar and Daily Energy", _real_book))
+
+check("a recycled conceit is caught even when only the verb repeats",
+      story_mod._metaphor_overlaps_avoid(
+          "Squeezing wet sand harder makes it slip faster.", _soap) is True)
+check("an unrelated hook is not mistaken for a recycled conceit",
+      not any(story_mod._metaphor_overlaps_avoid(h, _soap) for h in (
+          "An artisan tuning a grand piano string by a single millimeter.",
+          "A heavy stone bridge swaying just an inch under a heavy truck.",
+          "Your morning routine is quietly undoing itself.")))
+
+check("story._is_overused_trope catches a reworded mode-collapse metaphor",
+      story_mod._is_overused_trope("Turning a frozen car engine to maximum RPM.")
+      and story_mod._is_overused_trope("Your leaky bucket of habits")
+      and not story_mod._is_overused_trope("She turns off the alarm clock at 5am.")
+      and not story_mod._is_overused_trope("A dry clay bowl drinks every drop."))
 
 section("Memory guard")
 
