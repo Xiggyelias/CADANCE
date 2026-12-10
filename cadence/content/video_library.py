@@ -12,6 +12,7 @@ import hashlib
 import json
 import pathlib
 import re
+from functools import lru_cache
 import shutil
 import subprocess
 import time
@@ -239,6 +240,75 @@ _OFF_TOPIC_TITLE = re.compile(
 _HARD_BLOCK_TITLE = re.compile(
     r"(?i)\b(wedding|bride|casino|cigarette|beer|wine|vodka|whiskey|gambling)\b"
 )
+# `allow_scenic` admits landscapes and objects for a metaphorical hook. Before
+# this split it relaxed the whole off-topic filter, so a search for "brass
+# scale" opened a portion-control Reel with "Cat in the grass".
+# Food animals (chicken, fish, beef...) are deliberately absent: "Grilling
+# chicken skewers" is exactly right for a nutrition Reel, and an earlier
+# version of this list threw it away along with the cat.
+_CREATURE_WORDS = (
+    "horse", "pony", "dog", "puppy", "cat", "kitten", "pet", "bird",
+    "monkey", "lion", "tiger", "bear", "deer", "squirrel", "insect", "spider",
+    "jeep", "car", "truck", "lorry", "motorbike", "motorcycle", "scooter",
+    "tractor", "traffic", "highway", "motorway",
+)
+
+
+def _plural_alt(word: str) -> str:
+    """word|words, with the y -> ies form when it applies."""
+    if word.endswith("y") and not word.endswith(("ay", "ey", "oy", "uy")):
+        return f"{word}|{word[:-1]}ies"
+    if word.endswith(("s", "sh", "ch", "x", "z")):
+        return f"{word}|{word}es"
+    return f"{word}|{word}s"
+
+
+# Animals and vehicles are never the right illustration for a health Reel,
+# however abstract the scene phrase is. Plurals are generated rather than
+# listed, because the first version of this list had "puppy" but not
+# "puppies" and duly cached "hungry puppies eating together".
+_CREATURE_TITLE = re.compile(
+    r"\b(" + "|".join(_plural_alt(w) for w in _CREATURE_WORDS) + r")\b",
+    re.IGNORECASE,
+)
+
+
+@lru_cache(maxsize=1)
+def _scenic_blocker() -> re.Pattern[str]:
+    """Blocker for a query-driven fetch: vice and creatures stay barred.
+
+    Built from the two source patterns with their inline (?i) stripped, since
+    an inline flag is only legal at the very start of a combined pattern.
+    """
+    parts = [
+        pat.pattern.replace("(?i)", "")
+        for pat in (_HARD_BLOCK_TITLE, _CREATURE_TITLE)
+    ]
+    return re.compile("|".join(f"(?:{s})" for s in parts), re.IGNORECASE)
+
+
+def _result_is_relevant(title: str, query: str, topic: str) -> bool:
+    """Does a provider's result actually have to do with what we asked for?
+
+    Stock search degrades to fuzzy nonsense when a library holds nothing for a
+    phrase: Coverr answers "brass scale" with "Cat in the grass". Caching that
+    under the query that fetched it is what let it be ranked, later, as the
+    best match for the very scene that triggered the fetch. Require a real
+    word in common with the query or the topic before it joins the pool.
+    """
+    if not query:
+        return True
+    hay = re.findall(r"[a-z]{4,}", str(title or "").lower())
+    if not hay:
+        return False
+    want = set(re.findall(r"[a-z]{4,}", str(query).lower()))
+    want |= set(re.findall(r"[a-z]{4,}", str(topic or "").replace("_", " ").lower()))
+    want -= _QUERY_STOPWORDS
+    if not want:
+        return True
+    return any(w in want for w in hay)
+
+
 _JSON_LD_RE = re.compile(
     r"<script[^>]+type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
     re.DOTALL | re.IGNORECASE,
@@ -407,8 +477,10 @@ def fetch_mixkit_topic(
                     break
                 if sid in have:
                     continue
-                blocker = _HARD_BLOCK_TITLE if allow_scenic else _OFF_TOPIC_TITLE
+                blocker = _scenic_blocker() if allow_scenic else _OFF_TOPIC_TITLE
                 if blocker.search(f"{title} {detail_url}"):
+                    continue
+                if not _result_is_relevant(title, query, topic):
                     continue
                 mp4_url = direct_mp4s[idx] if idx < len(direct_mp4s) else ""
                 if not mp4_url:
@@ -488,7 +560,7 @@ def fetch_topic(
                     -int(h.get("downloads") or 0),
                 )
             )
-            blocker = _HARD_BLOCK_TITLE if allow_scenic else _OFF_TOPIC_TITLE
+            blocker = _scenic_blocker() if allow_scenic else _OFF_TOPIC_TITLE
             for hit in hits:
                 if len(added) >= count:
                     break
@@ -497,6 +569,8 @@ def fetch_topic(
                 hit_title = str(hit.get("title") or "")
                 hit_url = str(hit.get("url") or "")
                 if blocker.search(f"{hit_title} {hit_url}"):
+                    continue
+                if not _result_is_relevant(hit_title, query, topic):
                     continue
                 sid = str(hit.get("id") or hit.get("objectID") or hit.get("playback_id") or "")
                 if not sid or sid in have:
@@ -606,7 +680,7 @@ def fetch_pexels_topic(
                         continue
                     raise exc
 
-            blocker = _HARD_BLOCK_TITLE if allow_scenic else _OFF_TOPIC_TITLE
+            blocker = _scenic_blocker() if allow_scenic else _OFF_TOPIC_TITLE
             for hit in hits:
                 if len(added) >= count:
                     break
@@ -616,6 +690,8 @@ def fetch_pexels_topic(
                 page_url = str(hit.get("url") or "")
                 alt = str(hit.get("alt") or query)
                 if blocker.search(f"{alt} {page_url}"):
+                    continue
+                if not _result_is_relevant(alt, query, topic):
                     continue
                 link, _w, _h = _pick_pexels_file(hit)
                 if not link:
@@ -653,7 +729,11 @@ def _rot_idx(seed: str, size: int) -> int:
 def _clip_query_match(row: dict[str, Any], queries: list[str]) -> int:
     if not queries:
         return 0
-    meta = f"{row.get('title') or ''} {row.get('query') or ''}".lower()
+    # Deliberately NOT row["query"]: that is the phrase this clip was fetched
+    # with, so counting it scores every clip a perfect match for the scene that
+    # pulled it in — including the junk a provider returned for a phrase it had
+    # nothing for. Judge a clip by what it is.
+    meta = str(row.get("title") or "").lower()
     words = {w for q_str in queries for w in re.findall(r"[a-z]{4,}", q_str.lower())}
     return sum(1 for w in words if w in meta)
 

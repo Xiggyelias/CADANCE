@@ -1865,10 +1865,10 @@ finally:
 # Stock libraries match literal tags, so an evocative scene phrase returns
 # zero hits. Broadening must walk from the exact phrase down to a bare noun.
 _qv = _vlib.query_variants("dim bedroom clock")
-check("video_library.query_variants broadens a scene phrase down to plain nouns",
+check("_vl_test.query_variants broadens a scene phrase down to plain nouns",
       _qv[0] == "dim bedroom clock" and "bedroom" in _qv and "clock" in _qv,
       str(_qv))
-check("video_library.query_variants drops stopwords and returns nothing for junk",
+check("_vl_test.query_variants drops stopwords and returns nothing for junk",
       "chopping vegetables" in _vlib.query_variants("chopping the fresh vegetables")
       and _vlib.query_variants("   ") == [],
       str(_vlib.query_variants("chopping the fresh vegetables")))
@@ -1979,6 +1979,34 @@ check("product refresh leaves slides alone when nothing matches the catalog",
           _live_brand)[-1]["product"].get("cover_path") is None)
 
 # ── cliché floor applies in any phrasing, on every attempt ───────────────
+# A provider answers a phrase it has nothing for with whatever it has: Coverr
+# returned "Cat in the grass" for "brass scale" and that clip opened a
+# portion-control Reel. Two independent guards now have to let a clip through.
+_blk = _vl_test._scenic_blocker()
+check("scenic fetches still bar animals and vehicles",
+      all(_blk.search(s) for s in (
+          "Cat in the grass", "hungry puppies eating together",
+          "Horse running in a field", "two dogs playing", "Red jeep on a highway")))
+check("the animal guard does not throw away food footage",
+      not any(_blk.search(s) for s in (
+          "Grilling chicken skewers", "Chicken skewers on a barbecue",
+          "Fresh fish on ice", "cooking beef stir fry")),
+      "food animals must stay fetchable for nutrition Reels")
+check("a provider result unrelated to the query is not cached",
+      _vl_test._result_is_relevant("Cat in the grass", "brass scale", "weight_loss")
+      is False
+      and _vl_test._result_is_relevant(
+          "Woman washing her face", "woman washing face", "skincare") is True)
+check("a clip is never ranked by the query that fetched it",
+      _vl_test._clip_query_match(
+          {"title": "Cat in the grass", "query": "brass scale balancing"},
+          _vl_test.query_variants("brass scale balancing")) == 0,
+      "the fetch query must not count as evidence of relevance")
+check("a clip is still ranked by what it actually shows",
+      _vl_test._clip_query_match(
+          {"title": "Woman washing her face in the bathroom", "query": ""},
+          _vl_test.query_variants("woman washing face")) >= 2)
+
 check("story._is_overused_trope catches a reworded mode-collapse metaphor",
       story_mod._is_overused_trope("Turning a frozen car engine to maximum RPM.")
       and story_mod._is_overused_trope("Your leaky bucket of habits")
