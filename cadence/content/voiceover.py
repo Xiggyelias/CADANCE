@@ -39,22 +39,38 @@ TOPIC_VOICES: dict[str, str] = {
     "general":     "en-US-AndrewNeural",
 }
 
-DEFAULT_RATE = "+8%"
+DEFAULT_RATE = "+3%"
 PAUSE_GAP_S = 0.16
 
 # A silent beat before the first word. Long enough to read a hook, short enough
 # that nobody feels the film stall.
 LEAD_IN_S = 0.6
-BEAT_GAP_S = 0.10
-END_TAIL_S = 0.25
 
-# Scene-by-scene punchy conversational prosody: immediate opening hook energy ->
-# sharp twist -> buoyant release -> crisp invitation into the book
+# The breath between one point and the next, and the beat after the last word.
+#
+# These were 0.10s and 0.25s, which is what made the Reels feel rushed. The
+# visual timeline is derived from the narration, so a 0.10s gap means scene two
+# starts a tenth of a second after scene one stops speaking: the viewer is given
+# no moment to take the point before the next one lands, four times in a row.
+# Measured on a real synthesis, the scenes ran 3.29s, 3.70s, 4.78s and 7.83s
+# back to back - uneven lengths with nothing between them.
+#
+# 0.32s is a breath, not a stall; it costs about a second across a four-beat
+# Reel. The longer tail lets the closing line finish before the loop restarts
+# over the top of it, which a quarter of a second does not.
+BEAT_GAP_S = 0.32
+END_TAIL_S = 0.65
+
+# Scene-by-scene conversational prosody: opening energy -> turn -> release ->
+# invitation. These ran +7% to +10% on every beat, so every Reel was spoken
+# close to a tenth faster than the voice's natural pace - on top of the missing
+# gaps. Keeping a little lift on the hook and easing back through the body
+# reads as deliberate rather than hurried, and it costs about a second.
 _BEAT_PROSODY: tuple[tuple[str, str], ...] = (
-    ("+10%", "+1Hz"),
-    ("+9%", "+0Hz"),
-    ("+7%", "+2Hz"),
-    ("+9%", "+1Hz"),
+    ("+5%", "+1Hz"),
+    ("+3%", "+0Hz"),
+    ("+1%", "+2Hz"),
+    ("+2%", "+1Hz"),
 )
 
 

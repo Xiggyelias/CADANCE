@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     secret_key: str = Field("", alias="CADENCE_SECRET_KEY")
     db_path: str = Field("./data/cadence.db", alias="CADENCE_DB_PATH")
     media_dir: str = Field("./data/media", alias="CADENCE_MEDIA_DIR")
+    scenes_dir: str = Field("", alias="CADENCE_SCENES_DIR")
     mongo_url: str = Field(
         "",
         validation_alias=AliasChoices(
@@ -79,7 +80,9 @@ class Settings(BaseSettings):
 
     # llm
     # Optional model calls are off unless an operator explicitly opts in.
-    ai_enabled: bool = Field(False, alias="CADENCE_AI_ENABLED")
+    # On. The offline template engine still backs every call, so a missing
+    # key or a refusing provider costs nothing but the model's contribution.
+    ai_enabled: bool = Field(True, alias="CADENCE_AI_ENABLED")
     llm_provider: str = Field("offline", alias="CADENCE_LLM_PROVIDER")
     anthropic_api_key: str = Field("", alias="ANTHROPIC_API_KEY")
     anthropic_model: str = Field("claude-opus-5", alias="ANTHROPIC_MODEL")
@@ -87,13 +90,28 @@ class Settings(BaseSettings):
     openai_base_url: str = Field("https://api.openai.com/v1", alias="OPENAI_BASE_URL")
     openai_model: str = Field("gpt-4o-mini", alias="OPENAI_MODEL")
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-3.1-flash-lite", alias="GEMINI_MODEL")
+    # The pinned gemini-3.1-flash-lite answers 503 "currently experiencing
+    # high demand" and did so on every retry, while gemini-flash-lite-latest
+    # answered first time. The alias is the point: Google keeps it pointed at
+    # a flash-lite that is actually being served, so this does not rot the
+    # next time a pinned preview is retired or saturated.
+    gemini_model: str = Field("gemini-flash-lite-latest", alias="GEMINI_MODEL")
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
 
-    # Free keys from pexels.com/api and coverr.co. Only the media library fetchers
-    # read them; without keys Cadence keeps using bundled scenes & photos.
+    # Free keys from pexels.com/api, coverr.co and pixabay.com/api/docs. Only the
+    # media library fetchers read them; without keys Cadence keeps using bundled
+    # scenes & photos. Pexels has paused new key issuance, so on a fresh account
+    # PEXELS_API_KEY cannot be obtained and Pixabay is the way in: one key, and
+    # it serves both the photographs and the clips.
     pexels_api_key: str = Field("", alias="PEXELS_API_KEY")
     coverr_api_key: str = Field("", alias="COVERR_API_KEY")
+    pixabay_api_key: str = Field("", alias="PIXABAY_API_KEY")
+
+    # Video b-roll instead of stills. Off until it has been watched coming out
+    # of the real renderer: HyperFrames composites video happily, but a clip
+    # that has not buffered renders as a black frame rather than an error, so
+    # this is not a flag to turn on blind.
+    scene_video: bool = Field(False, alias="CADENCE_SCENE_VIDEO")
     groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
 
     # media
@@ -142,6 +160,34 @@ class Settings(BaseSettings):
     @property
     def assets_path(self) -> pathlib.Path:
         return ROOT / "cadence" / "assets"
+
+    @property
+    def packaged_scenes_path(self) -> pathlib.Path:
+        """The scenes that ship inside the image. Read-only in a container."""
+        return ROOT / "cadence" / "assets" / "scenes"
+
+    @property
+    def scenes_path(self) -> pathlib.Path:
+        """Where the scene library lives, including anything fetched.
+
+        It defaults to the packaged directory, which is right for a checkout
+        and wrong for the container: there /app/cadence/assets is owned by root
+        and the process runs as `cadence`, so every fetched photo failed with
+        "[Errno 13] Permission denied" and the pool never grew. It also sits in
+        an image layer, so even a writable copy would be discarded on the next
+        deploy. Pointing this at the data volume fixes both at once.
+        """
+        raw = str(self.scenes_dir or "").strip()
+        p = pathlib.Path(raw) if raw else (ROOT / "cadence" / "assets" / "scenes")
+        if not p.is_absolute():
+            p = ROOT / p
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # A read-only location is still worth reporting through the normal
+            # path rather than crashing config.
+            pass
+        return p
 
     @property
     def web_path(self) -> pathlib.Path:

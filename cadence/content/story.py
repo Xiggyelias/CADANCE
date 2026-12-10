@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from . import hooks as psych_hooks
+from ..db import log_event
 
 
 # What goes on frame one is a category the viewer recognises, never this
@@ -145,6 +146,58 @@ def _short_clause(text: str, *, max_words: int = 12, punctuate: bool = True, gra
     return out
 
 
+_DANGLING_ANSWER = re.compile(
+    r"(?i)^(?:yes|no|yep|nope|absolutely|definitely|not really|it depends)\s*[,:-]+\s*")
+
+
+def _standalone(text: str) -> str:
+    """Drop a bare Yes/No opener when the question is not on screen.
+
+    FAQ atoms store some answers whole, so a beat can arrive reading "No,
+    visual guidelines like using your hand to estimate portions...". The
+    viewer never saw the question, so the line opens by answering nothing.
+    Removing the affirmative leaves the sentence that was always the point.
+    """
+    clean = " ".join(str(text or "").split())
+    stripped = _DANGLING_ANSWER.sub("", clean, count=1)
+    if not stripped or stripped == clean:
+        return clean
+    return stripped[0].upper() + stripped[1:]
+
+
+def _beat_support(atom: dict[str, Any], beat_text: str, *, max_words: int = 12) -> str:
+    """The atom's own support line, or nothing.
+
+    Every beat used to put `_short_clause(text)` here, which is a truncated
+    prefix of the line already on screen: the viewer read the same sentence
+    twice, once whole and once cut off, and the Reel went flat. Atoms carry
+    their own `support` - for an FAQ atom the text is the question and the
+    support is the answer - so that is the second line, and when there is no
+    distinct one the beat shows nothing rather than an echo.
+    """
+    extra = " ".join(str(atom.get("support") or "").split())
+    if not extra:
+        return ""
+    body = psych_hooks._norm(beat_text)
+    cand = psych_hooks._norm(extra)
+    if not cand or cand == body or cand in body or body.startswith(cand):
+        return ""
+    return _short_clause(extra, max_words=max_words, punctuate=True)
+
+
+def _beat_voice(atom: dict[str, Any], beat_text: str, *, max_words: int = 13) -> str:
+    """What the beat says out loud.
+
+    A question read aloud over the same question on screen answers nothing, so
+    when the atom holds the answer in its support the narration speaks that and
+    lets the screen keep the question. Otherwise it narrates the text as before.
+    """
+    extra = " ".join(str(atom.get("support") or "").split())
+    if extra and beat_text.rstrip().endswith("?"):
+        return _spoken_beat(extra, max_words=max_words)
+    return _spoken_beat(beat_text, max_words=max_words)
+
+
 def _extract_stat_badge(atoms: list[dict[str, Any]]) -> str:
     """Pull a genuine source number/timeframe if present; return '' if none."""
     for a in atoms:
@@ -167,11 +220,61 @@ def _chip_phrase(text: str, fallback: str) -> str:
     return fallback
 
 
+_SUBORDINATOR = re.compile(
+    r"(?i)^(?:when|if|while|because|although|though|unless|after|before|since|"
+    r"whenever|whereas|whether|once|despite|rather\s+than|in\s+case|"
+    r"so\s+that|as)(?![A-Za-z])")
+
+
+# A hook that trails off into a bare auxiliary says nothing: "...too
+# drastically or do not." is what is left when a trim lands mid-comparison.
+_TRAILING_STUB = re.compile(
+    r"(?i)[,;]?\s+(?:or|and|but)\s+(?:do|does|did|is|are|was|were|can|will|"
+    r"would|should|may|might|have|has|had)\s+not[.!?]?$")
+
+
+def _complete_hook(hook: str) -> str:
+    """Make the first frame a finished thought, or leave it alone.
+
+    Two shapes reach the screen broken, and both were visible on the dashboard:
+    "While reducing caloric intake is a necessary component of weight loss." is
+    a subordinate clause with nothing attached, and "Increased hunger often
+    happens if you cut calories too drastically or do not." trails off into a
+    bare auxiliary. Repairing beats rejecting - a held post is one less post -
+    so take the main clause where there is one and drop the stub where there
+    is not.
+    """
+    text = " ".join(str(hook or "").split())
+    if not text:
+        return ""
+    text = _standalone(text)
+    stubbed = _TRAILING_STUB.sub("", text).strip()
+    if stubbed and len(stubbed.split()) >= 4 and stubbed != text:
+        text = stubbed if stubbed.endswith((".", "!", "?")) else stubbed + "."
+    if _SUBORDINATOR.match(text) and "," in text:
+        head, _, tail = text.partition(",")
+        tail = tail.strip()
+        if tail and len(tail.split()) >= 4 and not _SUBORDINATOR.match(tail):
+            text = tail[0].upper() + tail[1:]
+    return text
+
+
 def _spoken_beat(text: str, lead: str = "", *, max_words: int = 14) -> str:
     """Build crisp spoken voiceover for a scene (never blank silence)."""
     core = _short_clause(text, max_words=max_words, punctuate=True)
     if not core:
         return ""
+    # _short_clause breaks at the first comma, which on a sentence that opens
+    # with a subordinate clause hands back the setup and throws away the point:
+    # "When your skin barrier is severely damaged or cracked." is a condition
+    # with nothing attached to it, and it was being spoken aloud as a whole
+    # beat. Where the main clause follows the comma, say that instead.
+    if _SUBORDINATOR.match(core):
+        rest = str(text or "").split(",", 1)
+        if len(rest) == 2 and rest[1].strip():
+            main = _short_clause(rest[1], max_words=max_words, punctuate=True)
+            if main and len(main.split()) >= 4 and not _SUBORDINATOR.match(main):
+                core = main[0].upper() + main[1:]
     if lead and len((lead + " " + core).split()) <= 18:
         return f"{lead} [pause] {core}"
     return core
@@ -237,10 +340,34 @@ def _loop_closing_vo(
     product: dict[str, Any] | None,
     keyword: str,
     rng: random.Random,
+    hook: str = "",
 ) -> str:
-    """Use the source payoff as the ending; never add a new health claim."""
-    del topic, product, keyword, rng
-    return _short_clause(payoff_text, max_words=13, punctuate=True)
+    """End on the source payoff, then ask for the comment.
+
+    The closing pill has always been on screen and has never been said. A
+    viewer watching with the sound on and their eyes half elsewhere - which is
+    most of them - got no prompt at all, and the comment-to-DM funnel is the
+    only thing in this system that turns a view into a reader. Saying it costs
+    four words.
+
+    What it does not do is make a claim. The ask is worded exactly as the pill
+    reads, so the spoken line and the frame agree, and neither says the guide
+    is free or promises a result: the books are paid, and the DM that follows
+    tells the whole truth about that. No new health claim is added here, which
+    is the rule this function was written to keep.
+    """
+    del topic, product, rng
+    ending = _short_clause(payoff_text, max_words=13, punctuate=True)
+    key = " ".join(str(keyword or "").split()).upper()
+    if not ending or not key or len(key.split()) > 1:
+        return ending
+    # The ask used to be "Comment X for the guide" whatever the Reel had just
+    # done. After a question that reads as a non-sequitur - the viewer was
+    # asked something, never told the answer, and then handed an unrelated
+    # word. Name what the comment gets them, so the close answers the open.
+    if str(hook or "").strip().endswith("?"):
+        return f'{ending} Comment "{key}" and I will send you the answer.'
+    return f'{ending} Comment "{key}" for the guide.'
 
 
 def craft_reel_story(
@@ -265,6 +392,25 @@ def craft_reel_story(
     del article_excerpt, prefer_article_variation
     if hook_style not in psych_hooks.styles():
         hook_style = "specificity"
+
+    # Ask the model for the script first. It is the only path that can open
+    # somewhere the article did not - a kitchen at six, cold tiles underfoot -
+    # and walk back to the point, which is what a stranger stays for. It
+    # validates its own output hard and returns nothing when it cannot, so
+    # everything below is still the answer whenever the model is off, rate
+    # limited, hallucinating or simply worse than the template.
+    try:
+        from . import story_llm
+        written = story_llm.craft(
+            topic=topic, article_title=article_title, atoms=atoms,
+            keyword=keyword, hook_style=hook_style,
+            avoid=sorted(avoid) if avoid else None,
+        )
+        if written:
+            return written
+    except Exception as exc:
+        log_event(f"LLM scriptwriter unavailable, using the template: {exc}",
+                  level="warn", scope="story")
     ordered = _order_atoms(atoms, hook_style)
     if len(ordered) < 2:
         return []
@@ -319,6 +465,7 @@ def craft_reel_story(
 
     # Always emit a cohesive 4-beat arc (cover + 2 distinct body beats + CTA takeaway)
     # matching HyperFrames Scenes 0-3 without repeating Beat 2 verbatim on the Book scene.
+    three_beat = False
     if len(story_atoms) >= 3:
         b1_atom, b2_atom, b3_atom = story_atoms[0], story_atoms[1], story_atoms[2]
     else:
@@ -328,13 +475,23 @@ def craft_reel_story(
                 and len(b2_sents[1].split()) >= 5):
             b2_atom = {**b2_atom, "text": b2_sents[0].strip()}
             b3_text_fallback = b2_sents[1].strip()
+            b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
         else:
-            # A generic topic-level line is not a source-backed takeaway and
-            # can make a thin article sound like it promised a result it never
-            # explained. Skip this candidate; the planner will try another
-            # article with enough distinct material for a complete Reel.
-            return []
-        b3_atom = {**b2_atom, "kind": "step", "text": b3_text_fallback}
+            # Nothing to split, so there is no honest third beat here: padding
+            # one out of a topic-level line would make a thin article sound
+            # like it promised a result it never explained.
+            #
+            # That is not a reason to throw the article away, which is what
+            # this used to do. An `identity` or `myth` cover is the source
+            # sentence itself - `build` returns the fact verbatim on purpose,
+            # to avoid an "if this is you" preamble - so a three-atom article
+            # spends one atom on the cover and has two left, and every one of
+            # them was being discarded for want of a fourth. Three scenes is a
+            # whole Reel: the catch, the fix, the takeaway. It is also easier
+            # to hold than four, because there is less to read in the same
+            # fifteen seconds. Emit it and let the second beat close the loop.
+            three_beat = True
+            b3_atom = b2_atom
 
     payoff_atom = b3_atom
 
@@ -382,13 +539,18 @@ def craft_reel_story(
     if not hook or not psych_hooks.first_frame_ok(hook)[0]:
         return []
 
+    # The first frame has the same problem as the body beats when the atom it
+    # came from stored a whole answer: "Yes, plant-based eating aligns with..."
+    # opens the Reel by agreeing with nobody.
+    hook = _complete_hook(hook)
+
     topic_key = str(topic or "general").strip().lower()
     header_kicker = _TOPIC_TAGS.get(
         topic_key, topic_key.replace("_", " ").upper() or "HEALTH")
 
-    b1_text = str(b1_atom.get("text") or "").strip()
-    b2_text = str(b2_atom.get("text") or "").strip()
-    b3_text = str(payoff_atom.get("text") or "").strip()
+    b1_text = _standalone(b1_atom.get("text") or "")
+    b2_text = _standalone(b2_atom.get("text") or "")
+    b3_text = _standalone(payoff_atom.get("text") or "")
 
     b1_head = _short_clause(b1_text, max_words=10, punctuate=False)
     b2_head = _short_clause(b2_text, max_words=10, punctuate=False)
@@ -423,15 +585,18 @@ def craft_reel_story(
 
     hook_vo = _short_clause(hook, max_words=16, punctuate=True)
 
-    vo_1 = _spoken_beat(b1_text, max_words=13)
-    vo_2 = _spoken_beat(b2_text, max_words=13)
-    vo_3 = _loop_closing_vo(b3_text, topic=topic, product=product, keyword=keyword, rng=rng)
+    vo_1 = _beat_voice(b1_atom, b1_text)
+    vo_2 = _beat_voice(b2_atom, b2_text)
+    vo_3 = _loop_closing_vo(b3_text, topic=topic, product=product,
+                            keyword=keyword, rng=rng, hook=hook)
 
     slides: list[dict[str, Any]] = [
         {
             "type": "cover",
             "text": hook,
-            "support": b1_head or (source_title if source_title.lower() != hook.lower() else ""),
+            # Never b1_head: that is the next beat's opening words, and showing
+            # them under the hook spends the first point before the hook lands.
+            "support": source_title if source_title.lower() != hook.lower() else "",
             "kicker": header_kicker,
             "chapter": header_kicker,
             "voiceover": hook_vo,
@@ -444,7 +609,7 @@ def craft_reel_story(
             "index": 1,
             "label": "STEP 01" if hook_style == "number" else _KIND_LABELS.get(str(b1_atom.get("kind") or ""), "THE INSIGHT"),
             "text": b1_text,
-            "support": b1_head,
+            "support": _beat_support(b1_atom, b1_text),
             "voiceover": vo_1,
             "source_kind": str(b1_atom.get("kind") or "quote"),
             "source_quality": _quality(b1_atom),
@@ -457,7 +622,7 @@ def craft_reel_story(
             "index": 2,
             "label": "STEP 02" if hook_style == "number" else _KIND_LABELS.get(str(b2_atom.get("kind") or ""), "THE SHIFT"),
             "text": b2_text,
-            "support": b2_head,
+            "support": _beat_support(b2_atom, b2_text),
             "voiceover": vo_2,
             "source_kind": str(b2_atom.get("kind") or "tip"),
             "source_quality": _quality(b2_atom),
@@ -473,7 +638,7 @@ def craft_reel_story(
                 else ("YOUR NEXT MOVE" if payoff_is_action else "KEY TAKEAWAY")
             ),
             "text": _short_clause(b3_text, max_words=13, punctuate=True) or b3_head,
-            "support": b3_head,
+            "support": _beat_support(payoff_atom, b3_text),
             "voiceover": vo_3,
             "source_kind": str(payoff_atom.get("kind") or "tip"),
             "source_quality": _quality(payoff_atom),
@@ -482,4 +647,11 @@ def craft_reel_story(
             "keyword": keyword,
         },
     ]
+    if three_beat:
+        # Beat two and the takeaway are the same atom here, and a scene that
+        # repeats the one before it is read as padding. Drop the duplicate and
+        # let the takeaway land second.
+        slides = [s for s in slides
+                  if not (s.get("type") == "body" and s.get("index") == 2)]
+        slides[-1]["index"] = 2
     return slides

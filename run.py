@@ -7,7 +7,9 @@
   python run.py connect <token>        connect Instagram from one token (--probe to test only)
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
-  python run.py fetch-scenes           grow the licensed scene photo pool (--topic X --count N)
+  python run.py fetch-scenes           grow the licensed scene pool (--topic X --count N [--video|--coverr])
+  python run.py import-scenes          import downloaded files (--topic X --from DIR --source unsplash)
+  python run.py dm-rules               show the comment-to-DM rules (--rebuild to refresh their links)
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
   python run.py report [handle]        print executive Pitch & Results summary (--save)
@@ -27,6 +29,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 import pathlib
 
@@ -312,6 +315,134 @@ def _opener_luma(media_first: str) -> float | None:
         return round(ImageStat.Stat(img.convert("L")).mean[0], 1)
     except Exception:
         return None
+
+
+def cmd_rewrite_queue(limit: int = 0, *, check_only: bool = False) -> int:
+    """Rewrite queued Reels whose script was stitched before the model existed.
+
+    Pushing the scriptwriter does not touch work already in the queue. Those
+    posts carry finished slides, so nothing re-crafts them: they sit there and
+    publish with the opening they were born with. That is how a card reading
+    "Whether you are adjusting your nutrition or ramping up your daily
+    activity." - a subordinate clause with no main clause - reached the queue
+    approved at 91%.
+
+    The editorial gate is not the test here. The queue's openings pass it and
+    are still flat, because "Can drinking more water cure acne?" is a question
+    anyone could ask and no one stops scrolling for. So this does not look for
+    broken posts; it looks for posts the model never wrote, and offers each one
+    to it.
+
+    A post is replaced only when the model returns a script that passes the
+    gate and does not collide with another post's story. When it declines, or
+    writes something no better, the post is left exactly as it is - this can
+    improve the queue, never degrade it.
+    """
+    from cadence.db import ex, jdump, jload, q, q1, rows_to_dicts
+    from cadence.content import captions, hashtags, story, strategy, virality
+    from cadence.pipeline import brand_for
+
+    rows = rows_to_dicts(q(
+        """SELECT * FROM posts WHERE format='reel'
+               AND status NOT IN ('published','failed','skipped')
+           ORDER BY id ASC"""))
+    stale = []
+    for post in rows:
+        slides = jload(post.get("slides_json"), [])
+        if slides and not any(s.get("written_by") == "llm" for s in slides):
+            stale.append(post)
+    if limit > 0:
+        stale = stale[:limit]
+
+    if not stale:
+        print("  Every queued Reel already has a written script.")
+        return 0
+    print(f"  {len(stale)} queued Reel(s) still carry a stitched script.")
+    if check_only:
+        for post in stale:
+            slides = jload(post.get("slides_json"), [])
+            head = str((slides[0] or {}).get("text") or "")[:66] if slides else ""
+            print(f"    #{post['id']}  {head}")
+        return 0
+
+    rewritten = left = 0
+    for post in stale:
+        post_id = int(post["id"])
+        account_id = int(post["account_id"])
+        # q1 hands back a sqlite3.Row, and brand_for wants a mapping.
+        account_row = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
+        account = dict(account_row) if account_row else None
+        art_id = post.get("article_id")
+        if not account or not art_id:
+            left += 1
+            continue
+        art = q1("SELECT id, title, excerpt FROM articles WHERE id=?", (int(art_id),))
+        atoms = rows_to_dicts(q(
+            """SELECT * FROM atoms WHERE account_id=? AND article_id=?
+               ORDER BY used_count ASC, quality DESC""",
+            (account_id, int(art_id))))
+        if not art or len(atoms) < 3:
+            left += 1
+            continue
+
+        brand = brand_for(account)
+        topic = str(post.get("topic") or "nutrition")
+        product = brand.product_for_topic(topic)
+        keyword = strategy._keyword_for(account_id, brand, topic, product)
+        hook_style = str(post.get("hook_style") or "specificity")
+        try:
+            slides = story.craft_reel_story(
+                topic=topic, article_title=str(art["title"] or ""),
+                article_excerpt=str(art["excerpt"] or ""), atoms=atoms,
+                product=product, keyword=keyword, seed_idx=post_id,
+                hook_style=hook_style,
+                avoid=strategy._recent_cover_lines(account_id),
+            )
+        except Exception as exc:
+            print(f"    #{post_id} left alone: {exc}")
+            left += 1
+            continue
+
+        # Only the model's work replaces anything. A template rebuild here
+        # would churn the queue and change nothing the viewer would notice.
+        if not slides or not any(s.get("written_by") == "llm" for s in slides):
+            left += 1
+            continue
+
+        copy = captions.compose(
+            brand=brand, topic=topic, hook_style=hook_style,
+            headline=str(slides[0].get("text") or ""),
+            points=[str(s.get("text") or "") for s in slides[1:] if s.get("text")],
+            cta_keyword=keyword, product=product,
+            avoid_tags=hashtags.recent_tags(account_id), seed=post_id,
+        )
+        caption = str(copy.get("caption") or post.get("caption") or "")
+        if virality.editorial_issues(slides, caption):
+            left += 1
+            continue
+        fp = strategy._story_fingerprint(slides, str(slides[0].get("text") or ""),
+                                         topic, fmt="reel")
+        if q1("SELECT id FROM posts WHERE account_id=? AND story_fp=? AND id!=?",
+              (account_id, fp, post_id)):
+            left += 1
+            continue
+
+        # Media goes with the script. The old file illustrates the old opening,
+        # and leaving it would pair a new first line with the frame written for
+        # the one it replaced.
+        ex("""UPDATE posts SET slides_json=?, title=?, caption=?, hashtags_json=?,
+                  media_json='[]', gif_path='', story_fp=?, review_note='',
+                  error='', status='planned', render_started_at=0
+              WHERE id=?""",
+           (jdump(slides), str(slides[0].get("text") or "")[:180], caption,
+            jdump(copy.get("hashtags") or []), fp, post_id))
+        rewritten += 1
+        print(f"    #{post_id} -> {str(slides[0].get('text') or '')[:62]}")
+
+    print(f"\n  Rewrote {rewritten}, left {left} unchanged.")
+    if rewritten:
+        print("  They are back to 'planned' and will re-render before going out.")
+    return 0
 
 
 def cmd_rerender(limit: int = 0, *, check_only: bool = False) -> int:
@@ -935,10 +1066,24 @@ def cmd_sync_music() -> int:
     return 0
 
 
-def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
-    """Grow the scene photograph pool, recording where every image came from."""
+def cmd_fetch_scenes(
+    topic: str = "", count: int = 12, video: bool = False, coverr: bool = False,
+) -> int:
+    """Grow the scene pool, recording where every file came from.
+
+    Photographs by default. `--video` pulls short portrait clips instead, which
+    only do anything once CADENCE_SCENE_VIDEO is set.
+    """
     from cadence.content import scene_library
     from cadence.content.anim_worlds import _TOPIC_POOL
+
+    noun = "clip" if (video or coverr) else "photograph"
+    if coverr:
+        fetch = scene_library.fetch_topic_coverr
+    elif video:
+        fetch = scene_library.fetch_topic_videos
+    else:
+        fetch = scene_library.fetch_topic
 
     init_db()
     topics = [topic.strip().lower()] if topic.strip() else list(scene_library.TOPIC_QUERIES)
@@ -951,7 +1096,7 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
                   f"known: {', '.join(scene_library.TOPIC_QUERIES)}")
             continue
         try:
-            res = scene_library.fetch_topic(t_name, count=count)
+            res = fetch(t_name, count=count)
         except RuntimeError as exc:          # no key: say so once, plainly
             print()
             print(f"  {exc}")
@@ -961,11 +1106,14 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
             print(f"  ! {t_name}: {exc}")
             continue
         total += int(res["added"])
-        print(f"  {t_name:12s} +{res['added']:3d}")
+        mark = "  (rate limit reached)" if res.get("throttled") else ""
+        print(f"  {t_name:12s} +{res['added']:3d}{mark}")
+        if res.get("throttled"):
+            break
 
     after = scene_library.pool_sizes()
     print()
-    print(f"  {total} photograph(s) added. Pool per topic (built-in + licensed):")
+    print(f"  {total} {noun}(s) added. Pool per topic (built-in + licensed):")
     print()
     for t_name in sorted(set(list(_TOPIC_POOL) + list(after))):
         builtin = len(_TOPIC_POOL.get(t_name, ()))
@@ -975,7 +1123,135 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
         print(f"    {t_name:12s} {builtin:3d} built-in + {got:3d} licensed "
               f"= {builtin + got:3d}{mark}")
     print()
-    print("  Eight cuts go into every Reel; a topic under ~24 images will still repeat.")
+    if coverr:
+        print("  Clips are off until CADENCE_SCENE_VIDEO=true is set in .env.")
+        credits = scene_library.required_credits()
+        if credits:
+            print()
+            print(f"  {len(credits)} of these carry a credit you owe on the "
+                  f"free Demo plan.")
+            print("  They have to appear wherever the footage does - for a "
+                  "Reel that means the caption:")
+            print()
+            for line in credits[:6]:
+                print(f"    {line}")
+            if len(credits) > 6:
+                print(f"    ... and {len(credits) - 6} more")
+            print()
+            print("  Coverr Pro removes the requirement; so does downloading "
+                  "from the website and using import-scenes.")
+    elif video:
+        print("  Clips are off until CADENCE_SCENE_VIDEO=true is set in .env.")
+    else:
+        print("  Eight cuts go into every Reel; a topic under ~24 images will still repeat.")
+    print()
+    return 0
+
+
+def cmd_import_scenes(
+    topic: str = "", folder: str = "", source: str = "", licence: str = "",
+) -> int:
+    """Take a folder of hand-downloaded photographs or clips into the library.
+
+    The keyless way in. Pexels has paused API key issuance, and the Unsplash
+    API Guidelines require hotlinking and on-screen credit that a rendered MP4
+    cannot provide - but all three libraries let you download from the website
+    and use the file commercially without attribution. This records which
+    licence that was.
+    """
+    from cadence.content import scene_library
+
+    if not topic.strip() or not folder.strip():
+        print()
+        print("  usage: python run.py import-scenes --topic nutrition "
+              "--from ./downloads --source unsplash")
+        print()
+        print(f"  --source may be: {', '.join(sorted(scene_library.IMPORT_LICENCES))}")
+        print("  anything else needs --licence with the exact wording.")
+        print()
+        return 1
+
+    init_db()
+    try:
+        res = scene_library.import_folder(
+            folder, topic, source=source, licence=licence)
+    except RuntimeError as exc:
+        print()
+        print(f"  {exc}")
+        print()
+        return 1
+
+    print()
+    print(f"  {res['added']} file(s) imported for {res['topic']} "
+          f"under {res['licence']}.")
+    if res["duplicates"]:
+        print(f"  {res['duplicates']} already held (same contents), skipped.")
+    if res["skipped"]:
+        print(f"  {res['skipped']} not an image or clip, skipped.")
+    if res["landscape"]:
+        print(f"  {res['landscape']} landscape; the stage is 1080x1920, so "
+              f"most of those frames will be cropped away.")
+    sizes = scene_library.pool_sizes()
+    print()
+    print(f"  {res['topic']}: {sizes.get(res['topic'], 0)} licensed file(s) now.")
+    print("  Commit them - this folder is inside the Docker image, so a "
+          "rebuild restores whatever git holds.")
+    print()
+    return 0
+
+
+def cmd_dm_rules(rebuild: bool = False, handle: str = "") -> int:
+    """Show the comment-to-DM rules, and whether their links can be opened.
+
+    A rule's reply text is written once and stored, short link included. If
+    CADENCE_PUBLIC_URL was localhost at the time - which is how a rule written
+    on a laptop ends up in production - the customer who comments the keyword
+    receives a link to their own machine and the sale is lost without a trace.
+    --rebuild rewrites them against the address configured now.
+    """
+    from cadence import pipeline
+    from cadence.growth import dm
+
+    init_db()
+    acct = _pick_account_row(handle)
+    if not acct:
+        print("  No account configured yet.")
+        return 1
+    aid = int(acct["id"])
+
+    if rebuild:
+        n = dm.ensure_rules_for_brand(
+            aid, pipeline.brand_for(dict(acct)), update_existing=True)
+        print()
+        print(f"  Rebuilt {n} rule(s) against {settings().public_url or '(unset)'}")
+
+    rows = q("SELECT keyword, active, reply_text FROM dm_rules "
+             "WHERE account_id=? ORDER BY keyword", (aid,))
+    print()
+    if not rows:
+        print("  No DM rules. Nothing happens when somebody comments.")
+        print()
+        return 0
+
+    broken = 0
+    for r in rows:
+        body, dead = dm.deliverable(str(r["reply_text"] or ""))
+        urls = re.findall(r"https?://[^\s]+", body)
+        mark = "ok " if not dead else "DEAD"
+        if dead:
+            broken += 1
+        state = "" if r["active"] else "  (inactive)"
+        print(f"  [{mark}] {r['keyword']:12s} {urls[0] if urls else '(no link)'}{state}")
+
+    print()
+    if broken:
+        print(f"  {broken} rule(s) point somewhere a customer cannot reach.")
+        print("  Nothing will be sent for those - a dead link in a stranger's")
+        print("  inbox spends the one reply that comment is allowed.")
+        print(f"  Set CADENCE_PUBLIC_URL (now: {settings().public_url or 'unset'})")
+        print("  to the public address, then run this with --rebuild.")
+    else:
+        print("  Every rule points somewhere a customer can open.")
     print()
     return 0
 
@@ -1097,6 +1373,8 @@ COMMANDS = {
     "status": cmd_status, "backup": cmd_backup, "sync-catalog": cmd_sync_catalog,
     "sync-music": cmd_sync_music,
     "fetch-scenes": cmd_fetch_scenes,
+    "import-scenes": cmd_import_scenes,
+    "dm-rules": cmd_dm_rules,
     "ads-plan": cmd_ads_plan, "ads-optimize": cmd_ads_optimize, "ads-status": cmd_ads_status,
     "test": cmd_test,
 }
@@ -1138,7 +1416,9 @@ def main() -> int:
         return cmd_preview(int(sys.argv[2]))
     if cmd == "fetch-scenes":
         rest = sys.argv[2:]
-        topic, n = "", 12
+        topic, n = "", 0
+        want_coverr = "--coverr" in rest
+        want_video = "--video" in rest or want_coverr
         for i, a in enumerate(rest):
             if a == "--count" and i + 1 < len(rest):
                 try:
@@ -1147,7 +1427,34 @@ def main() -> int:
                     pass
             elif a == "--topic" and i + 1 < len(rest):
                 topic = rest[i + 1]
-        return cmd_fetch_scenes(topic, n)
+        # Clips are an order of magnitude heavier than stills, so asking for
+        # twelve of them per topic by default would be a rude thing to do to
+        # both the API and the disk.
+        if n <= 0:
+            n = 4 if want_video else 12
+        return cmd_fetch_scenes(topic, n, want_video, want_coverr)
+    if cmd == "dm-rules":
+        rest = sys.argv[2:]
+        h = ""
+        for i, a in enumerate(rest):
+            if a == "--handle" and i + 1 < len(rest):
+                h = rest[i + 1]
+        return cmd_dm_rules("--rebuild" in rest, h)
+    if cmd == "import-scenes":
+        rest = sys.argv[2:]
+        topic = folder = source = licence = ""
+        for i, a in enumerate(rest):
+            if a in ("--from", "--folder", "--dir") and i + 1 < len(rest):
+                folder = rest[i + 1]
+            elif a == "--topic" and i + 1 < len(rest):
+                topic = rest[i + 1]
+            elif a == "--source" and i + 1 < len(rest):
+                source = rest[i + 1]
+            elif a == "--licence" and i + 1 < len(rest):
+                licence = rest[i + 1]
+            elif a == "--license" and i + 1 < len(rest):
+                licence = rest[i + 1]
+        return cmd_import_scenes(topic, folder, source, licence)
     if cmd == "reach-audit":
         rest = sys.argv[2:]
         n = 25
@@ -1172,6 +1479,17 @@ def main() -> int:
                     print("  usage: python run.py rerender [--limit N] [--check]")
                     return 1
         return cmd_rerender(n, check_only="--check" in rest)
+    if cmd == "rewrite-queue":
+        rest = sys.argv[2:]
+        n = 0
+        for i, a in enumerate(rest):
+            if a == "--limit" and i + 1 < len(rest):
+                try:
+                    n = int(rest[i + 1])
+                except ValueError:
+                    print("  usage: python run.py rewrite-queue [--limit N] [--check]")
+                    return 1
+        return cmd_rewrite_queue(n, check_only="--check" in rest)
     if cmd == "render-gif":
         if len(sys.argv) < 3:
             print("  usage: python run.py render-gif <post_id>")

@@ -602,6 +602,658 @@ check("a manifest entry with no file behind it is skipped quietly",
 check("fetching without a key refuses rather than guessing a licence",
       _raises(lambda: _sl.fetch_topic("nutrition", api_key="", count=1)))
 
+
+section("Coverr")
+
+
+class _CoverrResponse:
+    def __init__(self, payload=None, content=b"", status_code=200):
+        self._payload, self.content = payload, content
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._payload
+
+
+class _FakeCoverr:
+    """One search page, then bytes for any cdn URL. Records download pings."""
+
+    def __init__(self, hits, status=200):
+        self.hits, self.status = hits, status
+        self.pings, self.n = [], 0
+
+    def get(self, url, params=None, headers=None):
+        if url.startswith(_sl.COVERR_SEARCH):
+            if self.status != 200:
+                return _CoverrResponse(status_code=self.status)
+            return _CoverrResponse({"hits": self.hits, "total": len(self.hits)})
+        self.n += 1
+        return _CoverrResponse(content=b"fake-mp4-" + str(self.n).encode() + bytes(64))
+
+    def patch(self, url, params=None):
+        self.pings.append(url)
+        return _CoverrResponse({})
+
+
+def _clip(cid, *, premium=False, duration=8.0, ai=False, vertical=True):
+    return {
+        "id": cid, "slug": f"slug-{cid}", "title": f"Clip {cid}",
+        "is_premium": premium, "is_ai_generated": ai, "is_vertical": vertical,
+        "duration": duration, "max_width": 1920, "max_height": 1080,
+        "contributor": {"fullname": "Sasha", "username": "roadrunner",
+                        "email": "private@example.invalid"},
+        "urls": {"mp4": f"https://cdn.coverr.co/videos/{cid}/1080p.mp4"},
+    }
+
+
+check("fetching Coverr without a key refuses rather than guessing a licence",
+      _raises(lambda: _sl.fetch_topic_coverr("nutrition", api_key="", count=1)))
+
+_cov_client = _FakeCoverr([
+    _clip("aa1"),
+    _clip("aa2", ai=True),
+    _clip("aa3", premium=True),
+    _clip("aa4", duration=90.0),
+])
+_cov = _sl.fetch_topic_coverr(
+    "nutrition", count=10, api_key="test-key",
+    queries=("breakfast",), client=_cov_client)
+
+check("a premium clip is skipped - the account cannot licence it",
+      _cov["added"] == 2 and not any("aa3" in f for f in _cov["files"]))
+check("a clip longer than the cap is skipped",
+      not any("aa4" in f for f in _cov["files"]))
+check("whether a clip is AI-generated is recorded, not assumed",
+      _cov["ai_generated"] == 1
+      and sum(1 for r in _sl.load_library() if r.get("is_ai_generated")) == 1,
+      "pipeline.is_ai_generated has been declaring this blind")
+
+_rows = [r for r in _sl.load_library() if r.get("source") == "coverr"]
+_blob = _json.dumps(_json.loads(_sl.manifest_path().read_text(encoding="utf-8")))
+check("the contributor's email address never reaches the manifest",
+      "private@example.invalid" not in _blob
+      and all(r.get("photographer") == "Sasha" for r in _rows),
+      "scenes.json is committed to git and baked into the image")
+
+check("the download endpoint is pinged, as the terms require",
+      len(_cov_client.pings) == 2
+      and all("/stats/downloads" in u for u in _cov_client.pings))
+
+check("the free plan records that a credit is owed",
+      _cov["attribution_required"] is True
+      and all(r.get("attribution_required") for r in _rows))
+check("required_credits names the creator and links the source",
+      any("Sasha" in line and "coverr.co" in line
+          for line in _sl.required_credits()))
+
+check("a rate-limited run reports being throttled, not an empty library",
+      _sl.fetch_topic_coverr(
+          "fitness", count=3, api_key="test-key", queries=("yoga",),
+          client=_FakeCoverr([], status=429))["throttled"] is True,
+      "0 added and 0 matched are very different facts")
+
+_pro = _sl.fetch_topic_coverr(
+    "fitness", count=1, api_key="test-key", plan="pro",
+    queries=("yoga",), client=_FakeCoverr([_clip("bb1")]))
+check("a Pro plan owes no credit",
+      _pro["attribution_required"] is False)
+
+for _r in _sl.load_library():
+    if _r.get("source") == "coverr":
+        try:
+            (_scenes / _r["file"]).unlink()
+        except OSError:
+            pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
+section("Credits in the caption")
+
+from cadence import pipeline as _pipe                      # noqa: E402
+from cadence.content import anim_worlds as _aw             # noqa: E402
+
+_cred_client = _FakeCoverr([_clip("cc1"), _clip("cc2")])
+_sl.fetch_topic_coverr("nutrition", count=2, api_key="test-key",
+                       queries=("breakfast",), client=_cred_client)
+_cc = [r["file"] for r in _sl.load_library() if r.get("source") == "coverr"]
+
+# Both clips are by the same creator, so they render the same credit line.
+# Deduplicating before the filter would drop the second file's claim with the
+# duplicate text, and a Reel using only that file would credit nobody.
+check("a file is credited even when another file says the same words",
+      len(_cc) == 2 and len(_sl.credits_for([_cc[1]])) == 1,
+      "dedupe has to come after the filter, not during the walk")
+check("a file that owes nothing asks for nothing",
+      _sl.credits_for(["energy_dark.jpg"]) == [])
+check("two files, one creator, one line",
+      len(_sl.credits_for(_cc)) == 1)
+
+_real_assets = _aw.scene_assets_for
+
+
+def _with_assets(names, fn):
+    _aw.scene_assets_for = lambda *a, **k: list(names)
+    try:
+        return fn()
+    finally:
+        _aw.scene_assets_for = _real_assets
+
+
+_plain = _with_assets(
+    ["energy_dark.jpg"],
+    lambda: _pipe._with_scene_credits("Protein at breakfast.", "nutrition", [], 7))
+check("a Reel owing no credit keeps the caption it was given",
+      _plain == "Protein at breakfast.")
+
+_credited = _with_assets(
+    _cc, lambda: _pipe._with_scene_credits("Protein at breakfast.",
+                                           "nutrition", [], 7))
+check("a Reel using Coverr footage carries the credit",
+      "Coverr" in _credited and _credited.startswith("Protein at breakfast."))
+check("the credit names the creator and links an address that exists",
+      "Sasha" in _credited and "coverr.co" in _credited,
+      "the API gives no profile URL, so none is invented")
+
+_twice = _with_assets(
+    _cc, lambda: _pipe._with_scene_credits(_credited, "nutrition", [], 7))
+check("rendering twice does not stack the same credit up",
+      _twice == _credited)
+
+_full = "x" * (_pipe.MAX_IG_CAPTION - 5)
+_squeezed = _with_assets(
+    _cc, lambda: _pipe._with_scene_credits(_full, "nutrition", [], 7))
+check("a caption with no room is left whole, not cut mid-credit",
+      _squeezed == _full and len(_squeezed) <= _pipe.MAX_IG_CAPTION,
+      "a half-written credit is worse than a logged warning")
+
+for _n in _cc:
+    try:
+        (_scenes / _n).unlink()
+    except OSError:
+        pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
+section("Dead links never leave the building")
+
+from cadence.growth import dm as _dm                       # noqa: E402
+
+_dm_settings = _dm.settings
+
+
+class _PubUrl:
+    def __init__(self, inner, url):
+        self._inner, self.public_url = inner, url
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _at_host(url, fn):
+    _dm.settings = lambda: _PubUrl(_dm_settings(), url)
+    try:
+        return fn()
+    finally:
+        _dm.settings = _dm_settings
+
+
+_stale = ("Here is your copy of The Clear Skin Reset ($12.99)" + chr(10)
+          + "http://localhost:8080/l/o6lxj1s" + chr(10) + chr(10) + "Inside you get:")
+
+_live, _dead = _at_host("https://cadence.example",
+                        lambda: _dm.deliverable(_stale))
+check("a rule written on a laptop is re-pointed at the live host",
+      "https://cadence.example/l/o6lxj1s" in _live and _dead == [],
+      "the short link is baked into the reply when the rule is written")
+check("re-pointing keeps the slug intact",
+      "localhost" not in _live and _live.endswith("Inside you get:"))
+
+_same, _still = _at_host("http://localhost:8080",
+                         lambda: _dm.deliverable(_stale))
+check("with nothing public configured the link is reported dead",
+      _still == ["http://localhost:8080/l/o6lxj1s"])
+
+_body, _refusal = _at_host(
+    "http://localhost:8080", lambda: _dm._send_guard(_stale, 1, "keyword RESET"))
+check("a DM carrying a dead link is refused, not sent",
+      _refusal == "unreachable_link",
+      "it spends the one private reply that comment is allowed")
+
+_ok_body, _ok_refusal = _at_host(
+    "https://cadence.example", lambda: _dm._send_guard(_stale, 1, "keyword RESET"))
+check("the same DM goes out once the host is real",
+      _ok_refusal == "" and "cadence.example" in _ok_body)
+
+_plain, _none = _at_host("https://cadence.example",
+                         lambda: _dm.deliverable("No links in this one at all."))
+check("a reply with no link is left exactly as written",
+      _plain == "No links in this one at all." and _none == [])
+
+_ext = "Grab it at https://selar.com/9198zy3x5c today"
+_kept, _fine = _at_host("https://cadence.example", lambda: _dm.deliverable(_ext))
+check("a real external checkout link is not touched",
+      _kept == _ext and _fine == [])
+
+
+
+section("What earns the first three seconds")
+
+from cadence.content import hooks as _hk                   # noqa: E402
+from cadence.content import virality as _vir               # noqa: E402
+from cadence.content import story as _story                # noqa: E402
+import random as _random                                   # noqa: E402
+import re as _re                                           # noqa: E402
+
+# Every one of these is a real hook this system generated and then threw
+# away, because the ban list had grown to hold our own templates.
+_withholding = [
+    "Everything in this routine works. One thing cancels it out.",
+    "Every week you keep this up costs you another restart on Monday.",
+    "Get this wrong for a month and you start from zero.",
+    "The price of getting this wrong: the evening you wanted.",
+]
+check("an open loop is not bait and is allowed to open a Reel",
+      all(_hk.first_frame_ok(t)[0] for t in _withholding),
+      "repetition is caught by the fingerprint; the device is not the fault")
+
+# And these are real hooks it kept.
+check("a finished instruction is refused, however sound the advice",
+      not _hk.first_frame_ok(
+          "Eat slowly and chew your food thoroughly to aid digestion.")[0])
+check("so is a tip dressed as an opening",
+      not _hk.first_frame_ok(
+          "Limit your daily task list to three essential priorities.")[0])
+
+check("bait that names nothing is still refused",
+      not _hk.first_frame_ok("You won't believe what happens next here")[0])
+
+check("an imperative that withholds is allowed through",
+      _hk.first_frame_ok("Stop doing this one thing at 3pm")[0]
+      and _hk.withholds("Stop doing this one thing at 3pm"),
+      "the verb is not the problem; handing over the whole tip is")
+
+check("a raw article headline is too long for frame one",
+      not _hk.first_frame_ok(
+          "Back Acne: Why Pimples Pop Up and How to Prevent and Get Rid of Them")[0])
+check("a two-word fragment says nothing to a new viewer",
+      not _hk.first_frame_ok("The marathon myth")[0])
+
+check("is_finished_advice reads the line, not the first word",
+      _hk.is_finished_advice("Add more fibre to your breakfast.")
+      and not _hk.is_finished_advice("Add more fibre, but not like this."))
+
+
+
+section("A label the learner can trust")
+
+check("a hook filed as a number must hold a number",
+      not _hk.style_matches("number", "The marathon myth")
+      and _hk.style_matches("number", "Three things cancel it out."))
+check("a clock time is a moment, not a quantity",
+      not _hk.style_matches("number", "It always hits at 3pm at your desk.")
+      and _hk.detect_style("It always hits at 3pm at your desk.") == "time_anchor")
+check("a count outranks an ambient time of day",
+      _hk.detect_style("Three things cancel out your morning routine.") == "number",
+      "otherwise the word morning sends a list to a time-anchor template")
+check("identity means a stance, not the word your",
+      _hk.detect_style("Eat slowly and chew your food thoroughly.") == "plain"
+      and _hk.detect_style(
+          "If you have ever called a coffee a meal, this is for you.") == "identity")
+check("an earned label is left alone",
+      _hk.honest_style("question", "How long does this actually take?") == "question")
+check("an unearned label is corrected to what was really shown",
+      _hk.honest_style("number", "The marathon myth") == "myth",
+      "the arm is credited for what the viewer saw, not what was ordered")
+
+
+section("Long enough to read")
+
+from cadence.content import render_hyperframes as _rh      # noqa: E402
+
+_pace_slides = [
+    {"text": "Everything in this routine works. One thing cancels it out.",
+     "type": "hook"},
+    {"text": "Thirty grams of protein before ten in the morning", "type": "body"},
+    {"text": "Steadier energy, fewer cravings by three", "type": "body"},
+    {"text": "Full breakdown on the blog", "type": "cta"},
+]
+_durs = _rh._scene_durations(_pace_slides)
+_need = 0.6 + len(_pace_slides[0]["text"].split()) / 2.6
+_hold = _aw._hook_hold_seconds(_pace_slides[0]["text"], _durs[0])
+
+check("a ten-word hook gets long enough on screen to be read",
+      _hold + 0.01 >= _need,
+      "84px type reads at about 2.6 words a second, not 4.2")
+check("the opening card never outlives its own cut",
+      _hold <= _durs[0] + 0.01)
+check("a short hook is not padded out to match",
+      _rh._scene_durations(
+          [{"text": "The mirror feels like a liar.", "type": "hook"}]
+          + _pace_slides[1:])[0] < _durs[0],
+      "it lengthens for the hook that needs it, not for every hook")
+check("the film still fits the Reel budget",
+      sum(_durs) <= _rh.MAX_REEL_S)
+check("there is a beat of silence before the first spoken word",
+      _vo.LEAD_IN_S > 0)
+
+
+
+section("The books get a mention, not the microphone")
+
+_cta_html = _aw._cta_footer_html(
+    "PLAYBOOK", "https://balancebodyblueprint.blogspot.com",
+    book="The Busy Professional's Clean Eating & Meal Prep Playbook")
+
+check("the closing frame names the book it leads to",
+      "Clean Eating &amp; Meal Prep Playbook" in _cta_html,
+      "a viewer who never comments should still learn what is on offer")
+check("a long title is trimmed from the front, keeping its name",
+      _aw._book_label("The Busy Professional's Clean Eating & Meal Prep Playbook")
+      == "Clean Eating & Meal Prep Playbook",
+      "cutting the tail would leave a title that names no book")
+check("the ask still leads and the book sits under it",
+      _cta_html.index("Comment") < _cta_html.index("story-cta-book"),
+      "a Reel that leads with the product is an ad")
+check("no book, no empty line",
+      "story-cta-book" not in _aw._cta_footer_html("PLAYBOOK", "https://x.y"))
+check("the closing line is spoken, not just shown",
+      'Comment "PLAYBOOK" for the guide.' in _story._loop_closing_vo(
+          "Keep a savory condiment prepped for busy weekdays",
+          topic="nutrition", product=None, keyword="PLAYBOOK",
+          rng=_random.Random(1)),
+      "the comment-to-DM funnel is the only thing that turns a view into a reader")
+check("the spoken ask claims nothing about price",
+      not any(w in _story._loop_closing_vo(
+                  "Keep a savory condiment prepped", topic="nutrition",
+                  product=None, keyword="PLAYBOOK", rng=_random.Random(1)).lower()
+              for w in ("free", "yours", "no cost")),
+      "the books are paid; the DM tells the truth about that")
+check("with no keyword there is nothing to ask for",
+      _story._loop_closing_vo("Keep a condiment prepped", topic="n",
+                              product=None, keyword="", rng=_random.Random(1))
+      == "Keep a condiment prepped.")
+
+
+section("One instruction, not three")
+
+check("a hook that is a finished instruction is refused, whatever the verb",
+      not _hk.first_frame_ok("Extend your daily walk to 20 or 25 minutes.")[0],
+      "this one shipped: the gate only knew the verbs someone had written down")
+check("the older verbs still hold",
+      not _hk.first_frame_ok("Eat more fibre at breakfast.")[0])
+check("a noun that happens to be a verb is not an instruction",
+      all(_hk.first_frame_ok(s)[0] for s in (
+          "Sleep debt is the thing nobody counts.",
+          "Rest is not the opposite of progress.",
+          "Balance is not what the plan was missing.")),
+      "banning these would cost more good hooks than it saves bad ones")
+check("an imperative that still withholds is allowed through",
+      _hk.first_frame_ok("Stop doing this before bed, or you undo the whole day.")[0],
+      "the rule is about withholding, not about the mood of the verb")
+
+check("three different walk lengths in one Reel is caught",
+      _vir._quantity_clash([
+          {"text": "Walk 20 minutes."},
+          {"text": "Aim for 30 minutes of brisk walking."},
+          {"text": "Walk for 15 minutes every day."}]) == "15, 20, 30 minutes",
+      "the viewer leaves with three instructions, so with none")
+check("a stated range is one instruction, not a disagreement",
+      not _vir._quantity_clash([{"text": "Walk 20 or 25 minutes a day."}]))
+check("the same unit spelled differently still clashes",
+      _vir._quantity_clash([{"text": "Walk 20 mins."},
+                            {"text": "Try 45 minutes."}]) == "20, 45 minutes")
+check("different units are not a contradiction",
+      not _vir._quantity_clash([{"text": "20 minutes of walking"},
+                                {"text": "30 grams of protein"}]))
+check("the contradiction is reported as an editorial issue",
+      any("different numbers" in i for i in _vir.editorial_issues(
+          [{"type": "cover", "text": "The walk nobody finishes."},
+           {"type": "body", "text": "Walk 20 minutes every morning without fail."},
+           {"type": "cta", "text": "Walk 45 minutes every morning without fail.",
+            "source_kind": "tip"}], "")))
+
+
+section("The ask is actually on screen")
+
+_bs_slides = [
+    {"type": "cover", "text": "Everything in this routine works.", "kicker": "NUTRITION"},
+    {"type": "body", "index": 1, "text": "Thirty grams of protein before ten"},
+    {"type": "body", "index": 2, "text": "Steadier energy by three"},
+    {"type": "cta", "index": 3, "text": "Keep a condiment prepped",
+     "keyword": "PLAYBOOK",
+     "product": {"label": "The Busy Professional's Clean Eating & Meal Prep Playbook"}},
+]
+_media, _sections = _aw.build_story_scenes(
+    "story_cinema", topic="nutrition", pal={}, slides=_bs_slides,
+    durs=[4.0, 3.5, 3.5, 3.5], blog_url="balancebodyblueprint.blogspot.com",
+    visual_seed="t")
+
+check("the closing pill is rendered at all", 'id="cta-pill"' in _sections)
+check("the pill is outside the HyperFrames track sections",
+      _sections.index('id="cta-pill"') > _sections.rindex("</section>"),
+      "sections are HyperFrames' own track schema and it drives their "
+      "visibility; a pill parked inside the closing one is never painted")
+check("the pill knows when the closing scene starts",
+      'data-cta-from="11.00"' in _sections,
+      "renderAt times it from here, since no section does")
+check("the book is named on the closing frame",
+      "Clean Eating &amp; Meal Prep Playbook" in _sections)
+check("the hook card still rides inside scene 0",
+      _sections.index("hook-card") < _sections.index("scene-1"))
+
+# A three-scene Reel is now the common case, so the closing ask has to land
+# inside one. The scene list used to be padded out to four, which put the
+# pill at 12.60s in a film that ended at 12.58s - rendered correctly, into
+# dead air, where no viewer could ever see it.
+_3durs = [5.0, 3.8, 3.8]
+_, _s3 = _aw.build_story_scenes(
+    "story_cinema", topic="fitness", pal={}, slides=_bs_slides[:2] + _bs_slides[3:],
+    durs=_3durs, blog_url="balancebodyblueprint.blogspot.com", visual_seed="t")
+_cta_at = float(_re.search(r'data-cta-from="([0-9.]+)"', _s3).group(1))
+
+check("three durations make three scenes, not four",
+      _s3.count("<section") == 3,
+      "a padded scene starts after the video has already ended")
+check("the closing ask starts inside the film",
+      _cta_at < sum(_3durs),
+      f"pill at {_cta_at}s of a {sum(_3durs)}s Reel")
+check("the ask gets real time on screen, not a last gasp",
+      sum(_3durs) - _cta_at >= 2.5,
+      "a prompt nobody has time to read is a prompt nobody acts on")
+
+
+section("The voice sets the pace, not the other way round")
+
+_vd = [2.9, 3.4, 3.1, 2.8]
+_slides4 = [
+    {"text": "Everything in this routine works. One thing cancels it out.",
+     "type": "hook"},
+    {"text": "Thirty grams of protein before ten", "type": "body"},
+    {"text": "Steadier energy by three", "type": "body"},
+    {"text": "Full breakdown on the blog", "type": "cta"},
+]
+check("a voiced scene 0 is never stretched to its reading time",
+      _rh._scene_durations(_slides4, voice_durs=_vd)[0] == 2.9,
+      "the audio already exists; holding the card longer slides every later "
+      "scene behind its own narration")
+check("the voiced timeline is the voiceover's timeline, untouched",
+      _rh._scene_durations(_slides4, voice_durs=_vd) == _vd)
+
+
+section("Importing by hand")
+
+import pathlib as _pl                                      # noqa: E402
+from PIL import Image as _Image                            # noqa: E402
+
+_drop = _pl.Path(_tmp) / "downloads"
+_drop.mkdir(parents=True, exist_ok=True)
+_Image.new("RGB", (1080, 1920), (40, 90, 60)).save(_drop / "tall.jpg", quality=70)
+_Image.new("RGB", (1920, 1080), (40, 60, 90)).save(_drop / "wide.jpg", quality=70)
+(_drop / "same-again.jpg").write_bytes((_drop / "tall.jpg").read_bytes())
+(_drop / "readme.txt").write_text("not a picture", encoding="utf-8")
+
+check("an import that cannot name its licence is refused",
+      _raises(lambda: _sl.import_folder(_drop, "energy", source="someplace")),
+      "the keyless route does not get to skip the rule the fetcher follows")
+
+_imp = _sl.import_folder(_drop, "energy", source="unsplash")
+
+check("a known source fills its licence in",
+      _imp["licence"] == "Unsplash License" and _imp["added"] == 2)
+check("a byte-identical file is held once, not twice",
+      _imp["duplicates"] == 1)
+check("a file that is neither image nor clip is skipped",
+      _imp["skipped"] == 1)
+check("a landscape photo is counted, not refused",
+      _imp["landscape"] == 1,
+      "it still renders; it just throws most of a 1080x1920 frame away")
+check("imported files are copied, so the originals survive",
+      (_drop / "tall.jpg").exists() and (_drop / "wide.jpg").exists())
+check("an imported photograph joins its topic's pool",
+      all(f in _sl.topic_pool("energy") for f in _imp["files"]))
+check("the manifest records the licence that was claimed",
+      all(r["licence"] == "Unsplash License" and r.get("checksum")
+          for r in _sl.load_library() if r["file"] in _imp["files"]))
+
+_again = _sl.import_folder(_drop, "energy", source="unsplash")
+check("running the same import twice adds nothing",
+      _again["added"] == 0 and _again["duplicates"] == 3)
+
+for _n in _imp["files"]:
+    try:
+        (_scenes / _n).unlink()
+    except OSError:
+        pass
+try:
+    _sl.manifest_path().unlink()
+except OSError:
+    pass
+
+
+
+section("Stock video b-roll")
+
+from cadence.content import render_hyperframes as _rh      # noqa: E402
+from cadence.content.brand import Brand as _Brand          # noqa: E402
+
+_real_settings = _aw.settings
+
+
+class _VideoOn:
+    """The real settings with CADENCE_SCENE_VIDEO forced on."""
+
+    scene_video = True
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _with_video(fn):
+    _aw.settings = lambda: _VideoOn(_real_settings())
+    try:
+        return fn()
+    finally:
+        _aw.settings = _real_settings
+
+
+def _plant_clips(names, topic="nutrition", licence=_sl.PEXELS_LICENCE):
+    """Put clip files on disk and in the manifest, as a fetch would."""
+    _scenes.mkdir(parents=True, exist_ok=True)
+    data = {"images": []}
+    if _sl.manifest_path().exists():
+        data = _json.loads(_sl.manifest_path().read_text(encoding="utf-8"))
+    for n in names:
+        (_scenes / n).write_bytes(bytes(32))
+        data["images"].append({
+            "file": n, "topic": topic, "kind": _sl.KIND_VIDEO,
+            "licence": licence, "source": "pexels", "source_id": n.split("_")[-1],
+            "photographer": "A Name",
+        })
+    _sl.manifest_path().write_text(_json.dumps(data), encoding="utf-8")
+    return [_scenes / n for n in names]
+
+
+_slides = [
+    {"text": "Protein at breakfast changes your day", "type": "hook"},
+    {"text": "Thirty grams before ten", "type": "body"},
+    {"text": "Steadier energy by three", "type": "body"},
+    {"text": "Full breakdown on the blog", "type": "cta"},
+]
+
+_planted = _plant_clips(["nutrition_pexels_t901.mp4"])
+
+check("clips stay off until CADENCE_SCENE_VIDEO is set",
+      _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8) == [],
+      "a clip that has not buffered renders black, so this is opt-in")
+
+# The regression: with one clip in the pool the no-adjacent-repeat rule has
+# nothing else to offer, and an unguarded loop spins forever.
+_one = _with_video(
+    lambda: _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8))
+check("a pool of one clip fills every cut instead of hanging",
+      len(_one) == 8 and set(_one) == {"nutrition_pexels_t901.mp4"})
+
+_planted += _plant_clips(
+    ["nutrition_pexels_t902.mp4", "nutrition_pexels_t903.mp4"])
+_many = _with_video(
+    lambda: _aw.scene_broll_clips("nutrition", _slides, seed_key="t", count=8))
+check("a larger pool never plays the same clip twice in a row",
+      len(_many) == 8 and all(a != b for a, b in zip(_many, _many[1:])))
+
+check("clips and photographs do not leak into each other's pools",
+      "nutrition_pexels_t901.mp4" in _sl.video_pool("nutrition")
+      and "nutrition_pexels_t901.mp4" not in _sl.topic_pool("nutrition"))
+
+_planted += _plant_clips(["fitness_pexels_t904.mp4"], topic="fitness", licence="")
+check("a clip with no licence recorded is refused too",
+      "fitness_pexels_t904.mp4" not in _sl.video_pool("fitness"))
+
+
+def _comp():
+    return _rh.build_composition(
+        _slides, _Brand(), "nutrition", archetype="story_cinema",
+        blog_url="https://example.invalid", visual_seed="t-seed")
+
+
+_html_off = _comp()
+check("with the flag off every cut is still a photograph",
+      "<video" not in _html_off and _html_off.count('<img class="bg-img"') >= 4)
+
+_html_on = _with_video(_comp)
+check("with the flag on the cuts become seekable clips",
+      _html_on.count('data-clip="1"') >= 4 and "<video" in _html_on,
+      "the renderer drives currentTime itself; nothing may autoplay")
+
+check("a clip is served from /m/ rather than inlined as base64",
+      "/m/nutrition_pexels_t90" in _html_on and "data:video" not in _html_on)
+
+for _f in _planted:
+    try:
+        _f.unlink()
+    except OSError:
+        pass
+for _f in (_real_settings().media_path).glob("nutrition_pexels_t90*.mp4"):
+    try:
+        _f.unlink()
+    except OSError:
+        pass
+
+
 # Clean up: this test writes into the real assets folder.
 try:
     (_scenes / _added["files"][0]).unlink()
@@ -615,6 +1267,513 @@ except OSError:
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Pixabay. The reason it exists is that Pexels will not issue new keys, so this
+# is the fetcher a fresh install can actually turn on.
+
+class _FakePixabay:
+    """One search page per endpoint, then bytes for any cdn URL."""
+
+    def __init__(self, hits, status=200):
+        self.hits, self.status = hits, status
+        self.n = 0
+        self.seen_params = []
+
+    def get(self, url, params=None, headers=None):
+        if url.startswith("https://pixabay.com/api"):
+            self.seen_params.append(dict(params or {}))
+            if self.status != 200:
+                return _CoverrResponse(status_code=self.status)
+            return _CoverrResponse({"hits": self.hits, "total": len(self.hits)})
+        self.n += 1
+        return _CoverrResponse(content=b"fake-bytes-" + str(self.n).encode())
+
+
+def _pix_video(vid, *, portrait=False):
+    wide = {"url": f"https://cdn.pixabay.com/v/{vid}/large.mp4",
+            "width": 1920, "height": 1080}
+    tall = {"url": f"https://cdn.pixabay.com/v/{vid}/medium.mp4",
+            "width": 1080, "height": 1920}
+    return {"id": vid, "pageURL": f"https://pixabay.com/videos/{vid}/",
+            "user": "Mila", "duration": 12,
+            "videos": {"large": wide, "medium": tall if portrait else wide}}
+
+
+def _pix_image(iid):
+    return {"id": iid, "pageURL": f"https://pixabay.com/photos/{iid}/",
+            "user": "Mila", "largeImageURL": f"https://cdn.pixabay.com/p/{iid}.jpg",
+            "imageWidth": 1280, "imageHeight": 1920}
+
+
+check("fetching Pixabay without a key refuses rather than guessing a licence",
+      _raises(lambda: _sl.fetch_topic_pixabay("nutrition", api_key="", count=1)))
+
+_pix_client = _FakePixabay([_pix_video("p1", portrait=True), _pix_video("p2")])
+_pix = _sl.fetch_topic_pixabay("nutrition", count=10, api_key="test-key",
+                               queries=("breakfast",), client=_pix_client)
+check("Pixabay clips land in the library", _pix["added"] == 2)
+check("a clip is saved as .mp4, not under _safe_name's .jpg",
+      all(f.endswith(".mp4") for f in _pix["files"]))
+check("the video endpoint is asked for film, and not for an orientation "
+      "it does not support",
+      _pix_client.seen_params[0].get("video_type") == "film"
+      and "orientation" not in _pix_client.seen_params[0])
+
+_pix_rows = {r["source_id"]: r for r in _sl.load_library()
+             if r.get("source") == "pixabay"}
+check("a portrait variant is preferred when the clip has one",
+      _pix_rows["p1"]["height"] == 1920 and _pix_rows["p1"]["is_vertical"])
+check("a landscape-only clip is kept, and recorded as landscape rather than "
+      "quietly passed off as vertical",
+      _pix_rows["p2"]["width"] == 1920 and not _pix_rows["p2"]["is_vertical"])
+check("the uploader is credited in the manifest even though the licence "
+      "does not demand it",
+      _pix_rows["p1"]["photographer"] == "Mila"
+      and _pix_rows["p1"]["licence"] == _sl.PIXABAY_LICENCE
+      and _pix_rows["p1"]["attribution_required"] is False)
+check("Pixabay clips reach video_pool with no further wiring",
+      any("pixabay" in f for f in _sl.video_pool("nutrition")))
+
+_img_client = _FakePixabay([_pix_image("i1")])
+_img = _sl.fetch_topic_pixabay("fitness", count=1, api_key="test-key",
+                               queries=("gym",), kind=_sl.KIND_IMAGE,
+                               client=_img_client)
+check("photographs are asked for portrait, which that endpoint does support",
+      _img_client.seen_params[0].get("orientation") == "vertical"
+      and _img_client.seen_params[0].get("image_type") == "photo")
+check("a photograph keeps the .jpg suffix", _img["files"][0].endswith(".jpg"))
+
+_again = _sl.fetch_topic_pixabay("nutrition", count=10, api_key="test-key",
+                                 queries=("breakfast",),
+                                 client=_FakePixabay([_pix_video("p1")]))
+check("an id already held is not downloaded twice", _again["added"] == 0)
+
+_throttled = _sl.fetch_topic_pixabay(
+    "nutrition", count=4, api_key="test-key", queries=("breakfast",),
+    client=_FakePixabay([], status=429))
+check("a 429 stops the run and says so, instead of hammering the endpoint",
+      _throttled["throttled"] and _throttled["added"] == 0)
+
+_broken = _sl.fetch_topic_pixabay(
+    "nutrition", count=4, api_key="test-key", queries=("breakfast",),
+    client=_FakePixabay([], status=500))
+check("a failed search is survived rather than raised",
+      _broken["added"] == 0 and not _broken["throttled"])
+
+# Put the scenes directory back. These fetches write into the real
+# cadence/assets/scenes, as every other block here does, so anything left
+# behind is a file called "fake-bytes-1" sitting in the repository.
+for _r in list(_sl.load_library()):
+    if _r.get("source") == "pixabay":
+        try:
+            (_scenes / _r["file"]).unlink()
+        except FileNotFoundError:
+            pass
+try:
+    _sl.manifest_path().unlink()
+except FileNotFoundError:
+    pass
+
+
+# ---------------------------------------------------------------------------
+# The LLM scriptwriter. Every one of these is a reason to throw the model's
+# answer away: the guards are the feature, not the prompt.
+
+from cadence.content import story_llm as _sllm            # noqa: E402
+
+_ATOMS = [
+    {"kind": "tip", "text": "Most adults need seven to nine hours of sleep.",
+     "support": "Short sleep raises ghrelin and lowers leptin."},
+    {"kind": "fact", "text": "Sleep loss shifts the hormones that drive appetite.",
+     "support": "Cravings for quick energy rise the next day."},
+    {"kind": "tip", "text": "A consistent bedtime steadies the circadian rhythm.",
+     "support": "Keep the room cool and dark."},
+]
+
+
+def _beats(*pairs):
+    return {"beats": [{"text": t, "voiceover": v} for t, v in pairs]}
+
+
+_GOOD = _beats(
+    ("Staring at the ceiling at two in the morning.",
+     "You lie awake staring at the ceiling again."),
+    ("Short sleep shifts the hormones that drive appetite.",
+     "Losing sleep shifts hormones that drive appetite and cravings."),
+    ("Seven to nine hours steadies those hormones.",
+     "Most adults need seven to nine hours of sleep."),
+    ("A consistent bedtime holds the rhythm.",
+     'Keep a steady bedtime. Comment "GLOW" for the guide.'),
+)
+
+
+class _FakeLLM:
+    """Stands in for the provider so these checks never touch the network."""
+
+    def __init__(self, payload, available=True):
+        self.payload, self._available = payload, available
+        self.calls = 0
+
+    def available(self):
+        return self._available
+
+    def complete_json(self, prompt, system="", max_tokens=0):
+        self.calls += 1
+        self.prompt = prompt
+        return self.payload
+
+
+def _craft_with(payload, *, available=True, avoid=None):
+    real = _sllm.llm
+    _sllm.llm = _FakeLLM(payload, available)
+    try:
+        return _sllm.craft(topic="weight_loss", article_title="Sleep and weight",
+                           atoms=_ATOMS, keyword="GLOW", avoid=avoid)
+    finally:
+        _sllm.llm = real
+
+
+check("a clean script is accepted and shaped like the template's output",
+      len(_craft_with(_GOOD)) == 4
+      and _craft_with(_GOOD)[0]["type"] == "cover"
+      and _craft_with(_GOOD)[-1]["type"] == "cta")
+
+check("an offline provider writes nothing, so the template still runs",
+      _craft_with(_GOOD, available=False) == [])
+
+check("a hook that states a number is refused - the opening is a picture, "
+      "not evidence",
+      _craft_with(_beats(
+          ("Seven hours of sleep is the number that matters.", "Seven hours is the number."),
+          ("Short sleep shifts appetite hormones.", "Short sleep shifts the hormones driving appetite."),
+          ("Seven to nine hours steadies them.", "Most adults need seven to nine hours."),
+          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
+
+check("a hook that promises a cure is refused",
+      _craft_with(_beats(
+          ("This cures your cravings for good.", "This cures cravings."),
+          ("Short sleep shifts appetite hormones.", "Short sleep shifts the hormones driving appetite."),
+          ("Seven to nine hours steadies them.", "Most adults need seven to nine hours."),
+          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
+
+check("a beat the article never supports is refused as invention",
+      _craft_with(_beats(
+          ("Standing in the kitchen at midnight.", "You stand in the kitchen at midnight."),
+          ("Cold showers torch belly fat and reset metabolism.",
+           "Cold showers torch belly fat and reset your metabolism entirely."),
+          ("Seven to nine hours steadies hormones.", "Most adults need seven to nine hours."),
+          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
+
+check("two beats repeating each other are refused - no duplications",
+      _craft_with(_beats(
+          ("Staring at the ceiling at two in the morning.", "You lie awake again."),
+          ("Most adults need seven to nine hours of sleep.", "Seven to nine hours of sleep."),
+          ("Most adults need seven to nine hours of sleep.", "Seven to nine hours of sleep."),
+          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
+
+check("a script too long to fit 25 seconds is refused",
+      _craft_with(_beats(
+          ("Staring at the ceiling.", " ".join(["word"] * 15)),
+          ("Short sleep shifts appetite hormones.", " ".join(["sleep"] * 15)),
+          ("Seven to nine hours.", " ".join(["hours"] * 15)),
+          ("A steady bedtime.", " ".join(["bedtime"] * 15)))) == [])
+
+check("three beats instead of four is refused",
+      _craft_with({"beats": _GOOD["beats"][:3]}) == [])
+
+check("a non-JSON answer is refused rather than crashing",
+      _craft_with(None) == [] and _craft_with("not json") == [])
+
+_sc = _craft_with(_GOOD)
+check("the model's lowercase clause is sentence-cased before it reaches a card",
+      _craft_with(_beats(
+          ("the third time the alarm rings", "the third time the alarm rings"),
+          ("Short sleep shifts appetite hormones.", "Short sleep shifts the hormones driving appetite."),
+          ("Seven to nine hours steadies them.", "Most adults need seven to nine hours."),
+          ("A steady bedtime holds it.", "Keep a steady bedtime.")))[0]["text"].startswith("The third"))
+
+_avoid_fake = _FakeLLM(_GOOD)
+_real = _sllm.llm
+_sllm.llm = _avoid_fake
+try:
+    _sllm.craft(topic="weight_loss", article_title="Sleep", atoms=_ATOMS,
+                keyword="GLOW", avoid=["Staring at the bathroom mirror again."])
+finally:
+    _sllm.llm = _real
+check("recent openings are named in the prompt so the model stops recycling them",
+      "Staring at the bathroom mirror again." in _avoid_fake.prompt
+      and '"staring at"' in _avoid_fake.prompt)
+
+_rep = _FakeLLM(_GOOD)
+_real = _sllm.llm
+_sllm.llm = _rep
+try:
+    _out = _sllm.craft(topic="weight_loss", article_title="Sleep", atoms=_ATOMS,
+                       keyword="GLOW", avoid=["Staring at the ceiling in the dark."])
+finally:
+    _sllm.llm = _real
+check("an opening that repeats a recent one is asked again, then refused",
+      _out == [] and _rep.calls == 2)
+
+
+# ---------------------------------------------------------------------------
+# The provider chain. One key is one point of failure, and Gemini answering 503
+# for an afternoon is what this is for.
+
+from cadence import llm as _llm                           # noqa: E402
+
+
+class _Cfg:
+    def __init__(self, provider="gemini", gemini="", groq="", anthropic="",
+                 openai="", base="https://api.openai.com/v1"):
+        self.ai_enabled = True
+        self.llm_provider = provider
+        self.gemini_api_key, self.groq_api_key = gemini, groq
+        self.anthropic_api_key, self.openai_api_key = anthropic, openai
+        self.openai_base_url = base
+
+
+def _chain(cfg):
+    real = _llm.settings
+    _llm.settings = lambda: cfg
+    try:
+        return _llm._provider_chain(cfg)
+    finally:
+        _llm.settings = real
+
+
+def _avail(cfg):
+    real = _llm.settings
+    _llm.settings = lambda: cfg
+    try:
+        return _llm.available()
+    finally:
+        _llm.settings = real
+
+
+check("the configured provider is tried first",
+      _chain(_Cfg("gemini", gemini="g", groq="q"))[0] == "gemini"
+      and _chain(_Cfg("groq", gemini="g", groq="q"))[0] == "groq")
+
+check("a second key becomes the fallback rather than sitting unused",
+      _chain(_Cfg("gemini", gemini="g", groq="q")) == ["gemini", "groq"])
+
+check("a configured provider with no key is skipped, not called to be refused",
+      _chain(_Cfg("gemini", groq="q")) == ["groq"])
+
+check("no keys means no chain and nothing reported as available",
+      _chain(_Cfg("gemini")) == [] and _avail(_Cfg("gemini")) is False)
+
+check("a key on any provider in the chain counts as available",
+      _avail(_Cfg("gemini", groq="q")) is True)
+
+check("offline is never put in the chain",
+      _chain(_Cfg("offline", gemini="g")) == ["gemini"])
+
+_tried: list[str] = []
+
+
+def _fail_then_work(provider, prompt, system, max_tokens, temperature):
+    _tried.append(provider)
+    if provider == "gemini":
+        raise RuntimeError("503 high demand")
+    return "from the fallback"
+
+
+_real_dispatch, _real_settings = _llm._dispatch, _llm.settings
+_llm._dispatch = _fail_then_work
+_llm.settings = lambda: _Cfg("gemini", gemini="g", groq="q")
+try:
+    _got = _llm.complete("write something")
+finally:
+    _llm._dispatch, _llm.settings = _real_dispatch, _real_settings
+
+check("a provider outage moves to the next key instead of giving up",
+      _got == "from the fallback" and _tried == ["gemini", "groq"])
+
+_all_dead: list[str] = []
+
+
+def _always_fail(provider, prompt, system, max_tokens, temperature):
+    _all_dead.append(provider)
+    raise RuntimeError("down")
+
+
+_real_dispatch, _real_settings = _llm._dispatch, _llm.settings
+_llm._dispatch = _always_fail
+_llm.settings = lambda: _Cfg("gemini", gemini="g", groq="q")
+try:
+    _none = _llm.complete("write something")
+finally:
+    _llm._dispatch, _llm.settings = _real_dispatch, _real_settings
+
+check("every provider failing returns empty so the template path still runs",
+      _none == "" and _all_dead == ["gemini", "groq"])
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting. The production log showed four 429s inside one second, all of
+# them downloads, because a refused download was treated as that file's problem
+# and the loop carried on into the next one.
+
+class _ThrottlingPixabay:
+    """Serves the search, then refuses downloads after the first few."""
+
+    def __init__(self, hits, allow_downloads=1):
+        self.hits, self.allow = hits, allow_downloads
+        self.downloads = 0
+        self.refused = 0
+
+    def get(self, url, params=None, headers=None):
+        if url.startswith("https://pixabay.com/api"):
+            return _CoverrResponse({"hits": self.hits, "total": len(self.hits)})
+        self.downloads += 1
+        if self.downloads > self.allow:
+            self.refused += 1
+            return _CoverrResponse(status_code=429)
+        return _CoverrResponse(content=b"fake-bytes-" + str(self.downloads).encode())
+
+
+_throttle_hits = [_pix_image(f"t{i}") for i in range(8)]
+_throttle_client = _ThrottlingPixabay(_throttle_hits, allow_downloads=2)
+_throttled = _sl.fetch_topic_pixabay("nutrition", count=8, api_key="test-key",
+                                     queries=("breakfast",), kind=_sl.KIND_IMAGE,
+                                     client=_throttle_client)
+
+check("a 429 while downloading stops the run instead of asking seven more times",
+      _throttle_client.refused == 1)
+
+check("what landed before the limit is kept, not thrown away",
+      _throttled["added"] == 2)
+
+check("the run reports it was throttled so the caller can back off",
+      bool(_throttled.get("throttled")) is True)
+
+import time as _time                                       # noqa: E402
+
+_spaced = _FakePixabay([_pix_image(f"s{i}") for i in range(4)])
+_t0 = _time.monotonic()
+_sl.fetch_topic_pixabay("skincare", count=4, api_key="test-key",
+                        queries=("serum",), kind=_sl.KIND_IMAGE, client=_spaced)
+_elapsed = _time.monotonic() - _t0
+check("downloads are spaced rather than fired back to back",
+      _elapsed >= 3 * _sl._PIXABAY_DOWNLOAD_GAP_S * 0.8)
+
+# This suite writes into the real scene library, so it clears up after itself.
+for _r in list(_sl._read_manifest()["images"]):
+    _name = str(_r.get("file") or "")
+    if "_pixabay_t" in _name or "_pixabay_s" in _name:
+        _p = _scenes / _name
+        if _p.exists():
+            _p.unlink()
+_sl._write_manifest({"images": [r for r in _sl._read_manifest()["images"]
+                                if "_pixabay_t" not in str(r.get("file") or "")
+                                and "_pixabay_s" not in str(r.get("file") or "")]})
+
+
+class _KeyedSettings:
+    """The real settings, but with a Pixabay key, which the test env lacks."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        if name == "pixabay_api_key":
+            return "test-key"
+        return getattr(self._real, name)
+
+
+_real_settings_fn = _sl.settings
+_sl.settings = lambda: _KeyedSettings(_real_settings_fn())
+_sl._pixabay_quiet_until = 0.0
+_cool_client = _ThrottlingPixabay([_pix_image(f"t{i}") for i in range(6)],
+                                  allow_downloads=0)
+try:
+    _sl.ensure_topic_pool("nutrition", want=99, kind=_sl.KIND_IMAGE,
+                          client=_cool_client)
+    _calls_after_first = _cool_client.downloads
+    _sl.ensure_topic_pool("nutrition", want=99, kind=_sl.KIND_IMAGE,
+                          client=_cool_client)
+    _calls_after_second = _cool_client.downloads
+finally:
+    _sl.settings = _real_settings_fn
+    _sl._pixabay_quiet_until = 0.0
+
+check("the first top-up really reached the network, or this proves nothing",
+      _calls_after_first >= 1)
+check("a refusal buys quiet, so the next render does not ask again to be refused",
+      _calls_after_second == _calls_after_first)
+
+
+# ---------------------------------------------------------------------------
+# Where the scene library lives. In the container /app/cadence/assets is owned
+# by root while the process runs as `cadence`, so every fetched photograph died
+# with "[Errno 13] Permission denied" - six identical lines a second, and an
+# empty pool at the end of it.
+
+import shutil as _shutil                                   # noqa: E402
+import tempfile as _tempfile                               # noqa: E402
+
+
+class _MovedScenes:
+    """Real settings with the scene library pointed somewhere writable."""
+
+    def __init__(self, real, target):
+        self._real, self._target = real, pathlib.Path(target)
+
+    def __getattr__(self, name):
+        if name == "scenes_path":
+            self._target.mkdir(parents=True, exist_ok=True)
+            return self._target
+        if name == "pixabay_api_key":
+            return "test-key"
+        return getattr(self._real, name)
+
+
+_tmp_scenes = pathlib.Path(_tempfile.mkdtemp(prefix="cadence-scenes-"))
+_real_settings_fn2 = _sl.settings
+_sl.settings = lambda: _MovedScenes(_real_settings_fn2(), _tmp_scenes)
+_sl._seeded = False
+try:
+    # A path that is already a directory refuses write_bytes with an OSError,
+    # which is the same family as the permission error in production.
+    (_tmp_scenes / "fitness_pixabay_w0.jpg").mkdir(parents=True, exist_ok=True)
+    _unwritable = _ThrottlingPixabay([_pix_image(f"w{i}") for i in range(6)],
+                                     allow_downloads=99)
+    _blocked = _sl.fetch_topic_pixabay("fitness", count=6, api_key="test-key",
+                                       kind=_sl.KIND_IMAGE, queries=("gym",),
+                                       client=_unwritable)
+    _downloads_when_blocked = _unwritable.downloads
+finally:
+    _sl.settings = _real_settings_fn2
+    _sl._seeded = False
+
+check("a directory it cannot write to stops the run instead of failing once "
+      "per image",
+      _downloads_when_blocked == 1)
+
+check("a run that could not write reports itself as stopped",
+      bool(_blocked.get("throttled")) is True
+      and _blocked["added"] == 0)
+
+# Seeding: moving the library must not cost the scenes that ship with the build
+_seed_target = pathlib.Path(_tempfile.mkdtemp(prefix="cadence-seed-"))
+_sl.settings = lambda: _MovedScenes(_real_settings_fn2(), _seed_target)
+_sl._seeded = False
+try:
+    _resolved = _sl._scenes_dir()
+    _seeded_files = len([f for f in _resolved.iterdir() if f.is_file()])
+finally:
+    _sl.settings = _real_settings_fn2
+    _sl._seeded = False
+
+check("moving the library seeds it from the scenes that ship with the build",
+      _seeded_files >= 20)
+
+for _d in (_tmp_scenes, _seed_target):
+    _shutil.rmtree(_d, ignore_errors=True)
 
 
 print(f"  {PASS} passed, {FAIL} failed")

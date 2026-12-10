@@ -25,6 +25,11 @@ services:
       CADENCE_PORT: "8080"
       CADENCE_DB_PATH: "/app/data/cadence.db"
       CADENCE_MEDIA_DIR: "/app/data/media"
+      # On the volume, not in the image. /app/cadence/assets is root-owned and
+      # the process runs as `cadence`, so fetched photographs failed with
+      # "[Errno 13] Permission denied"; and an image layer is discarded on the
+      # next deploy, so even a writable copy would reset the pool every time.
+      CADENCE_SCENES_DIR: "${CADENCE_SCENES_DIR:-/app/data/scenes}"
 
       # Safety first: the container starts in dry run. Flip it from the
       # dashboard's "Go live" button once the queue looks right — no redeploy.
@@ -43,12 +48,20 @@ services:
       META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
 
       # Source-based rules are the default. Explicitly opt into AI if desired.
-      CADENCE_AI_ENABLED: "${CADENCE_AI_ENABLED:-false}"
-      CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
+      # On by default, because off by default here silently overrode everything
+      # else. A compose default always sets the variable, so these two held the
+      # deployed container at ai_enabled=false / provider=offline no matter what
+      # the code's own defaults said - the scriptwriter could be deployed and
+      # still never be called. Turning them on costs nothing where no key is
+      # set: available() finds no provider with a key, returns False, and every
+      # Reel is built from the template exactly as before.
+      CADENCE_AI_ENABLED: "${CADENCE_AI_ENABLED:-true}"
+      CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-gemini}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
-      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.1-flash-lite}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-flash-lite-latest}"
       COVERR_API_KEY: "${COVERR_API_KEY:-}"
       PEXELS_API_KEY: "${PEXELS_API_KEY:-}"
+      PIXABAY_API_KEY: "${PIXABAY_API_KEY:-}"
       GROQ_API_KEY: "${GROQ_API_KEY:-}"
       GROQ_MODEL: "${GROQ_MODEL:-llama-3.3-70b-versatile}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"

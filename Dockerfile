@@ -56,7 +56,7 @@ COPY . .
 
 RUN useradd --system --create-home --uid 10001 cadence \
  && mkdir -p /app/data/media /app/data/music /app/data/backups /app/data/previews \
- && chown -R cadence:cadence /app/data
+ && chown -R cadence:cadence /app/data /app/cadence/assets
 USER cadence
 
 # NOTE: there is deliberately no `VOLUME ["/app/data"]` here.

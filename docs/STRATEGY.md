@@ -149,9 +149,12 @@ In order. Do not skip ahead.
 ## 6. Known gaps
 
 **The asset pool is still too small, but it can now grow.**
-`run.py fetch-scenes` pulls portrait photographs from Pexels into
-`cadence/assets/scenes/`, recording licence, source id, photographer and query
-in `scenes.json`. `scene_library.load_library` refuses any entry with no
+`run.py import-scenes --from <folder> --source unsplash` takes photographs you
+downloaded yourself into `cadence/assets/scenes/`, recording the licence and a
+content hash in `scenes.json`. That is the live route: Pexels has paused new
+API key issuance, and the Pixabay and Unsplash API terms do not fit an
+automated renderer, though all three licences permit the images themselves.
+`run.py fetch-scenes` still works the moment a Pexels key exists again. `scene_library.load_library` refuses any entry with no
 licence, the rule the music library has always had. Needs a free
 `PEXELS_API_KEY`; fetch locally and commit, because the folder is inside the
 Docker image.
@@ -160,11 +163,15 @@ Until a topic holds roughly 24 images, eight cuts a Reel will still repeat.
 The built-in 27 stay outside the manifest on purpose: nobody knows where they
 came from, and that is exactly the question `is_ai_generated` turns on.
 
-**Stock video is not supported.** Every cut is a still with Ken Burns motion.
-The renderer drives a real browser, so a `<video>` layer is possible in
-principle, but frame-accurate seeking has to be coordinated with the capture
-loop, which lives in the HyperFrames sidecar — a separate TypeScript service,
-not this repo.
+**Stock video works, but nobody has watched it yet.** A cut can now be a short
+clip instead of a still: `fetch-scenes --video` fills the pool and
+`CADENCE_SCENE_VIDEO=true` turns it on. The sidecar's own media sync is
+disabled for Cadence compositions, so the renderer seeks each clip itself,
+setting `currentTime` per frame and never calling `play()`. That seeking is
+verified frame-accurate against a clip whose colour encodes its own timestamp,
+but **no finished Reel has been rendered through the real sidecar with it on**.
+A clip that has not buffered renders black rather than failing loudly, which is
+worse than a still. Render one and watch it before letting autopilot have it.
 
 **Facebook is unmeasured.** See §2.
 
@@ -174,3 +181,9 @@ justifying it conflates programmatic rendering with generative AI. If the scene
 photographs are AI-generated the label is correct and must stay; if they are
 licensed stock, it is an unnecessary distribution cost. Nobody has recorded
 where those 27 images came from.
+
+This is now answerable for anything fetched from Coverr, which returns
+`is_ai_generated` per clip and has it recorded in `scenes.json`. A Reel built
+only from assets known not to be AI-generated could declare the flag honestly
+instead of defensively. The 27 built-ins remain the blocker: until somebody
+settles where they came from, every Reel that uses one has to assume the worst.

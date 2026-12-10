@@ -28,17 +28,68 @@ TOPIC_WORDS = {
     "general": "health",
 }
 
+# Empty bait only. This list used to carry five of our own generated hook
+# templates - "one thing cancels it out", "the price of getting this wrong"
+# and friends - so the writer produced them and the gate threw them away.
+# They were banned for being repetitive, but repetition is already caught
+# upstream: _post_fingerprint hashes the rendered on-screen copy and
+# _text_shingles catches near-duplicates. Outlawing the device to stop the
+# repeat threw out the open loop, the stakes line and the cost reveal, which
+# are the three strongest things frame one can do.
+#
+# What stays banned is bait that promises without naming anything. The test
+# is whether the line commits to something the viewer can check. "One thing
+# cancels it out" does. "You won't believe what happens next" never will.
 BANNED = re.compile(
     r"(?i)\b(doctors hate|one weird trick|shocking|you won't believe|"
     r"disgusting|fat and lazy|guaranteed|miracle|secret they|"
     r"source-backed detail|the useful detail comes last|waiting at the end|"
     r"follow for part|follow so part|part\s+\d+\s+of\s+\d+|"
-    r"the price of getting this wrong|every week you keep this up costs|"
-    r"get this wrong for a month|one thing cancels it out|"
-    r"save this before the last one|you(?:'|’)ve been told the wrong thing|"
+    r"you(?:'|’)ve been told the wrong thing|"
     r"the advice everyone repeats.{0,20}wrong|by looking past common myths|"
     r"this guide explains|this article explains|in conclusion)\b"
 )
+
+# Frame one has one job: make not-watching feel like a loss. A complete piece
+# of advice does the opposite - it hands over the whole thing and frees the
+# viewer to scroll. "Eat slowly and chew your food thoroughly to aid
+# digestion" is sound advice and a dead opening, and the gate waved it
+# through while rejecting every line that actually withheld something.
+# The list was short enough to leak. "Extend your daily walk to 20 or 25
+# minutes." opened a real Reel: a finished instruction a viewer can act on
+# without watching, which is exactly what this is here to stop, waved through
+# because `extend` was not written down. Verbs that tell someone to do a thing
+# are a closed enough class to enumerate properly, so enumerate them.
+_IMPERATIVE = re.compile(
+    r"(?i)^(eat|drink|limit|avoid|try|add|keep|start|stop|use|take|make|"
+    r"choose|focus|reduce|increase|include|practice|practise|swap|cut|"
+    r"remember|ensure|aim|consider|maintain|follow|save|read|"
+    # Added after "Extend your daily walk..." shipped. Only verbs that would
+    # be odd as the first word of a noun phrase belong here: `sleep`, `rest`,
+    # `walk`, `balance`, `set` and the like open a subject at least as often
+    # as a command - "Sleep debt is the thing nobody counts" is a statement,
+    # and banning it would cost more good hooks than it saves bad ones.
+    r"extend|shorten|lengthen|schedule|replace|swap|prioritise|prioritize|"
+    r"apply|rinse|soak|moisturise|moisturize|hydrate|stretch|prep)\b")
+
+# An imperative may open a hook as long as the line still withholds: a stake,
+# a contradiction, a question, something named but unexplained.
+_WITHHOLDS = re.compile(
+    r"(?i)(\?|\bone thing\b|\balmost\b|\bbut\b|\buntil\b|\bnobody\b|"
+    r"\bmost people\b|\bhere(?:'|’)s why\b|\bthis is why\b|\bwrong\b|"
+    r"\bcosts?\b|\band you\b|\bor you\b|\bexcept\b|\bstill\b|"
+    r"\bno one\b|\bunless\b)")
+
+
+def withholds(text: str) -> bool:
+    """Does this line leave the viewer something to stay for?"""
+    return bool(_WITHHOLDS.search(" ".join(str(text or "").split())))
+
+
+def is_finished_advice(text: str) -> bool:
+    """A complete instruction: true of a tip, false of a hook."""
+    t = " ".join(str(text or "").split())
+    return bool(_IMPERATIVE.match(t)) and not withholds(t)
 _ABSTRACT_OPENER = re.compile(
     r"(?i)^(?:everything|nothing|life|success)\s+(?:looks?|seems?|is)\s+"
     r"(?:effortless|easy|simple|perfect)\b"
@@ -181,6 +232,9 @@ def first_frame_ok(text: str) -> tuple[bool, str]:
         return False, "series numbering does not make a useful opening"
     if BANNED.search(t):
         return False, "generic teaser or engagement bait"
+    if is_finished_advice(t):
+        return False, ("a finished instruction - it can be acted on without "
+                       "watching, so there is nothing to stay for")
     if _ABSTRACT_OPENER.search(t):
         return False, "too abstract to tell a new viewer what they will get"
     if len(t) > MAX_HOOK_CHARS:
@@ -194,6 +248,82 @@ def first_frame_ok(text: str) -> tuple[bool, str]:
     if t.rstrip().endswith((",", "and", "or", "but", "-", "—")):
         return False, "depends on the next line"
     return True, ""
+
+
+# The bandit picks a hook style, the writer then writes against the source it
+# has, and nobody ever checked that the line delivered the style. "The
+# marathon myth" is filed as `number` and holds no number. That costs twice:
+# the learner credits or blames an arm for a line that was never that style,
+# and choose_archetype reads the same label to pick the visual world - a
+# `number` hook is sent to checklist_card or data_pulse, which are built to
+# show a figure that is not there.
+#
+# A style is only claimed when its signature is actually on the frame.
+_SIGNATURE = {
+    # A clock time is not a quantity. "It always hits at 3pm" is a time
+    # anchor; counting its 3 as a number sends it to a stat template.
+    "number": re.compile(
+        r"(?i)(\d+(?!\s?(?:am|pm)\b)|"
+        r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\b)"),
+    "question": re.compile(r"\?"),
+    "myth": re.compile(
+        r"(?i)\b(myth|everyone (?:says|thinks)|told|supposed to|actually|"
+        r"isn(?:'|’)t|not true|wrong)\b"),
+    "time_anchor": re.compile(
+        r"(?i)(\b\d{1,2}\s?(?:am|pm)\b|\b(morning|afternoon|evening|night|"
+        r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)"),
+    # Identity is a stance - "this is about people like you" - not merely the
+    # word "your". "Eat slowly and chew your food" addresses nobody in
+    # particular, and counting it as identity hands the arm a credit it never
+    # earned.
+    "identity": re.compile(
+        r"(?i)(\bif you\b|\byou(?:'|’)(?:ve|re)\b|\byou have ever\b|"
+        r"\bever (?:called|felt|told|tried|been)\b|\bthis is for you\b|"
+        r"\bpeople like (?:you|us)\b)"),
+    "pov": re.compile(r"(?i)(\byou\b|\byour\b)"),
+}
+
+
+# A moment you could set a watch by, as opposed to a time of day in general.
+_STRONG_TIME = re.compile(
+    r"(?i)(\b\d{1,2}\s?(?:am|pm)\b|\b\d{1,2}:\d{2}\b|"
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)")
+
+
+def style_matches(style: str, text: str) -> bool:
+    """Is this line actually the style it is filed under?
+
+    Styles with no checkable signature always match: there is nothing to be
+    wrong about.
+    """
+    sig = _SIGNATURE.get(str(style or "").strip().lower())
+    return True if sig is None else bool(sig.search(str(text or "")))
+
+
+def detect_style(text: str, fallback: str = "plain") -> str:
+    """The style this line really is, for when the claimed one does not fit."""
+    t = " ".join(str(text or "").split())
+    if not t:
+        return fallback
+    # Order matters, and so does strength of evidence. A clock time or a named
+    # weekday pins a line to a moment; "morning" merely tints it, and letting
+    # that outrank a count turns "Three things cancel out your morning
+    # routine" into a time anchor. Strong time first, then the count, then the
+    # ambient signals.
+    if _SIGNATURE["question"].search(t):
+        return "question"
+    if _STRONG_TIME.search(t):
+        return "time_anchor"
+    for style in ("number", "time_anchor", "myth", "identity"):
+        if _SIGNATURE[style].search(t):
+            return style
+    return "plain"
+
+
+def honest_style(style: str, text: str) -> str:
+    """The style to record: the claimed one if earned, else what it really is."""
+    claimed = str(style or "").strip().lower() or "plain"
+    return claimed if style_matches(claimed, text) else detect_style(text, claimed)
 
 
 def promises_payoff_last(style: str) -> bool:

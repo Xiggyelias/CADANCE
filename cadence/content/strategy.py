@@ -1501,6 +1501,21 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         atomizer.mark_used(sorted(used_ids))
         return None
 
+    # The arm named a style before a word was written. Record the style the
+    # opening frame actually turned out to be, not the one that was ordered:
+    # the learner credits this label, and choose_archetype picks the visual
+    # world from it, so a `number` hook holding no number is charged to the
+    # wrong arm and sent to a template built to show a figure it hasn't got.
+    shown_hook = str((slides[0].get("text") if slides else "") or "")
+    honest_hook = psych_hooks.honest_style(hook_style, shown_hook)
+    if honest_hook != hook_style:
+        log_event(
+            f"filed this one as {honest_hook}, not {hook_style}: the opening "
+            f"never delivered {hook_style}",
+            scope="strategy", account_id=account_id,
+        )
+        hook_style = honest_hook
+
     try:
         post_id = ex(
             """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
@@ -1592,7 +1607,16 @@ def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
         any("best point is last" in w.issue for w in pred.weaknesses)
         and not (hook_style == "anticipation" and has_final_answer)
     )
-    if broken_promise and len(slides) > 2:
+    # Not when the model wrote it. This reorder assumes the body beats are
+    # interchangeable facts, which is true of a stitched script and false of an
+    # authored one: moving the "best" beat to the end of a four-beat arc puts
+    # the closing ask in the middle and leaves the turn to land after it. That
+    # is what it did - a Reel opened on the alarm, stated the point, asked for
+    # the comment, and then explained why. The LLM path also gives every beat
+    # the same source_quality, so `best` is decided by a tie-breaker on digits
+    # and word count: it is not even choosing well.
+    written_by_model = any(s.get("written_by") == "llm" for s in slides)
+    if broken_promise and len(slides) > 2 and not written_by_model:
         body = slides[1:]
         promised_action = bool(slides[0].get("promised_payoff_kind") == "action")
         # Prefer the extractor's source quality signal; use concreteness only
@@ -1961,7 +1985,16 @@ def _daily_format_targets(day: dt.date, rate: float, *, story_enabled: bool) -> 
     cap = max(1, min(MAX_POSTS_PER_DAY, int(float(rate) + 0.999)))
     reserve_story = 1 if story_enabled and cap >= 2 else 0
     main_slots = max(0, cap - reserve_story)
-    carousel = int(day.weekday() in (2, 4) and main_slots >= 5)
+    # The Wednesday/Friday carousel used to need main_slots >= 5, which means
+    # posts_per_day >= 6 once a Story is reserved. The account runs at 2.0, so
+    # that test was never once true and not one carousel has been planned since
+    # the gate went in.
+    #
+    # _remaining_daily_targets fills carousel before reel precisely because this
+    # is the test slot: it is how the account learns whether the format works at
+    # all. One main slot is enough to spend on it, and on those two days that is
+    # what the slot is for - the Reels have the other five.
+    carousel = int(day.weekday() in (2, 4) and main_slots >= 1)
     reels = min(4, max(0, main_slots - carousel))
     return {"reel": reels, "carousel": carousel}
 

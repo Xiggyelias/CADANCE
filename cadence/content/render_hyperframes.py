@@ -62,7 +62,16 @@ _ARCH_FAMILY: dict[str, str] = {
 
 SLIDE_S = 2.4
 GIF_LOOP_SLIDE_S = 1.9
-MAX_REEL_S = 16.5
+# 25s is the ceiling now, not 16.5. The cap only binds on the silent path -
+# with narration the timeline comes off the audio - but 16.5 was squeezing a
+# four-beat story into less time than it takes to tell, which is the other half
+# of why these felt rushed.
+MAX_REEL_S = 25.0
+
+# The longest the opening card will be held for the sake of reading it. Past
+# this a hook is too long to be a hook, and the answer is a shorter line
+# rather than a slower film.
+READ_FLOOR_MAX_S = 5.0
 
 
 class HyperFramesUnavailable(RuntimeError):
@@ -217,7 +226,26 @@ def _scene_durations(
     gif_compact: bool = False,
     voice_durs: list[float] | None = None,
 ) -> list[float]:
+    # Body copy is skimmed at roughly 4.2 words a second. The opening card is
+    # not skimmed - it is 84px type that a stranger reads cold, at about 2.6
+    # words a second, while deciding whether to stay. Sizing scene 0 on the
+    # skim rate and then capping it at 3.8s gave a ten-word hook 3.2 seconds
+    # of screen for a 4.4 second read, so the strongest openings - the ones
+    # that run two clauses and turn - were cut off mid-sentence. That is the
+    # "rushed" feeling: not the cutting, the reading.
+    def _read_floor(text: str) -> float:
+        n = max(1, len(str(text or "").split()))
+        return min(READ_FLOOR_MAX_S, 0.6 + n / 2.6)
+
     if not gif_compact and voice_durs and len(voice_durs) == len(slides):
+        # No read floor here, and it must stay that way. The voiceover is
+        # synthesized before this runs - these durations come back off an audio
+        # file that already exists - so the visual timeline is derived from the
+        # voice, not the other way round. Stretching scene 0 to its reading
+        # time would hold the opening card past its own narration and slide
+        # every later scene's visuals behind its words. Nor is a floor needed:
+        # a spoken hook takes about as long to say as an unspoken one takes to
+        # read, so the card is already on screen for the length of the line.
         return [round(max(2.4, float(d)), 2) for d in voice_durs]
 
     durs: list[float] = []
@@ -228,6 +256,8 @@ def _scene_durations(
         else:
             base = 2.3 if i == 0 else 2.2
             d = max(base, min(3.8, 1.7 + words / 4.2))
+            if i == 0:
+                d = max(d, _read_floor(s.get("text", "")))
         durs.append(round(d, 2))
     cap = 8.8 if gif_compact else MAX_REEL_S
     total = sum(durs)
@@ -449,6 +479,8 @@ _TIMELINE_ENGINE_JS = r"""
   var voDock = document.getElementById("vo-karaoke");
   var hookEl = document.getElementById("hook-card");
   var hookUntil = hookEl ? (parseFloat(hookEl.getAttribute("data-hook-until") || "0") || 0) : 0;
+  var ctaEl = document.getElementById("cta-pill");
+  var ctaFrom = ctaEl ? (parseFloat(ctaEl.getAttribute("data-cta-from") || "0") || 0) : 0;
 
   var phrases = [];
   var rawPhrases = document.getElementById("vo-phrases-data");
@@ -491,6 +523,19 @@ _TIMELINE_ENGINE_JS = r"""
       var scale = (mode % 2 === 0) ? (1.02 + 0.07 * p) : (1.09 - 0.06 * p);
       var tx = (mode === 0) ? (-10 * p) : (mode === 1) ? (10 * p) : (mode === 2) ? (8 - 14 * p) : (-8 + 14 * p);
       var ty = (mode % 2 === 0) ? (-8 * p) : (6 - 12 * p);
+
+      // A clip layer is seeked, never played: the renderer drives time itself,
+      // so a video running on its own clock desynchronises from the cut.
+      var vid = layer.querySelector("video[data-clip]");
+      if (vid) {
+        var want = Math.max(0, gt - kStart);
+        var vdur = Number(vid.duration);
+        if (isFinite(vdur) && vdur > 0.1) want = want % vdur;
+        if (Math.abs((Number(vid.currentTime) || 0) - want) > 0.03) {
+          try { vid.currentTime = want; } catch (e) {}
+        }
+        if (!vid.paused) { try { vid.pause(); } catch (e) {} }
+      }
 
       layer.style.opacity = clamp01(alpha).toFixed(4);
       layer.style.zIndex = String(10 + k + (k === activeIdx ? 10 : 0));
@@ -557,6 +602,13 @@ _TIMELINE_ENGINE_JS = r"""
              : (gt >= hookUntil) ? 0
              : 1 - (gt - (hookUntil - fade)) / fade;
       hookEl.style.opacity = clamp01(hv).toFixed(3);
+    }
+    if (ctaEl) {
+      // The call to action lives outside the <section> tracks, so it is this
+      // function's job to time it. Fades in over the closing scene and stays.
+      var cfade = 0.35;
+      var cv = (gt <= ctaFrom) ? 0 : (gt - ctaFrom) / cfade;
+      ctaEl.style.opacity = clamp01(cv).toFixed(3);
     }
     renderCaptions(gt);
   }
@@ -688,6 +740,9 @@ def build_composition(
     text-shadow: 0 4px 22px rgba(0,0,0,0.78), 0 1px 5px rgba(0,0,0,0.94), 0 0 42px rgba(0,0,0,0.44);
     word-wrap: break-word;
   }}
+  /* A clip has to fill the frame exactly as the still it replaces does. */
+  .bg-clip {{ object-fit: cover; width: 100%; height: 100%; display: block; }}
+
   .story-hook.hook-md {{ font-size: 72px; letter-spacing: -0.03em; }}
   .story-hook.hook-sm {{ font-size: 60px; letter-spacing: -0.025em; line-height: 1.08; }}
   .story-hook.hook-xs {{ font-size: 52px; letter-spacing: -0.02em; line-height: 1.12; }}
@@ -700,6 +755,9 @@ def build_composition(
      comment-to-DM funnel waits on. Bottom-anchored, clear of the centred
      captions, and readable over bright photography without a slab. */
   .story-cta-pill {{
+    /* Hidden until renderAt fades it in at the closing scene - it is no longer
+       inside a <section>, so nothing else controls when it appears. */
+    opacity: 0;
     position: absolute; left: 90px; right: 90px; bottom: 210px;
     z-index: 70; pointer-events: none; text-align: center;
     font-family: "Inter", "Segoe UI", Arial, sans-serif;
@@ -712,6 +770,14 @@ def build_composition(
     text-shadow: 0 2px 10px rgba(0,0,0,0.65);
   }}
   .story-cta-pill strong {{ font-weight: 800; }}
+  /* The book the keyword leads to. Two thirds the size of the ask above it
+     and a little way off white, so it reads as a label on the offer rather
+     than a second call to action competing with the first. */
+  .story-cta-book {{
+    margin-top: 6px;
+    font-size: 29px; font-weight: 600; letter-spacing: 0.01em;
+    color: rgba(255,255,255,0.80);
+  }}
 </style>
 </head>
 <body>
