@@ -1613,6 +1613,100 @@ check("every provider failing returns empty so the template path still runs",
       _none == "" and _all_dead == ["gemini", "groq"])
 
 
+# ---------------------------------------------------------------------------
+# Rate limiting. The production log showed four 429s inside one second, all of
+# them downloads, because a refused download was treated as that file's problem
+# and the loop carried on into the next one.
+
+class _ThrottlingPixabay:
+    """Serves the search, then refuses downloads after the first few."""
+
+    def __init__(self, hits, allow_downloads=1):
+        self.hits, self.allow = hits, allow_downloads
+        self.downloads = 0
+        self.refused = 0
+
+    def get(self, url, params=None, headers=None):
+        if url.startswith("https://pixabay.com/api"):
+            return _CoverrResponse({"hits": self.hits, "total": len(self.hits)})
+        self.downloads += 1
+        if self.downloads > self.allow:
+            self.refused += 1
+            return _CoverrResponse(status_code=429)
+        return _CoverrResponse(content=b"fake-bytes-" + str(self.downloads).encode())
+
+
+_throttle_hits = [_pix_image(f"t{i}") for i in range(8)]
+_throttle_client = _ThrottlingPixabay(_throttle_hits, allow_downloads=2)
+_throttled = _sl.fetch_topic_pixabay("nutrition", count=8, api_key="test-key",
+                                     queries=("breakfast",), kind=_sl.KIND_IMAGE,
+                                     client=_throttle_client)
+
+check("a 429 while downloading stops the run instead of asking seven more times",
+      _throttle_client.refused == 1)
+
+check("what landed before the limit is kept, not thrown away",
+      _throttled["added"] == 2)
+
+check("the run reports it was throttled so the caller can back off",
+      bool(_throttled.get("throttled")) is True)
+
+import time as _time                                       # noqa: E402
+
+_spaced = _FakePixabay([_pix_image(f"s{i}") for i in range(4)])
+_t0 = _time.monotonic()
+_sl.fetch_topic_pixabay("skincare", count=4, api_key="test-key",
+                        queries=("serum",), kind=_sl.KIND_IMAGE, client=_spaced)
+_elapsed = _time.monotonic() - _t0
+check("downloads are spaced rather than fired back to back",
+      _elapsed >= 3 * _sl._PIXABAY_DOWNLOAD_GAP_S * 0.8)
+
+# This suite writes into the real scene library, so it clears up after itself.
+for _r in list(_sl._read_manifest()["images"]):
+    _name = str(_r.get("file") or "")
+    if "_pixabay_t" in _name or "_pixabay_s" in _name:
+        _p = _scenes / _name
+        if _p.exists():
+            _p.unlink()
+_sl._write_manifest({"images": [r for r in _sl._read_manifest()["images"]
+                                if "_pixabay_t" not in str(r.get("file") or "")
+                                and "_pixabay_s" not in str(r.get("file") or "")]})
+
+
+class _KeyedSettings:
+    """The real settings, but with a Pixabay key, which the test env lacks."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        if name == "pixabay_api_key":
+            return "test-key"
+        return getattr(self._real, name)
+
+
+_real_settings_fn = _sl.settings
+_sl.settings = lambda: _KeyedSettings(_real_settings_fn())
+_sl._pixabay_quiet_until = 0.0
+_cool_client = _ThrottlingPixabay([_pix_image(f"t{i}") for i in range(6)],
+                                  allow_downloads=0)
+try:
+    _sl.ensure_topic_pool("nutrition", want=99, kind=_sl.KIND_IMAGE,
+                          client=_cool_client)
+    _calls_after_first = _cool_client.downloads
+    _sl.ensure_topic_pool("nutrition", want=99, kind=_sl.KIND_IMAGE,
+                          client=_cool_client)
+    _calls_after_second = _cool_client.downloads
+finally:
+    _sl.settings = _real_settings_fn
+    _sl._pixabay_quiet_until = 0.0
+
+check("the first top-up really reached the network, or this proves nothing",
+      _calls_after_first >= 1)
+check("a refusal buys quiet, so the next render does not ask again to be refused",
+      _calls_after_second == _calls_after_first)
+
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")

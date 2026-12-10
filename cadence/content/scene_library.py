@@ -458,6 +458,18 @@ PIXABAY_VIDEO_SEARCH = "https://pixabay.com/api/videos/"
 # One query per request and a handful of queries per topic stays far below it,
 # so this is handled where it surfaces rather than rate-limited in advance.
 _PIXABAY_RATE_LIMIT_STATUS = 429
+# Pixabay allows 100 requests a minute, and one top-up spends a request per
+# search plus one per file. Downloading back to back burns that in seconds: the
+# production log shows four 429s inside the same second, every one of them a
+# download. Roughly three a second leaves headroom for the searches.
+_PIXABAY_DOWNLOAD_GAP_S = 0.34
+# Pixabay's window is a minute, so once it has refused there is nothing to be
+# gained by asking again inside it. Without this, every render for the next
+# minute spends a search and a download to be told 429 a second time - which is
+# what the production log is full of. Process-local on purpose: a restart
+# clearing it costs one wasted request, and persisting it is not worth a table.
+_PIXABAY_COOLDOWN_S = 75.0
+_pixabay_quiet_until = 0.0
 
 # Largest first: the stage is 1080x1920 and upscaling a small variant shows.
 _PIXABAY_VIDEO_PREFERENCE = ("large", "medium", "small", "tiny")
@@ -517,7 +529,7 @@ def fetch_topic_pixabay(
     c = client or httpx.Client(timeout=60.0)
     try:
         for query in qs:
-            if len(added) >= count:
+            if len(added) >= count or throttled:
                 break
             params: dict[str, Any] = {
                 "key": key, "q": query, "per_page": 40, "safesearch": "true",
@@ -541,8 +553,9 @@ def fetch_topic_pixabay(
                           level="warn", scope="scenes")
                 continue
 
+            last_download = 0.0
             for hit in (r.json().get("hits") or []):
-                if len(added) >= count:
+                if len(added) >= count or throttled:
                     break
                 sid = str(hit.get("id") or "")
                 if not sid or sid in have:
@@ -562,8 +575,23 @@ def fetch_topic_pixabay(
                 name = _safe_name(topic, "pixabay", sid)
                 if want_video:
                     name = name.replace(".jpg", ".mp4")
+                gap = _PIXABAY_DOWNLOAD_GAP_S - (time.monotonic() - last_download)
+                if last_download and gap > 0:
+                    time.sleep(gap)
                 try:
                     blob = c.get(url)
+                    last_download = time.monotonic()
+                    # A 429 here is not this file's problem, it is the whole
+                    # run's: every remaining hit is about to be refused the
+                    # same way. Treating it as one more failed download is what
+                    # turned a single refusal into a burst of them in the log
+                    # and still filled no pool.
+                    if blob.status_code == _PIXABAY_RATE_LIMIT_STATUS:
+                        throttled = True
+                        log_event("pixabay rate limit hit while downloading; "
+                                  "stopping this run and keeping what landed",
+                                  level="warn", scope="scenes")
+                        break
                     blob.raise_for_status()
                     (scenes_dir / name).write_bytes(blob.content)
                 except Exception as exc:
@@ -629,9 +657,14 @@ def ensure_topic_pool(topic: str, *, want: int = 14, kind: str = KIND_IMAGE,
         key = ""
     if not key:
         return 0
+    global _pixabay_quiet_until
+    if time.monotonic() < _pixabay_quiet_until:
+        return 0
     try:
         res = fetch_topic_pixabay(topic, count=min(want - have, 10), kind=kind,
                                   api_key=key, client=client)
+        if res.get("throttled"):
+            _pixabay_quiet_until = time.monotonic() + _PIXABAY_COOLDOWN_S
         return int(res.get("added") or 0)
     except Exception as exc:
         log_event(f"pixabay top-up skipped for {topic}: {exc}",
