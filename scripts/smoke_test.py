@@ -2064,6 +2064,26 @@ check("voiceover narration covers every beat, book beats included",
       "slides[:3]" not in _vo_code,
       "synthesize_reel_voiceover must not drop the guide beats")
 
+# The CTA pill -- book, cover, where to buy -- lives inside .scene. Background
+# cuts are stacked by script, and while that stack was keyed to the absolute
+# cut index it climbed past .scene once a Reel had more than a dozen cuts, so
+# the footage painted over the purchase frame. Bound the band, not the wording.
+import re as _re_z, pathlib as _pl_z
+_src_hf = _pl_z.Path("cadence/content/render_hyperframes.py").read_text(encoding="utf-8")
+_scene_z = int(_re_z.search(r"\.scene \{\{[^}]*z-index:\s*(\d+)", _src_hf).group(1))
+_band = _re_z.search(
+    r"if \(rel < -\d+\) rel = -\d+; else if \(rel > (\d+)\) rel = \d+;\s*"
+    r"layer\.style\.zIndex = String\((\d+) \+ rel \+ \(k === activeIdx \? (\d+) : 0\)\)",
+    _src_hf)
+check("background cuts are stacked relative to the active cut, not by index",
+      _band is not None,
+      "no bounded z-index band found in renderEditorialCuts")
+if _band:
+    _max_bg_z = int(_band.group(2)) + int(_band.group(1)) + int(_band.group(3))
+    check("footage can never paint over the scene layer that holds the CTA",
+          _max_bg_z < _scene_z,
+          f"max background z-index {_max_bg_z} >= .scene z-index {_scene_z}")
+
 # Headless Chrome stops painting <video> elements past about a dozen: the
 # later ones never appear and the fallback still shows through instead, which
 # is what made an 83-second Reel look like one kettlebell photo.

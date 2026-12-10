@@ -534,7 +534,17 @@ _TIMELINE_ENGINE_JS = r"""
         : ((mode % 2 === 0) ? (-8 * p) : (6 - 12 * p));
 
       layer.style.opacity = clamp01(alpha).toFixed(4);
-      layer.style.zIndex = String(10 + k + (k === activeIdx ? 10 : 0));
+      // Only the active cut and its crossfade neighbours are ever on screen
+      // together, so stack them relative to the active one inside a tight band.
+      // This used to be the absolute cut index (10 + k + 10), which stayed
+      // under .scene's z-index of 30 only while a Reel had eight cuts. At
+      // twenty it reached 39, so the background painted over the scene layer --
+      // and the CTA pill with the book and cover lives in that layer. The last
+      // cut never fades out by design, so it covered the purchase frame for
+      // the whole close of the Reel.
+      var rel = k - activeIdx;
+      if (rel < -2) rel = -2; else if (rel > 2) rel = 2;
+      layer.style.zIndex = String(12 + rel + (k === activeIdx ? 5 : 0));
       layer.style.transform = "translate3d(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px,0) scale(" + scale.toFixed(4) + ")";
     }
 
