@@ -1154,11 +1154,11 @@ check("topic fit boosts Afrobeat/Amapiano tracks for fitness",
       _af_mean > _amb_mean + 0.05,
       f"afrobeat mean {_af_mean:.3f} vs ambient {_amb_mean:.3f} over 200 draws")
 
-# Reels are ~60-second sales stories now, so the fallback cap has to clear a
-# six-beat narration. Pacing stays tight: the length comes from more story,
-# not from slower delivery.
-check("Reel duration cap allows a six-beat story, pacing still tight",
-      56.0 <= hf_mod.MAX_REEL_S <= 70.0 and vo_mod.PAUSE_GAP_S <= 0.20
+# Reels are Reddit-style stories now, ~90s and allowed to run longer. The
+# ceiling only stops a runaway. Pacing stays tight: length comes from more
+# story, not from slower delivery.
+check("Reel duration ceiling clears a Reddit-length story, pacing still tight",
+      100.0 <= hf_mod.MAX_REEL_S <= 180.0 and vo_mod.PAUSE_GAP_S <= 0.20
       and vo_mod._BEAT_PROSODY[0][0].startswith("+"),
       f"max={hf_mod.MAX_REEL_S}s pause={vo_mod.PAUSE_GAP_S}s prosody={vo_mod._BEAT_PROSODY[0]}")
 
@@ -1559,7 +1559,12 @@ check("Reel 44 paper_journal never leaks stale Drop the disguise or Chapter 2 or
       and "CHAPTER TWO" not in _r44_html
       and "Chapter 2" not in _r44_html
       and "bottle-pen-oval" not in _r44_html
-      and "PLAYBOOK" in _r44_html)
+      and "cta-pill" in _r44_html)
+# The closing pill sells the book rather than asking for a DM.
+check("the closing pill invites a purchase, not a comment",
+      ("bookstore" in _r44_html and "Comment" not in _r44_html)
+      if "cta-book-name" in _r44_html else True,
+      _r44_html[_r44_html.find("cta-pill"):][:160])
 
 _r44_atoms = story_mod._order_atoms(
     [
@@ -2016,6 +2021,27 @@ check("a clip is still ranked by what it actually shows",
 # share only "squeezing" -- a single word, so the two-shared-words rule let the
 # second through and it was queued behind the first.
 _soap = {"Squeezing a wet bar of hand soap until it shoots across the tile."}
+# Patching only the template path left every LLM-written caption without a
+# price or a product link -- and the LLM path is the one that runs.
+_pp = {"label": "The Clear Skin Reset: Sensitive & Acne Routine Guide",
+       "price": 12.99, "url": "https://selar.com/9198zy3x5c"}
+_capres = captions.ensure_purchase_block(
+    {"caption": "A story about skin.\n\n#skin", "caption_body": "A story about skin.",
+     "hashtags": ["#skin"]}, _pp)
+check("every caption names the book, its verified price and its link",
+      "The Clear Skin Reset" in _capres["caption"]
+      and "$12.99" in _capres["caption"]
+      and "https://selar.com/9198zy3x5c" in _capres["caption"],
+      _capres["caption"][-90:])
+check("a caption already naming the book is not made to repeat it",
+      captions.ensure_purchase_block(
+          {"caption": "Get The Clear Skin Reset ($12.99) today.",
+           "caption_body": "Get The Clear Skin Reset ($12.99) today.",
+           "hashtags": []}, _pp)["caption"].count("The Clear Skin Reset") == 1)
+check("a caption with no product is left alone",
+      captions.ensure_purchase_block(
+          {"caption": "x", "caption_body": "x", "hashtags": []}, None)["caption"] == "x")
+
 # A six-beat story that renders as four beats is the failure that produced a
 # 22-second "60-second" Reel: the book beats were dropped before narration,
 # the plan returned four durations, and the renderer fell back to its own.
@@ -2030,13 +2056,34 @@ _six = [
 _durs = hf_mod._scene_durations(_six)
 check("a six-beat story keeps all six scenes",
       len(_durs) == 6, f"{len(_durs)} scenes")
-check("a six-beat story paces to roughly a minute, not twenty seconds",
-      45.0 <= sum(_durs) <= 75.0,
+check("a multi-beat story paces to a minute or more, not twenty seconds",
+      45.0 <= sum(_durs) <= 110.0,
       f"fallback pacing totals {sum(_durs):.1f}s for 142 narrated words")
 _vo_code = "\n".join(l for l in _vo_src.splitlines() if not l.lstrip().startswith("#"))
 check("voiceover narration covers every beat, book beats included",
       "slides[:3]" not in _vo_code,
       "synthesize_reel_voiceover must not drop the guide beats")
+
+# A first-person story must never turn into a testimonial for the product.
+check("a result claimed from the book is stripped out",
+      all(story_mod._RESULT_CLAIM.sub("", s) != s for s in (
+          "I read it and it changed my life.",
+          "Three weeks later I lost 15 pounds.",
+          "My acne cleared completely after two months.")))
+check("owning the problem and the decision is left alone",
+      all(story_mod._RESULT_CLAIM.sub("", s) == s for s in (
+          "I am working through it now.",
+          "That is when I opened the guide.",
+          "I finally admitted my routine was upside down.")))
+# These are digital guides sold from one Selar storefront.
+check("a Reel never sends anyone to a local bookstore",
+      story_mod._LOCAL_STORE.sub("our bookstore",
+          "pick up a copy at your favorite local bookstore")
+      == "pick up a copy at our bookstore"
+      and story_mod._LOCAL_STORE.sub("our bookstore", "Get it in our bookstore.")
+      == "Get it in our bookstore."
+      and story_mod._LOCAL_STORE.sub("our bookstore", "I walked past a local shop")
+      == "I walked past a local shop")
 
 # The one thing this engine must never do is invent a product. The model
 # announced "Understanding Blood Sugar and Daily Energy" as the guide when the

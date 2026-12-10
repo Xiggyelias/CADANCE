@@ -421,6 +421,28 @@ def _strip_invented_titles(text: str, book_label: str) -> str:
     return out
 
 
+# Phrases that turn a first-person story into a testimonial for the product.
+_RESULT_CLAIM = re.compile(
+    r"(?i)\s*(?:and\s+)?(?:it|this|the (?:book|guide|plan))?\s*"
+    r"(?:completely\s+|totally\s+|finally\s+)?"
+    r"(?:changed my life|fixed (?:me|my|everything)|cured|healed me|"
+    r"transformed my (?:life|body|skin)|melted away|"
+    r"i lost \d+[^.]*|i dropped \d+[^.]*|my (?:skin cleared|acne cleared)[^.]*|"
+    r"\d+\s*(?:weeks?|months?|days?|pounds?|kilos?|kg|lbs?)\s+later[^.]*)"
+    r"[^.]*\.?",
+)
+
+# "your favourite local bookstore" slipped past a version of this that did not
+# allow an adjective in the middle. These are digital guides from one Selar
+# storefront; no high street sells them.
+_LOCAL_STORE = re.compile(
+    r"\b(?:your|a|the|any)\s+(?:\w+\s+){0,2}"
+    r"local\s+(?:book\s?store|book\s?shop)\b"
+    r"|\blocal\s+book\s?(?:store|shop)\b"
+    r"|\byour\s+(?:\w+\s+){0,2}book\s?store\b",
+    re.IGNORECASE,
+)
+
 _MENTIONS_PURCHASE_ROUTE = re.compile(
     r"(?i)\b(bookstore|book store|bio|profile|selar|shop|store)\b"
 )
@@ -520,19 +542,20 @@ def _craft_story_llm(
     frame = _STORY_PSYCH_FRAMES[(seed_idx + len(article_title)) % len(_STORY_PSYCH_FRAMES)]
 
     system = (
-        "You are an elite direct-response health storyteller writing ~60-second Instagram Reels that "
-        "sell a specific ebook through story. Every Reel follows ONE fictional-but-ordinary character "
-        "through a real health problem until the book becomes the obvious next step. NEVER open with "
-        "mode-collapsed clichés ('cold engine', 'parking brake', 'paper dam', 'leaky bucket', 'broken "
-        "clock', 'empty tank') or flat tip cards ('Eat protein'). Apply Verbalized Sampling (Zhang et "
-        "al.): brainstorm 3 wildly distinct, low-probability (p <= 0.14) openings across different "
-        "sensory worlds, then write the strongest 6-beat story. "
-        "HARD RULES, no exceptions: the character is clearly ordinary and unnamed-or-first-name-only; "
-        "NEVER write a testimonial, a quoted customer, a before/after result, a number of pounds or "
-        "weeks, a medical diagnosis, a cure, or any promise of a guaranteed outcome; NEVER claim the "
-        "book contains a feature you were not told about; describe the book only as a guide, plan or "
-        "resource. Persuade by making the problem vivid and the next step obvious, never by promising "
-        "results. No 'buy now', no 'link in bio' inside the narration, no 'follow for part 2'."
+        "You are a storyteller writing first-person Reddit-style confessional posts, read aloud "
+        "as ~90-second Instagram Reels for a health and habits channel. The voice is one ordinary "
+        "person telling you what happened to them: plain, specific, a little self-deprecating, "
+        "present-tense where it helps. Think r/getdisciplined or r/decidingtobebetter -- the texture "
+        "of a real post, with small concrete details (the time on the clock, the third coffee, the "
+        "excuse they used). NEVER open with mode-collapsed metaphor clichés ('cold engine', 'paper "
+        "dam', 'leaky bucket') -- a Reddit post opens with a situation, not a metaphor. "
+        "HARD RULES, no exceptions. The narrator may own the PROBLEM and the REALISATION. The "
+        "narrator must NEVER claim a result from the book or from any change: no weight lost, no "
+        "skin cleared, no energy fixed, no 'three weeks later', no before/after, no numbers of "
+        "pounds or weeks, no diagnosis, no cure, no 'it changed my life'. The story ends at the "
+        "point of deciding to learn more, NOT at an outcome. The book is a guide the narrator is "
+        "turning to, never a thing that has already worked for them. Describe only what a guide of "
+        "that title plainly covers. No 'buy now', no 'link in bio' inside the narration."
     )
 
     book_instruction = (
@@ -564,34 +587,39 @@ Verified source points:
 {avoid_block}
 
 STEP 1 — VERBALIZED SAMPLING ("candidates", 3 entries, low-probability creative tail):
-Generate 3 radically different opening concepts (`probability` between 0.05 and 0.14):
-- Candidate 1 (In Medias Res Sensory Scene): drop straight into an atmospheric everyday or cinematic moment unrelated to health.
-- Candidate 2 (Craft / Nature / Acoustic Paradox): a surprising physical contrast from music, architecture, cooking, navigation, light, or nature.
-- Candidate 3 (Human Perception / Social Illusion): a subtle quirk of how the mind misreads urgency, effort, or reward.
+Generate 3 radically different FIRST-PERSON opening lines, the kind that opens a Reddit post (`probability` between 0.05 and 0.14). Every one must be something a real person says about themselves. NO metaphors, NO similes, NO "like a ...", NO scene-setting about ships, towels, clay, engines or weather:
+- Candidate 1 (The Admission): something slightly embarrassing they finally admit. e.g. "I told everyone I was a morning person. I was lying."
+- Candidate 2 (The Thing I Blamed): the wrong thing they blamed for years. e.g. "For two years I blamed my job for how tired I was."
+- Candidate 3 (The Small Humiliating Moment): one concrete moment that gave it away. e.g. "I fell asleep in a meeting I had called."
 Each candidate has keys: `"angle"`, `"probability"`, `"hook"`, `"visual"`.
+The `"hook"` MUST start with "I", "My", "We", "For", "Everyone", "Nobody" or a similar personal opening, and MUST NOT contain "like a", "as if", or any comparison to an object.
 
 STEP 2 — SELECT & EXPAND THE SHARPEST WINNER ("selected"):
-Choose the most visually magnetic, universally relatable (both men & women) candidate whose image stays 100% pure on Beat 0, then expand ONLY that winner into `"selected"` as a SIX-BEAT, roughly 60-second sales story:
-1. BEAT 0 — HOOK (0-5s): transport the viewer. Stay inside that world's own physics/verbs, zero wellness buzzwords, grammatically complete.
-2. BEAT 1 — CHARACTER & PROBLEM (5-18s): introduce one ordinary person (unnamed, or a common first name) and the health problem from the source facts. Make the viewer recognise themselves. Concrete daily detail, not abstraction.
-3. BEAT 2 — THE STRUGGLE (18-32s): what they keep trying, why it keeps failing, what it is costing them. Use the article's real mistake/misconception. No invented results or numbers.
-4. BEAT 3 — THE GUIDE (32-45s): {book_instruction} Make the book arrive as the answer to the struggle just shown, not as an advert bolted on.
-5. BEAT 4 — WHAT IT GIVES THEM (45-55s): what kind of practical help the guide offers for THIS problem — structure, routines, plans, explanations. Describe only what a guide of this title plainly offers. No outcome promises.
-6. BEAT 5 — PURCHASE CTA (55-60s): a warm, direct invitation to get the guide from the bookstore. Honest and specific, never hypey, never 'buy now'.
-7. Beat lengths in `"selected"` (total narration 150-165 spoken words, ~60 seconds):
-   - "hook": vivid transportive opening line (5-11 words, <= 64 chars, grammatically complete — NO "If..." fragments, NO greetings).
-   - "hook_vo": spoken opener (7-12 words).
-   - "character_text": on-screen line naming the person and problem (6-12 words).
-   - "character_vo": spoken character + problem (30-38 words, two natural [pause] marks).
-   - "struggle_text": on-screen line for the struggle (6-12 words).
-   - "struggle_vo": spoken struggle and its cost (32-40 words, two natural [pause] marks).
-   - "book_text": on-screen line introducing the guide (6-12 words).
-   - "book_vo": spoken introduction of the guide as the answer (30-38 words, include one [pause]).
-   - "value_text": on-screen line on what the guide gives (6-12 words).
-   - "value_vo": spoken description of the practical help (24-32 words, include one [pause]).
-   - "cta_text": on-screen purchase invitation (6-12 words).
-   - "cta_vo": spoken purchase invitation (12-18 words, include [pause] before the invite).
-   - "visual_queries": Array of 6 short concrete stock-video search phrases (2-3 words each! E.g. ["rain hitting glass", "tired woman kitchen", "person staring laptop", "open book table", "chopping fresh vegetables", "calm morning sunlight"] — query[0] films the opener cleanly, and queries 3-4 suit the guide beats).
+Pick the candidate that reads most like a real post someone would actually write, then expand ONLY that winner into `"selected"` as a SEVEN-BEAT first-person story of roughly 90 seconds:
+1. BEAT 0 — THE LINE THAT STOPS THE SCROLL (0-6s): the post's opening confession. First person, no metaphor, no greeting. Something an honest person admits. e.g. "I told everyone I was a morning person. I was lying."
+2. BEAT 1 — WHO I AM AND WHAT MY DAYS LOOK LIKE (6-22s): the ordinary setup, in concrete daily detail drawn from the source facts.
+3. BEAT 2 — HOW IT GOT WORSE (22-40s): the spiral. What I kept doing, the excuses I made, what it started costing me. Specific, not abstract.
+4. BEAT 3 — THE MOMENT IT BECAME UNDENIABLE (40-55s): the small embarrassing moment that made me stop pretending. One scene, concrete.
+5. BEAT 4 — WHAT I ACTUALLY LEARNED (55-70s): the misconception I had, corrected by the source facts, and {book_instruction}
+6. BEAT 5 — WHAT THE GUIDE COVERS (70-82s): what kind of practical help it lays out for THIS problem. Only what a guide of that title plainly covers. No promises.
+7. BEAT 6 — THE INVITATION (82-92s): warm, direct, honest invitation to get the guide from the bookstore. Not hypey.
+CRITICAL: the story ends at deciding to learn, NOT at a result. Never say the book worked, fixed, cured or changed anything for the narrator.
+8. Beat lengths in `"selected"` (total narration 215-250 spoken words, ~90 seconds):
+   - "hook": the opening confession, first person (6-14 words, <= 76 chars, grammatically complete).
+   - "hook_vo": the same line spoken (7-15 words).
+   - "character_text": on-screen line for the setup (5-12 words).
+   - "character_vo": spoken setup, concrete daily detail (34-44 words, two [pause] marks).
+   - "struggle_text": on-screen line for the spiral (5-12 words).
+   - "struggle_vo": spoken spiral, what I kept doing and what it cost (38-48 words, two [pause] marks).
+   - "breaking_text": on-screen line for the undeniable moment (5-12 words).
+   - "breaking_vo": spoken breaking point, one concrete scene (32-42 words, one [pause]).
+   - "book_text": on-screen line for what I learned (5-12 words).
+   - "book_vo": spoken realisation plus the guide I turned to (34-44 words, one [pause]).
+   - "value_text": on-screen line on what the guide covers (5-12 words).
+   - "value_vo": spoken description of the practical help (26-34 words, one [pause]).
+   - "cta_text": on-screen purchase invitation (5-12 words).
+   - "cta_vo": spoken invitation (14-20 words, [pause] before the invite).
+   - "visual_queries": Array of 7 short concrete stock-video search phrases (2-3 words each) matching each beat in order.
 
 Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."""
 
@@ -601,7 +629,7 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             "" if _attempt == 0
             else "\n\nIMPORTANT: Pick a completely fresh metaphor (NEVER use engine, dam, bucket, clock, or soil), keep 'hook' <= 10 words and <= 60 characters, grammatically complete, zero medical claims."
         )
-        data = llm.complete_json(prompt + extra_note, system=system, max_tokens=2200, temperature=temp)
+        data = llm.complete_json(prompt + extra_note, system=system, max_tokens=3000, temperature=temp)
         if not isinstance(data, dict):
             continue
 
@@ -621,6 +649,8 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
         char_vo = _beat("character_vo", "twist_vo")
         strug_t = _beat("struggle_text", "shift_text")
         strug_vo = _beat("struggle_vo", "shift_vo")
+        break_t = _beat("breaking_text")
+        break_vo = _beat("breaking_vo")
         book_t = _beat("book_text")
         book_vo = _beat("book_vo")
         value_t = _beat("value_text")
@@ -642,11 +672,13 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
         # Scrub any overly strong phrasing cleanly before validation
         _scrubbed = []
         for _part in (hook, hook_vo, char_t, char_vo, strug_t, strug_vo,
-                      book_t, book_vo, value_t, value_vo, cta_t, cta_vo):
+                      break_t, break_vo, book_t, book_vo, value_t, value_vo,
+                      cta_t, cta_vo):
             _clean, _ = captions.scrub_claims(_part)
             _scrubbed.append(_clean)
         (hook, hook_vo, char_t, char_vo, strug_t, strug_vo,
-         book_t, book_vo, value_t, value_vo, cta_t, cta_vo) = _scrubbed
+         break_t, break_vo, book_t, book_vo, value_t, value_vo,
+         cta_t, cta_vo) = _scrubbed
 
         # Never let a fabricated product name reach a Reel.
         if book_label:
@@ -661,7 +693,23 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             if book_t and not _names_real_book(book_t, book_label):
                 book_t = book_label
 
-        _beats = (hook, char_t, strug_t, book_t, value_t, cta_t)
+        # A first-person story must never become a testimonial: the narrator
+        # owns the problem, never a result from the guide.
+        for _name, _val in (("book_vo", book_vo), ("value_vo", value_vo),
+                            ("cta_vo", cta_vo), ("break_vo", break_vo)):
+            if _RESULT_CLAIM.search(_val or ""):
+                _val = _RESULT_CLAIM.sub("", _val)
+                _val = " ".join(_val.split())
+            if _name == "book_vo":
+                book_vo = _val
+            elif _name == "value_vo":
+                value_vo = _val
+            elif _name == "cta_vo":
+                cta_vo = _val
+            else:
+                break_vo = _val
+
+        _beats = (hook, char_t, strug_t, break_t, book_t, value_t, cta_t)
         if any(b.rstrip().endswith(("...", "…")) or _TRAILING_INCOMPLETE.search(b)
                for b in _beats if b):
             continue
@@ -670,17 +718,23 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
         # The close is a purchase invitation now, not a DM keyword. A Reel
         # caption link is not clickable, so the spoken CTA points at the one
         # destination that works from a Reel: the bookstore link in the bio.
-        if book_label and book_label.lower() not in cta_vo.lower():
-            cta_vo = f"{cta_vo.rstrip('.')} — it is {book_label}, in our bookstore."
+        if book_label and not _names_real_book(cta_vo, book_label):
+            cta_vo = f"{cta_vo.rstrip('.')} — it is {book_label}."
+        # "your local bookstore" is wrong: these are digital guides sold from
+        # one Selar storefront. Keep the route honest and say it once.
+        cta_vo = _LOCAL_STORE.sub("our bookstore", cta_vo)
+        cta_t = _LOCAL_STORE.sub("our bookstore", cta_t)
+        value_vo = _LOCAL_STORE.sub("our bookstore", value_vo)
         if not _MENTIONS_PURCHASE_ROUTE.search(cta_vo):
             cta_vo = f"{cta_vo.rstrip('.')}. Tap the bookstore link in our bio."
+        cta_vo = " ".join(cta_vo.split())
 
         vq_raw = script.get("visual_queries")
         vqs = (
             [str(q).strip()[:50] for q in vq_raw if str(q).strip()][:4]
             if isinstance(vq_raw, list) else []
         )
-        while len(vqs) < 6:
+        while len(vqs) < 7:
             defaults = _default_visual_queries(topic)
             vqs.append(defaults[len(vqs) % len(defaults)])
 
@@ -735,12 +789,16 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             _body(1, "THE PERSON", char_t, char_vo, vqs[1], "mistake"),
             _body(2, "THE STRUGGLE", strug_t, strug_vo, vqs[2], "mistake"),
         ]
+        if break_t and break_vo:
+            slides.append(_body(3, "THE MOMENT", break_t, break_vo, vqs[3], "mistake"))
         # Beats 3 and 4 are the guide. They only exist when the model answered
         # in the six-beat shape; a 4-beat answer still renders, one beat shorter.
         if book_t and book_vo:
-            slides.append(_body(3, "THE GUIDE", book_t, book_vo, vqs[3], "tip", product))
+            slides.append(_body(len(slides), "WHAT I LEARNED", book_t, book_vo,
+                                vqs[min(4, len(vqs) - 1)], "tip", product))
         if value_t and value_vo:
-            slides.append(_body(4, "WHAT IT GIVES YOU", value_t, value_vo, vqs[4], "tip", product))
+            slides.append(_body(len(slides), "WHAT IT COVERS", value_t, value_vo,
+                                vqs[min(5, len(vqs) - 1)], "tip", product))
         slides.append({
             "type": "cta",
             "index": len(slides),
@@ -751,7 +809,7 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
             "source_kind": "tip",
             "source_quality": 0.9,
             "creative_strategy": hook_style,
-            "visual_query": vqs[min(5, len(vqs) - 1)],
+            "visual_query": vqs[min(6, len(vqs) - 1)],
             "product": product,
             "keyword": keyword,
         })

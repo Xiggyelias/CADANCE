@@ -62,9 +62,10 @@ _ARCH_FAMILY: dict[str, str] = {
 
 SLIDE_S = 2.4
 GIF_LOOP_SLIDE_S = 1.9
-# Only the no-voiceover fallback path is capped here; with narration the
-# scene lengths come from the spoken audio. A six-beat sales story runs ~60s.
-MAX_REEL_S = 64.0
+# Only the no-voiceover fallback path is capped here; with narration the scene
+# lengths come from the spoken audio. A Reddit-style story runs ~90s and may
+# run longer; this ceiling only stops a runaway.
+MAX_REEL_S = 130.0
 
 
 class HyperFramesUnavailable(RuntimeError):
@@ -797,9 +798,15 @@ def build_composition(
     total_s = round(max(4.0, sum(durs)), 2)
 
     phrases = _group_karaoke_phrases(vo_words) if vo_words else _fallback_phrases_from_slides(trimmed, durs)
-    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=8, phrases=phrases)
+    # One cut roughly every 4.2s, so a 60s story is not eight long holds.
+    media_cut_n = max(8, min(18, int(round(total_s / 4.2))))
+    media_cuts = _resolve_editorial_cuts(total_s, num_cuts=media_cut_n, phrases=phrases)
     cuts_attr = _html.escape(json.dumps(media_cuts), quote=True)
-    phrases_json = _html.escape(json.dumps(phrases), quote=False)
+    # NOT html-escaped: an entity inside <script type="application/json"> is
+    # never decoded by the browser, so escaping "&" here put a literal
+    # "&amp; Meal Prep" on screen. Only "<" needs neutralising, to keep the
+    # payload from closing the script element early.
+    phrases_json = json.dumps(phrases).replace("<", "\\u003c")
 
     cta_kw = ""
     for s in reversed(trimmed):
@@ -1085,8 +1092,17 @@ def render(
     try:
         from cadence.content import video_library
         story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
+        # Footage has to cover the CUTS, not the beats. A 90-second story is
+        # cut roughly every four seconds, so seven clips left two thirds of the
+        # cuts falling back on the same few stills and the Reel visibly looped.
+        spoken_words = sum(
+            len(str(s.get("voiceover") or "").replace("[pause]", " ").split())
+            for s in slides
+        )
+        est_s = max(20.0, spoken_words / 2.6)
+        want_clips = max(4, len(slides), min(18, int(round(est_s / 4.2))))
         v_clips = video_library.clips_for_story(
-            topic, count=max(4, len(slides)), seed_key=seed_key,
+            topic, count=want_clips, seed_key=seed_key,
             queries=story_queries or None, auto_fetch=True,
         )
     except Exception:

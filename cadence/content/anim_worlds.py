@@ -607,7 +607,7 @@ def _cta_footer_html(
 ) -> str:
     book_line = (
         f'<span class="cta-book-name">{_html.escape(book_title)}</span>'
-        if book_title and keyword else ""
+        if book_title else ""
     )
     # Real cover artwork, animated in so the closing frame presents the book
     # rather than only naming it.
@@ -616,13 +616,24 @@ def _cta_footer_html(
         f'src="assets/covers/{_html.escape(book_cover)}" alt="" />'
         if book_cover else ""
     )
-    if keyword:
+    # A Reel sells the book now, so the closing pill is a purchase invitation.
+    # It used to read "Comment KEYWORD for the Guide", which asks for a DM
+    # rather than a sale and contradicts the spoken close.
+    if book_title:
         return (
             f'<div class="{cls}{" has-cover" if cover_html else ""}" id="cta-pill">'
             f'{cover_html}'
             f'<span class="cta-copy">{book_line}'
-            f'<span class="cta-action">Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide</span>'
+            f'<span class="cta-action">Get it in our bookstore &middot; link in bio</span>'
             f'</span>'
+            f'</div>'
+        )
+    if keyword:
+        return (
+            f'<div class="{cls}" id="cta-pill">'
+            f'{cover_html}'
+            f'<span class="cta-copy"><span class="cta-action">'
+            f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide</span></span>'
             f'</div>'
         )
     return f'<div class="{cls}" id="cta-pill">{cover_html}{_html.escape(clean_url)}</div>'
@@ -820,7 +831,7 @@ def build_story_scenes(
             from cadence.content import video_library
             story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
             clips = video_library.clips_for_story(
-                topic, count=max(4, len(slides)), seed_key=seed_key,
+                topic, count=max(4, len(slides) * 2), seed_key=seed_key,
                 queries=story_queries or None, auto_fetch=False,
             )
         except Exception:
