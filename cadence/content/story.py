@@ -222,7 +222,8 @@ def _chip_phrase(text: str, fallback: str) -> str:
 
 _SUBORDINATOR = re.compile(
     r"(?i)^(?:when|if|while|because|although|though|unless|after|before|since|"
-    r"whenever|whereas|as)(?![A-Za-z])")
+    r"whenever|whereas|whether|once|despite|rather\s+than|in\s+case|"
+    r"so\s+that|as)(?![A-Za-z])")
 
 
 # A hook that trails off into a bare auxiliary says nothing: "...too

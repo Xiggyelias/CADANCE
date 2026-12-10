@@ -80,7 +80,7 @@ _PROMO_ONLY = re.compile(
     r"follow for (?:the )?(?:next )?(?:part|episode)|buy now|shop now)\b"
 )
 _INCOMPLETE_CLAUSE = re.compile(
-    r"(?i)(?:^(?:if|unless|although|though|while|when|because|since|after|before|whereas|whenever)\b[^,]+[.!?]?$|"
+    r"(?i)(?:^(?:if|unless|although|though|while|when|because|since|after|before|whereas|whenever|whether|once|despite)\b[^,]+[.!?]?$|"
     r"^(?:finally|moreover|furthermore|additionally|secondly|thirdly|meanwhile|however|therefore|consequently),?\s+|"
     r"\b(?:of|with|for|to|and|or|but|consistent|regular|healthy|daily|sharp|proper|essential|effective)\.?$)"
 )
