@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from . import hooks as psych_hooks
+from ..db import log_event
 
 
 # What goes on frame one is a category the viewer recognises, never this
@@ -390,6 +391,25 @@ def craft_reel_story(
     del article_excerpt, prefer_article_variation
     if hook_style not in psych_hooks.styles():
         hook_style = "specificity"
+
+    # Ask the model for the script first. It is the only path that can open
+    # somewhere the article did not - a kitchen at six, cold tiles underfoot -
+    # and walk back to the point, which is what a stranger stays for. It
+    # validates its own output hard and returns nothing when it cannot, so
+    # everything below is still the answer whenever the model is off, rate
+    # limited, hallucinating or simply worse than the template.
+    try:
+        from . import story_llm
+        written = story_llm.craft(
+            topic=topic, article_title=article_title, atoms=atoms,
+            keyword=keyword, hook_style=hook_style,
+            avoid=sorted(avoid) if avoid else None,
+        )
+        if written:
+            return written
+    except Exception as exc:
+        log_event(f"LLM scriptwriter unavailable, using the template: {exc}",
+                  level="warn", scope="story")
     ordered = _order_atoms(atoms, hook_style)
     if len(ordered) < 2:
         return []

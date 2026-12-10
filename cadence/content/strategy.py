@@ -1607,7 +1607,16 @@ def _grade_and_repair(slides: list[dict[str, Any]], *, caption: str,
         any("best point is last" in w.issue for w in pred.weaknesses)
         and not (hook_style == "anticipation" and has_final_answer)
     )
-    if broken_promise and len(slides) > 2:
+    # Not when the model wrote it. This reorder assumes the body beats are
+    # interchangeable facts, which is true of a stitched script and false of an
+    # authored one: moving the "best" beat to the end of a four-beat arc puts
+    # the closing ask in the middle and leaves the turn to land after it. That
+    # is what it did - a Reel opened on the alarm, stated the point, asked for
+    # the comment, and then explained why. The LLM path also gives every beat
+    # the same source_quality, so `best` is decided by a tie-breaker on digits
+    # and word count: it is not even choosing well.
+    written_by_model = any(s.get("written_by") == "llm" for s in slides)
+    if broken_promise and len(slides) > 2 and not written_by_model:
         body = slides[1:]
         promised_action = bool(slides[0].get("promised_payoff_kind") == "action")
         # Prefer the extractor's source quality signal; use concreteness only
