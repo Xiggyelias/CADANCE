@@ -8,6 +8,7 @@
   python run.py sync-catalog [handle]  re-scan blog + Selar storefront books
   python run.py sync-music             download curated royalty-free Reel beats into data/music
   python run.py fetch-scenes           grow the licensed scene photo pool (--topic X --count N)
+  python run.py fetch-videos           grow the Coverr HD stock video clip pool (--topic X --count N)
   python run.py generate-reels <N>     queue N unique non-duplicate Reels (e.g. 15/day)
   python run.py generate-carousels <N> queue N unique editorial Carousels
   python run.py report [handle]        print executive Pitch & Results summary (--save)
@@ -980,6 +981,42 @@ def cmd_fetch_scenes(topic: str = "", count: int = 12) -> int:
     return 0
 
 
+def cmd_fetch_videos(topic: str = "", count: int = 6) -> int:
+    """Grow the Coverr HD stock video clip pool for full-bleed motion Reels."""
+    from cadence.content import video_library
+
+    init_db()
+    topics = [topic.strip().lower()] if topic.strip() else list(video_library.TOPIC_VIDEO_QUERIES)
+    before = video_library.pool_sizes()
+    total = 0
+    print()
+    for t_name in topics:
+        if t_name not in video_library.TOPIC_VIDEO_QUERIES:
+            print(f"  ! unknown topic {t_name!r}; "
+                  f"known: {', '.join(video_library.TOPIC_VIDEO_QUERIES)}")
+            continue
+        try:
+            res = video_library.fetch_topic(t_name, count=count)
+        except RuntimeError as exc:
+            print(f"\n  {exc}\n")
+            return 1
+        except Exception as exc:
+            print(f"  ! {t_name}: {exc}")
+            continue
+        total += int(res["added"])
+        print(f"  {t_name:12s} +{res['added']:3d} clip(s)")
+
+    after = video_library.pool_sizes()
+    print(f"\n  {total} HD clip(s) added in {video_library.clips_dir()}. Pool per topic:")
+    for t_name in sorted(video_library.TOPIC_VIDEO_QUERIES):
+        got = after.get(t_name, 0)
+        grew = got - before.get(t_name, 0)
+        mark = f"  (+{grew})" if grew else ""
+        print(f"    {t_name:12s} {got:3d} clip(s){mark}")
+    print()
+    return 0
+
+
 def cmd_generate_reels(
     count: int = 15, days: int = 1, render_now: bool = False, handle: str = ""
 ) -> int:
@@ -1097,6 +1134,7 @@ COMMANDS = {
     "status": cmd_status, "backup": cmd_backup, "sync-catalog": cmd_sync_catalog,
     "sync-music": cmd_sync_music,
     "fetch-scenes": cmd_fetch_scenes,
+    "fetch-videos": cmd_fetch_videos,
     "ads-plan": cmd_ads_plan, "ads-optimize": cmd_ads_optimize, "ads-status": cmd_ads_status,
     "test": cmd_test,
 }
@@ -1136,9 +1174,9 @@ def main() -> int:
             print("  usage: python run.py preview <post_id>")
             return 1
         return cmd_preview(int(sys.argv[2]))
-    if cmd == "fetch-scenes":
+    if cmd in ("fetch-scenes", "fetch-videos"):
         rest = sys.argv[2:]
-        topic, n = "", 12
+        topic, n = "", (12 if cmd == "fetch-scenes" else 6)
         for i, a in enumerate(rest):
             if a == "--count" and i + 1 < len(rest):
                 try:
@@ -1147,7 +1185,7 @@ def main() -> int:
                     pass
             elif a == "--topic" and i + 1 < len(rest):
                 topic = rest[i + 1]
-        return cmd_fetch_scenes(topic, n)
+        return cmd_fetch_scenes(topic, n) if cmd == "fetch-scenes" else cmd_fetch_videos(topic, n)
     if cmd == "reach-audit":
         rest = sys.argv[2:]
         n = 25

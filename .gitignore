@@ -12,6 +12,7 @@ data/backups/
 data/previews/
 .graphify-src/
 graphify-out/
+output/
 *.log
 *.tmp
 .DS_Store

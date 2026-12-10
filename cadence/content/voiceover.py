@@ -28,33 +28,59 @@ from ..db import log_event
 
 PAUSE_RE = re.compile(r"\[pause\]", re.I)
 
-# Warm, expressive English neural storytellers matched to pillar tone.
+# Flagship multilingual neural storytellers chosen for warm chest tone,
+# authentic conversational flow, and zero metallic synth artifacting.
 TOPIC_VOICES: dict[str, str] = {
-    "skincare":    "en-US-AvaNeural",
-    "weight_loss": "en-US-AndrewNeural",
-    "nutrition":   "en-US-AndrewNeural",
-    "fitness":     "en-US-BrianNeural",
-    "energy":      "en-US-AndrewNeural",
-    "wellbeing":   "en-US-AvaNeural",
-    "general":     "en-US-AndrewNeural",
+    "skincare":    "en-US-AvaMultilingualNeural",
+    "weight_loss": "en-US-AvaMultilingualNeural",
+    "nutrition":   "en-US-EmmaMultilingualNeural",
+    "fitness":     "en-US-BrianMultilingualNeural",
+    "energy":      "en-US-AndrewMultilingualNeural",
+    "wellbeing":   "en-US-AndrewMultilingualNeural",
+    "general":     "en-US-AndrewMultilingualNeural",
 }
 
-DEFAULT_RATE = "+8%"
-PAUSE_GAP_S = 0.16
+_VOICE_FALLBACKS: dict[str, str] = {
+    "en-US-AvaMultilingualNeural": "en-US-AvaNeural",
+    "en-US-EmmaMultilingualNeural": "en-US-EmmaNeural",
+    "en-US-BrianMultilingualNeural": "en-US-BrianNeural",
+    "en-US-AndrewMultilingualNeural": "en-US-AndrewNeural",
+}
+
+# Natural pace. Every beat used to be pushed 7-10% faster than the voice's own
+# speed, which is what made a finished Reel feel hurried: the words arrived
+# before the idea in them had anywhere to go. Edge's neural voices already read
+# at about 150 words a minute, which is faster than anybody explains something
+# out loud, so there was nothing left to gain by pushing and a lot to lose.
+DEFAULT_RATE = "+0%"
+
+# Breath inside a beat, between phrases split on [pause].
+PAUSE_GAP_S = 0.20
 
 # A silent beat before the first word. Long enough to read a hook, short enough
 # that nobody feels the film stall.
-LEAD_IN_S = 0.6
-BEAT_GAP_S = 0.10
-END_TAIL_S = 0.25
+LEAD_IN_S = 0.8
 
-# Scene-by-scene punchy conversational prosody: immediate opening hook energy ->
-# sharp twist -> buoyant release -> crisp invitation into the book
+# The pause between one idea finishing and the next starting. This was 0.10s --
+# a tenth of a second, which is not a pause at all, it is a join. An instruction
+# about somebody's sleep or their blood sugar needs a moment to be absorbed
+# before the next claim arrives, and that moment is the whole difference between
+# a film that teaches and one that recites.
+BEAT_GAP_S = 0.48
+
+# After the call to action. A quarter-second gave the viewer no time to act on
+# "comment BLUEPRINT" before the loop restarted and the hook spoke over it.
+END_TAIL_S = 0.95
+
+# Scene by scene: a little lift to open, then easing off through the substance so
+# the turn and the payoff land, then an unhurried invitation. The body beats sit
+# slightly *under* natural pace on purpose -- they carry the part a viewer is
+# meant to remember, and nothing about them is improved by speed.
 _BEAT_PROSODY: tuple[tuple[str, str], ...] = (
-    ("+10%", "+1Hz"),
-    ("+9%", "+0Hz"),
-    ("+7%", "+2Hz"),
-    ("+9%", "+1Hz"),
+    ("+1%", "+0Hz"),
+    ("-1%", "-1Hz"),
+    ("+0%", "+1Hz"),
+    ("-1%", "+0Hz"),
 )
 
 
@@ -203,6 +229,9 @@ def _synthesize_edge_chunk(
         except Exception as exc:
             last_exc = exc
 
+    fb_voice = _VOICE_FALLBACKS.get(voice)
+    if fb_voice and fb_voice != voice:
+        return _synthesize_edge_chunk(text, voice=fb_voice, rate=rate, pitch=pitch)
     raise RuntimeError(f"Edge TTS failed: {last_exc}")
 
 
@@ -317,7 +346,7 @@ def synthesize_reel_voiceover(
             scene_start = 0.0 if s_idx == 0 else timeline_cursor
             s_rate, s_pitch = _BEAT_PROSODY[min(s_idx, len(_BEAT_PROSODY) - 1)]
             for p_idx, phrase in enumerate(parts):
-                p_pitch = "-3Hz" if (s_idx == 1 and p_idx > 0) else s_pitch
+                p_pitch = s_pitch
                 mp3_p, words, dur = _synth_phrase(
                     phrase, voice=chosen_voice, provider=provider, rate=s_rate, pitch=p_pitch,
                 )

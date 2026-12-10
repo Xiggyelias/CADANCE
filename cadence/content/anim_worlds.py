@@ -8,6 +8,7 @@ and zero duplicated caption blocks. Alternate editorial modes (`paper_journal` a
 """
 from __future__ import annotations
 
+import os as _os
 import base64
 import hashlib
 import html as _html
@@ -582,6 +583,11 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     fb["bottle_rows"] = vs.get("bottle_rows")
     fb["curve_lbl"] = str(vs.get("hero_stat") or s1.get("label") or "KEY SHIFT")
     fb["book_title"] = str(prod.get("label") or fb["book_title"])
+    # The real cover art, cached locally by the catalog sync. The closing frame
+    # names a specific book, so it should show that book rather than a generic
+    # graphic. Staged into the render work dir as assets/covers/<file>.
+    _cover = str(prod.get("cover_path") or "")
+    fb["book_cover"] = _os.path.basename(_cover) if _cover and _os.path.exists(_cover) else ""
     fb["cta_text"] = str(cta.get("text") or s2.get("text") or "The useful takeaway.")
     fb["keyword"] = str(cta.get("keyword") or "").strip().upper()
     fb["text0_full"] = str(s0.get("text") or "")
@@ -591,30 +597,53 @@ def _spec_for(topic: str, slides: list[dict[str, Any]]) -> dict[str, Any]:
     return fb
 
 
-def _cta_footer_html(keyword: str, clean_url: str, cls: str = "story-cta-pill") -> str:
+def _cta_footer_html(
+    keyword: str,
+    clean_url: str,
+    cls: str = "story-cta-pill",
+    *,
+    book_title: str = "",
+    book_cover: str = "",
+) -> str:
+    book_line = (
+        f'<span class="cta-book-name">{_html.escape(book_title)}</span>'
+        if book_title and keyword else ""
+    )
+    # Real cover artwork, animated in so the closing frame presents the book
+    # rather than only naming it.
+    cover_html = (
+        f'<img class="cta-book-cover" id="cta-cover" '
+        f'src="assets/covers/{_html.escape(book_cover)}" alt="" />'
+        if book_cover else ""
+    )
     if keyword:
         return (
-            f'<div class="{cls}" id="cta-pill">'
-            f'Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide'
+            f'<div class="{cls}{" has-cover" if cover_html else ""}" id="cta-pill">'
+            f'{cover_html}'
+            f'<span class="cta-copy">{book_line}'
+            f'<span class="cta-action">Comment <strong>"{_html.escape(keyword)}"</strong> for the Guide</span>'
+            f'</span>'
             f'</div>'
         )
-    return f'<div class="{cls}" id="cta-pill">{_html.escape(clean_url)}</div>'
+    return f'<div class="{cls}" id="cta-pill">{cover_html}{_html.escape(clean_url)}</div>'
+
+
+def _format_hook_line(text: str, *, accent_tail: bool = False) -> str:
+    """Highlight the sharpest pivot phrase subtly while keeping clean typographic hierarchy."""
+    escaped = _html.escape(text)
+    if not accent_tail:
+        return escaped
+    words = text.split()
+    if len(words) < 2:
+        return escaped
+    split_at = max(1, len(words) - 2) if len(words) >= 4 else max(1, len(words) - 1)
+    head = _html.escape(" ".join(words[:split_at]))
+    tail = _html.escape(" ".join(words[split_at:]))
+    return f'{head} <span class="hook-accent">{tail}</span>'
 
 
 def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
-    """The opening hook, held on frame 0.
-
-    The unified full-bleed pattern dropped every title card, so the only text in
-    the film was the karaoke caption — and its first burst is one or two words
-    of the voiceover. That made the cover frame, the single thing that has to
-    stop a scroll, read "alarm clock". `_spec_for` was still resolving title0
-    from slide 0 and nothing displayed it, exactly as it was still resolving the
-    CTA keyword that nothing displayed.
-
-    The card carries the post's own opening line, holds long enough to read, and
-    the captions stay dark underneath it (see `data-hook-until`) so the two
-    never stack on the same pixels.
-    """
+    """The opening hook, held cleanly on frame 0 with highlighted focal clause."""
     if isinstance(title0, (tuple, list)):
         lines_out = [str(v).strip() for v in title0]
     else:
@@ -622,12 +651,11 @@ def _hook_card_html(title0: Any, hold_s: float, cls: str = "story-hook") -> str:
     lines_out = [l for l in lines_out if l][:2]
     if not lines_out:
         return ""
+    last_i = len(lines_out) - 1
     body = "".join(
-        f'<span class="hook-line">{_html.escape(l)}</span>' for l in lines_out
+        f'<span class="hook-line">{_format_hook_line(l, accent_tail=(idx == last_i))}</span>'
+        for idx, l in enumerate(lines_out)
     )
-    # _two_line allows up to 44 characters a line, which at the default 88px
-    # wraps and turns a two-line hook into three ragged ones. Step the type down
-    # so each line survives on one row inside the 936px safe width.
     longest = max(len(l) for l in lines_out)
     size = ("" if longest <= 20 else
             " hook-md" if longest <= 26 else
@@ -664,25 +692,68 @@ def _build_full_bleed_cinema(
     uris: list[str],
     durs: list[float],
     clean_url: str,
+    video_clips: list[dict[str, Any]] | None = None,
+    cut_times: list[float] | None = None,
 ) -> tuple[str, str]:
-    """Unified full-bleed multi-cut editorial canvas matching the DgIS-YrAkxf style pattern."""
-    media_layers: list[str] = []
-    for idx_cut, uri in enumerate(uris):
-        media_layers.append(
-            f'    <div id="bg-cut-{idx_cut}" class="bg-wrap bg-full" data-layout-ignore>\n'
-            f'      <img class="bg-img" src="{uri}" alt="">\n'
-            f'      <div class="editorial-scrim"></div>\n'
-            f'    </div>'
-        )
+    """Unified full-bleed multi-cut editorial canvas combining Coverr HD video & bright photos."""
+    total_s = max(4.0, float(sum(durs[:4]) or 14.0))
+    n_cuts = max(len(uris), 8)
+    cuts = list(cut_times or [])
+    if len(cuts) < n_cuts:
+        step = total_s / max(1, n_cuts)
+        cuts = [round(i * step, 3) for i in range(n_cuts)]
+
+    clips = [c for c in (video_clips or []) if c.get("file")]
+    # Place distinct real motion clips on high-leverage editorial slots while
+    # alternating crisp macro/editorial photography so zero clips ever repeat.
+    preferred_slots = (0, 2, 4, 6, 1, 3, 5, 7)
+    slot_video: dict[int, dict[str, Any]] = {}
+    for ci, clip in enumerate(clips[:n_cuts]):
+        slot_video[preferred_slots[ci]] = clip
+
+    media_layers: list[str] = [
+        f'    <div id="bg-fallback" class="bg-wrap-base" data-layout-ignore>\n'
+        f'      <img class="bg-img" src="{uris[0]}" alt="">\n'
+        f'    </div>'
+    ]
+    for idx_cut in range(n_cuts):
+        uri = uris[idx_cut % len(uris)]
+        k_start = float(cuts[idx_cut]) if idx_cut < len(cuts) else (idx_cut * total_s / n_cuts)
+        k_end = float(cuts[idx_cut + 1]) if (idx_cut + 1) < len(cuts) else total_s
+        k_dur = max(0.45, round(k_end - k_start, 2))
+        vclip = slot_video.get(idx_cut)
+        if vclip is not None:
+            fname = _html.escape(str(vclip["file"]), quote=True)
+            clip_dur = float(vclip.get("duration_s") or vclip.get("duration") or 4.5)
+            # Never overshoot the encoded clip length or stall on a held tail frame.
+            play_dur = round(min(k_dur + 0.12, max(0.45, clip_dur - 0.1)), 2)
+            m_start = 0.20 if (clip_dur - play_dur) >= 0.40 else 0.0
+            rate = 1.04 if (clip_dur - m_start) >= play_dur * 1.06 else 1.0
+            media_layers.append(
+                f'    <video id="bg-cut-{idx_cut}" class="clip bg-video" '
+                f'src="assets/clips/{fname}" '
+                f'data-start="{k_start:.2f}" data-duration="{play_dur:.2f}" '
+                f'data-media-start="{m_start:.2f}" data-playback-rate="{rate:.2f}" '
+                f'muted playsinline data-track-index="0" data-layout-ignore></video>'
+            )
+        else:
+            media_layers.append(
+                f'    <div id="bg-cut-{idx_cut}" class="bg-wrap bg-full" data-layout-ignore>\n'
+                f'      <img class="bg-img" src="{uri}" alt="">\n'
+                f'    </div>'
+            )
+    media_layers.append('    <div id="editorial-scrim-global" class="editorial-scrim" data-layout-ignore></div>')
+    media_layers.append('    <div id="cut-fx" data-layout-ignore></div>')
     media_html = "\n" + "\n".join(media_layers)
 
-    # The closing scene carries the call to action. Without it the Reel never
-    # tells anyone to comment the keyword, and the comment-to-DM funnel — the
-    # best-converting thing in the system, and the reason the keyword is
-    # resolved in _spec_for at all — has no prompt to act on. The pill is the
-    # only chrome left in this pattern, so it is deliberately small and sits
-    # clear of the centred captions.
-    cta_html = _cta_footer_html(str(sp.get("keyword") or ""), clean_url)
+    # The closing scene carries the call to action + book bridge. Without it the Reel
+    # never tells anyone which guide the DM automation sends when they comment.
+    cta_html = _cta_footer_html(
+        str(sp.get("keyword") or ""),
+        clean_url,
+        book_title=str(sp.get("book_title") or ""),
+        book_cover=str(sp.get("book_cover") or ""),
+    )
 
     # The opening scene carries the hook. See _hook_card_html for why this had
     # to come back: without it the cover frame is whatever two words of the
@@ -712,14 +783,16 @@ def build_story_scenes(
     durs: list[float],
     blog_url: str = "",
     visual_seed: str = "",
+    video_clips: list[dict[str, Any]] | None = None,
+    cut_times: list[float] | None = None,
 ) -> tuple[str, str]:
     """Unified Full-Bleed Editorial Multi-Cut Pattern across every Reel.
 
     Every video follows one clean, cohesive visual grammar inspired by crisp
-    overhead/lifestyle creator reels: 8 bright full-bleed photography cuts with
-    smooth alternating organic motion and zero UI boxes, paper borders, doodles,
-    split frames, or 3D book popups — letting the centered kinetic word bursts
-    carry attention cleanly over vibrant topic photography.
+    overhead/lifestyle creator reels: 8 bright full-bleed Coverr HD motion &
+    photography cuts with smooth alternating organic motion and zero UI boxes,
+    paper borders, doodles, split frames, or 3D book popups — letting centered
+    kinetic word bursts carry attention cleanly into the matching book CTA.
     """
     from urllib.parse import urlsplit
 
@@ -739,6 +812,17 @@ def build_story_scenes(
     cuts = scene_broll_cuts(topic, slides, seed_key=seed_key, count=8)
     uris = [load_scene_data_uri(f) for f in cuts]
 
+    clips = list(video_clips) if video_clips is not None else None
+    if clips is None:
+        try:
+            from cadence.content import video_library
+            story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
+            clips = video_library.clips_for_story(
+                topic, count=4, seed_key=seed_key, queries=story_queries or None, auto_fetch=False,
+            )
+        except Exception:
+            clips = []
+
     trimmed = list(durs[:4])
     while len(trimmed) < 4:
         trimmed.append(3.5)
@@ -750,4 +834,6 @@ def build_story_scenes(
         uris=uris,
         durs=trimmed,
         clean_url=clean_url,
+        video_clips=clips,
+        cut_times=cut_times,
     )

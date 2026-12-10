@@ -17,6 +17,7 @@ import hmac
 import json
 import mimetypes
 import pathlib
+import re
 import threading
 import time
 import traceback
@@ -160,6 +161,23 @@ def _shutdown() -> None:
 
 
 # ── dashboard shell ─────────────────────────────────────────────────────────
+@app.get("/offer", response_class=HTMLResponse)
+def public_service_offer() -> Any:
+    return FileResponse(
+        settings().web_path / "offer.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/api/public/offer-contact")
+def public_offer_contact() -> Any:
+    """Expose only the non-secret contact detail used by the public offer page."""
+    phone = re.sub(r"\D", "", settings().service_whatsapp)
+    if not 8 <= len(phone) <= 15:
+        phone = ""
+    return {"whatsapp": phone}
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard(cadence_session: str | None = Cookie(default=None)) -> Any:
     hdrs = {"Cache-Control": "no-store, no-cache, must-revalidate"}
@@ -1758,6 +1776,34 @@ def api_events(limit: int = 80, level: str = "", _: bool = Auth) -> Any:
     return {"events": events}
 
 
+def _asset_pool_status() -> dict[str, Any]:
+    """Clip-pool size per topic, which providers are configured, and reuse pressure."""
+    from ..content import asset_ledger, video_library
+
+    try:
+        pools = video_library.pool_sizes()
+    except Exception:
+        pools = {}
+    try:
+        ledger = asset_ledger.stats()
+    except Exception:
+        ledger = {}
+    providers = {
+        "coverr": bool(settings().coverr_api_key.strip()),
+        "pexels": bool(settings().pexels_api_key.strip()),
+        "mixkit": True,   # keyless
+    }
+    # A Reel needs four scenes; a pool below eight clips will visibly repeat.
+    starved = sorted(t for t, n in pools.items() if int(n or 0) < 8)
+    return {
+        "providers": providers,
+        "provider_count": sum(1 for v in providers.values() if v),
+        "pools": pools,
+        "starved_topics": starved,
+        "ledger": ledger,
+    }
+
+
 @app.get("/api/system")
 def api_system(_: bool = Auth) -> Any:
     from ..content.brand import fonts_available
@@ -1776,7 +1822,19 @@ def api_system(_: bool = Auth) -> Any:
         "autopilot": _autopilot_enabled(),
         "ffmpeg": ffmpeg_available(),
         "fonts": fonts_available(),
-        "llm": {"provider": settings().llm_provider, "live": llm.available()},
+        # "live" only says a key is present. When the configured model is
+        # overloaded every Reel quietly falls back to the offline template
+        # weaver, which is indistinguishable from working unless the benched
+        # models are visible — so send them.
+        "llm": {
+            "provider": settings().llm_provider,
+            "live": llm.available(),
+            **llm.model_health(),
+        },
+        # How much genuinely distinct footage the Reel pipeline can draw on.
+        # Thin pools are the root cause of recycled visuals, and the number is
+        # not knowable from the dashboard without this.
+        "assets": _asset_pool_status(),
         "private_adapter_enabled": settings().enable_private_adapter,
         "public_url": settings().public_url,
         "config_gaps": _live_readiness_gaps(),

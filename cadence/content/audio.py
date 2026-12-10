@@ -66,35 +66,38 @@ TRENDING_DEAD_H = 24 * 10
 # must not pretend otherwise.
 CATALOGUE_RANK = 500
 
-# Search terms used to pull a high-retention, viral-ready pool out of Instagram's
-# catalogue — combining modern Afrobeat / Amapiano / Noma grooves with calm beds.
+# Search terms spanning mainstream viral & wellness factions: Afrobeat, Amapiano,
+# Hip-Hop, Pop, R&B, and warm chill grooves that pull diverse audiences in.
 GENRE_QUERIES: tuple[str, ...] = (
     "afrobeat",
     "afrobeats",
     "amapiano",
     "noma",
+    "hip hop",
+    "pop",
+    "r&b",
     "afro chill",
     "afropop",
 )
 
 MOOD_QUERIES: dict[str, tuple[str, ...]] = {
-    "skincare":    ("afro chill", "lofi chill", "calm instrumental", "soft piano"),
-    "weight_loss": ("afrobeat", "amapiano", "uplifting instrumental", "light beat"),
-    "nutrition":   ("afrobeats", "warm acoustic", "afro groove", "kitchen vibes instrumental"),
-    "fitness":     ("afrobeat", "amapiano", "noma", "workout beat", "energetic instrumental"),
-    "energy":      ("amapiano", "afrobeat", "afro chill", "gentle morning"),
-    "wellbeing":   ("afro chill", "peaceful ambient", "warm acoustic", "calm instrumental"),
-    "general":     ("afrobeat", "amapiano", "noma", "uplifting instrumental"),
+    "skincare":    ("afro chill", "r&b chill", "lofi chill", "soft pop", "warm piano"),
+    "weight_loss": ("afrobeat", "hip hop", "pop", "amapiano", "uplifting beat"),
+    "nutrition":   ("afrobeats", "pop", "r&b groove", "afro groove", "warm acoustic"),
+    "fitness":     ("hip hop", "afrobeat", "amapiano", "noma", "pop workout", "workout beat"),
+    "energy":      ("pop", "amapiano", "afrobeat", "hip hop", "afro chill"),
+    "wellbeing":   ("r&b", "afro chill", "soft pop", "peaceful ambient", "warm acoustic"),
+    "general":     ("pop", "hip hop", "afrobeat", "amapiano", "noma", "uplifting instrumental"),
 }
 
 TOPIC_VIBE_HINTS: dict[str, tuple[str, ...]] = {
-    "fitness":     ("afrobeat", "amapiano", "noma", "workout", "beat", "energetic", "drive", "pulse", "afro"),
-    "weight_loss": ("afrobeat", "amapiano", "noma", "uplifting", "beat", "groove", "afro", "motivation"),
-    "energy":      ("amapiano", "afrobeat", "afro", "noma", "morning", "bounce", "groove", "uplifting"),
-    "nutrition":   ("afrobeats", "afrobeat", "afro", "groove", "warm", "acoustic", "kitchen", "chill"),
-    "skincare":    ("afro chill", "chill", "lofi", "soft", "piano", "ambient", "warm"),
-    "wellbeing":   ("afro chill", "chill", "peaceful", "acoustic", "warm", "ambient", "calm"),
-    "general":     ("afrobeat", "amapiano", "noma", "afro", "groove", "uplifting", "chill"),
+    "fitness":     ("afrobeat", "amapiano", "hip hop", "noma", "workout", "beat", "energetic", "pop", "drive", "pulse", "afro"),
+    "weight_loss": ("afrobeat", "amapiano", "pop", "hip hop", "noma", "uplifting", "beat", "groove", "afro", "motivation"),
+    "energy":      ("amapiano", "pop", "afrobeat", "hip hop", "afro", "noma", "morning", "bounce", "groove", "uplifting"),
+    "nutrition":   ("afrobeats", "afrobeat", "pop", "r&b", "afro", "groove", "warm", "acoustic", "kitchen", "chill"),
+    "skincare":    ("afro chill", "r&b", "chill", "lofi", "soft", "pop", "piano", "ambient", "warm"),
+    "wellbeing":   ("afro chill", "r&b", "chill", "peaceful", "acoustic", "warm", "ambient", "calm", "pop"),
+    "general":     ("pop", "hip hop", "afrobeat", "amapiano", "noma", "afro", "groove", "uplifting", "chill"),
 }
 
 
@@ -774,7 +777,7 @@ def choose(
             prefer_instrumental=has_voiceover,
         )
         if choice is None:
-            for q_term in (*MOOD_QUERIES.get(topic, ())[:2], "afrobeat", "amapiano", "noma"):
+            for q_term in (*MOOD_QUERIES.get(topic, ())[:2], "afrobeat", "hip hop", "pop", "amapiano"):
                 try:
                     search_viral_zone(account_id, adapter, query=q_term, audio_type="music", limit=8)
                 except Exception:

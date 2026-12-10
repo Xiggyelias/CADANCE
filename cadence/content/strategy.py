@@ -208,7 +208,7 @@ def reward_for_post(post_id: int) -> float | None:
             return 0.0
         return None
     reach = max(1, raw_reach)
-    if reach < 30:
+    if reach < 8 and plays < 15:
         return None      # too little signal; wait for the next capture
 
     rev = q1(
@@ -260,14 +260,30 @@ def ensure_arm(account_id: int, topic: str, fmt: str, hook: str, bucket: int) ->
     )
 
 
-def update_arm(arm_id: int, reward: float, revenue: float = 0.0) -> None:
+def _post_learning_weight(post_id: int) -> float:
+    """Scale bandit evidence smoothly from early low-reach reads (8-29) up to full confidence."""
+    m = q1(
+        "SELECT reach, plays FROM metrics WHERE post_id=? ORDER BY captured_at DESC LIMIT 1",
+        (post_id,),
+    )
+    if not m:
+        return 1.0
+    reach = max(int(m["reach"] or 0), int(int(m["plays"] or 0) * 0.7))
+    if reach >= 30:
+        return 1.0
+    return max(0.25, min(1.0, reach / 30.0))
+
+
+def update_arm(arm_id: int, reward: float, revenue: float = 0.0, *, weight: float = 1.0) -> None:
+    w = max(0.05, min(1.0, float(weight)))
+    r = max(0.0, min(1.0, float(reward)))
     ex(
         """UPDATE arms
               SET alpha = alpha + ?, beta = beta + ?,
                   trials = trials + 1, reward_sum = reward_sum + ?,
                   revenue = revenue + ?, updated_at = ?
             WHERE id = ?""",
-        (reward, 1.0 - reward, reward, revenue, now(), arm_id),
+        (r * w, (1.0 - r) * w, r * w, revenue, now(), arm_id),
     )
 
 
@@ -303,15 +319,15 @@ def _effective_format_bands(account_id: int) -> dict[str, tuple[float, float]]:
     followers = int(m["followers"] or 0) if m else 0
     if rate >= 8.0:
         return {
-            "reel": (0.90, 0.98),
-            "carousel": (0.00, 0.03),
-            "story": (0.02, 0.08),
+            "reel": (0.88, 0.96),
+            "carousel": (0.02, 0.06),
+            "story": (0.03, 0.09),
             "image": (0.00, 0.02),
         }
     if followers < 10000 or rate >= 3.5:
         return {
             "reel": (0.85, 0.96),
-            "carousel": (0.00, 0.04),
+            "carousel": (0.02, 0.06),
             "story": (0.03, 0.12),
             "image": (0.00, 0.03),
         }
@@ -352,19 +368,59 @@ def allowed_formats(account_id: int, *, has_video: bool = True) -> list[str]:
     return under_cap
 
 
+def sample_topic(
+    account_id: int,
+    topics: list[str],
+    brand: Brand | None = None,
+) -> str:
+    """Choose a topic via Thompson sampling on measured outcomes + live book fit."""
+    pool = [t for t in (topics or []) if t != "general"] or list(topics or ["general"])
+    if len(pool) <= 1:
+        return pool[0]
+
+    rows = q(
+        """SELECT topic,
+                  COALESCE(SUM(reward_sum), 0) AS reward,
+                  COALESCE(SUM(trials), 0) AS trials
+             FROM arms WHERE account_id=? GROUP BY topic""",
+        (account_id,),
+    )
+    stats = {str(r["topic"]): (float(r["reward"] or 0.0), int(r["trials"] or 0)) for r in rows}
+
+    best_score = -1.0
+    best_topic = pool[0]
+    for t in pool:
+        rw, tr = stats.get(t, (0.0, 0))
+        alpha = max(0.05, 1.0 + rw)
+        beta = max(0.05, 1.0 + max(0.0, tr - rw))
+        draw = random.betavariate(alpha, beta)
+        # Prioritize topics that have a real paired paid guide & active DM keyword
+        if brand is not None and _keyword_for(account_id, brand, t, brand.product_for_topic(t)):
+            draw += 0.07
+        if draw > best_score:
+            best_score = draw
+            best_topic = t
+    return best_topic
+
+
 def sample_arm(
     account_id: int, topics: list[str], formats: list[str], bucket: int,
     *, preferred_hook: str | None = None, preferred_topic: str | None = None,
+    brand: Brand | None = None,
 ) -> dict[str, Any]:
-    """Choose a creative treatment using account-level evidence per format.
+    """Choose a creative treatment using account-level evidence per format and topic.
 
     Topic and posting-window outcomes remain recorded on their own arm rows,
-    but pooling the treatment posterior across both prevents seven hook styles
-    from being split into dozens of low-signal topic × hour experiments.
+    while sampling both topic and hook style posteriors so winning topics
+    naturally compound instead of staying stuck on uniform round-robin.
     """
     topic_pool = topics or ["general"]
     fmt_pool = formats or ["carousel"]
-    topic = preferred_topic if preferred_topic in topic_pool else random.choice(topic_pool)
+    topic = (
+        preferred_topic
+        if preferred_topic in topic_pool
+        else sample_topic(account_id, topic_pool, brand=brand)
+    )
     best: tuple[float, str, str] | None = None
     untested: list[tuple[str, str]] = []
     eligible_hooks: set[str] = set()
@@ -511,7 +567,8 @@ def learn(account_id: int) -> int:
             "SELECT COALESCE(SUM(value),0) v FROM conversions WHERE post_id=?",
             (row["id"],),
         )
-        update_arm(int(row["arm_id"]), reward, float(rev["v"]) if rev else 0.0)
+        weight = _post_learning_weight(int(row["id"]))
+        update_arm(int(row["arm_id"]), reward, float(rev["v"]) if rev else 0.0, weight=weight)
 
         # Audio is a real lever on reach, so give it its own memory rather than
         # burying it in the arm — the same hook can live or die on the sound.
@@ -698,6 +755,16 @@ def _find_slot_in_hour(
     return None
 
 
+def _first_active_day(local_now: dt.datetime, earliest_ts: int, tz: dt.tzinfo) -> dt.date:
+    """Advance past today when earliest_ts already falls beyond CANDIDATE_HOURS."""
+    earliest_dt = dt.datetime.fromtimestamp(earliest_ts, tz=tz)
+    if earliest_dt.date() > local_now.date():
+        return earliest_dt.date()
+    if earliest_dt.hour > max(CANDIDATE_HOURS):
+        return local_now.date() + dt.timedelta(days=1)
+    return local_now.date()
+
+
 def next_slots(
     account_id: int,
     days: int = 3,
@@ -747,9 +814,10 @@ def next_slots(
 
     slots: list[int] = []
     whole, frac = int(per_day), per_day - int(per_day)
+    start_day = _first_active_day(local_now, earliest_ts, tz)
 
     for day in range(days):
-        date = (local_now + dt.timedelta(days=day)).date()
+        date = start_day + dt.timedelta(days=day)
         count = whole + (1 if random.random() < frac else 0)
         count = max(0, count - existing_by_day.get(date, 0))
         if count <= 0:
@@ -2013,7 +2081,7 @@ def plan_ahead(account_id: int, brand: Brand, days: int = 3,
         if not fmt or already + created >= target_main:
             continue
         bucket = hour_bucket(dt.datetime.fromtimestamp(slot, tz=tz).hour)
-        arm = sample_arm(account_id, topics, [fmt], bucket)
+        arm = sample_arm(account_id, topics, [fmt], bucket, brand=brand)
         if build_post(account_id, brand, arm, slot):
             created += 1
             counts[fmt] = int(counts.get(fmt, 0)) + 1
@@ -2084,9 +2152,13 @@ def generate_batch(
     carousel_strategies_attempted: set[str] = set()
     carousel_test_topic = random.choice(topics) if mode == "carousel" else None
     counts_by_day = _scheduled_format_counts(account_id, tz)
+    local_now = dt.datetime.now(tz)
+    cooldown_until, _ = ratelimit.active_cooldown(account_id, "publish")
+    earliest_ts = max(int(local_now.timestamp()) + 3600, cooldown_until + 600)
+    start_day = _first_active_day(local_now, earliest_ts, tz)
     planned_by_day: dict[dt.date, dict[str, int]] = {}
     for offset in range(span_days):
-        day = (dt.datetime.now(tz) + dt.timedelta(days=offset)).date()
+        day = start_day + dt.timedelta(days=offset)
         targets = _remaining_daily_targets(
             day, acct_rate, story_enabled=story_enabled,
             existing=counts_by_day.get(day, {}),
@@ -2127,8 +2199,16 @@ def generate_batch(
         elif mode == "reel":
             fmt_for_slot = "reel" if remaining.get("reel", 0) > 0 else ""
         else:
-            fmt_for_slot = next((fmt for fmt in ("reel", "carousel")
-                                 if remaining.get(fmt, 0) > 0), "")
+            avail = [fmt for fmt in ("reel", "carousel") if remaining.get(fmt, 0) > 0]
+            fmt_for_slot = max(
+                avail,
+                key=lambda fmt: (
+                    -formats_created.get(fmt, 0),
+                    remaining.get(fmt, 0),
+                    1 if fmt == "reel" else 0,
+                ),
+                default="",
+            )
         if not fmt_for_slot:
             continue
         attempts += 1
@@ -2158,7 +2238,8 @@ def generate_batch(
         else:
             arm = sample_arm(
                 account_id, topics, fmts, bucket,
-                preferred_topic=topics[idx % len(topics)],
+                preferred_topic=(topics[idx % len(topics)] if idx % 4 == 3 else None),
+                brand=brand,
             )
         pid = build_post(account_id, brand, arm, slot)
         if not pid and mode != "carousel":
@@ -2169,6 +2250,7 @@ def generate_batch(
                     cand_arm = sample_arm(
                         account_id, topics, fmts, bucket,
                         preferred_hook=alt_hook, preferred_topic=alt_topic,
+                        brand=brand,
                     )
                     pid = build_post(account_id, brand, cand_arm, slot)
                     if pid:

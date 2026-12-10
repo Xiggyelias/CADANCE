@@ -493,6 +493,43 @@ CREATE TABLE IF NOT EXISTS capi_events (
     response_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL DEFAULT 0
 );
+
+-- ── asset ledger: every visual ever placed in a Reel ───────────────────────
+-- Selection used to rotate a pool in memory, which meant two Reels on the same
+-- topic drew the same clips in the same order: the pool is small (a handful of
+-- clips per topic) and nothing persisted what had already aired. This table is
+-- the memory. `phash` is a perceptual hash of the first frame, so a clip
+-- re-uploaded under a different id is still recognised as the same picture.
+CREATE TABLE IF NOT EXISTS asset_usage (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_key     TEXT NOT NULL,                 -- library filename, stable per asset
+    kind          TEXT NOT NULL DEFAULT 'clip',  -- clip|photo|cover
+    provider      TEXT NOT NULL DEFAULT '',      -- coverr|pexels|mixkit|bundled
+    topic         TEXT NOT NULL DEFAULT 'general',
+    phash         TEXT NOT NULL DEFAULT '',
+    query         TEXT NOT NULL DEFAULT '',
+    use_count     INTEGER NOT NULL DEFAULT 0,
+    first_used_at INTEGER NOT NULL DEFAULT 0,
+    last_used_at  INTEGER NOT NULL DEFAULT 0,
+    last_post_id  INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_usage_key ON asset_usage(asset_key, kind);
+CREATE INDEX IF NOT EXISTS idx_asset_usage_pick ON asset_usage(kind, topic, use_count, last_used_at);
+CREATE INDEX IF NOT EXISTS idx_asset_usage_phash ON asset_usage(phash) WHERE phash != '';
+
+-- Which assets went into which post, so a re-render can reuse its own frames
+-- and a duplicate audit can say exactly where a picture aired before.
+CREATE TABLE IF NOT EXISTS asset_placements (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id    INTEGER NOT NULL,
+    scene_idx  INTEGER NOT NULL DEFAULT 0,
+    asset_key  TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'clip',
+    query      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_asset_placements_post ON asset_placements(post_id);
+CREATE INDEX IF NOT EXISTS idx_asset_placements_key ON asset_placements(asset_key);
 """
 
 # Columns added after v1. SQLite has no "ADD COLUMN IF NOT EXISTS", so these

@@ -358,6 +358,8 @@ def main() -> int:
             ("mistake", f"Rushing your {top} step {i+1} before midday"),
             ("myth", f"Why common {top} rule {i+1} backfires quietly"),
             ("tip", f"Swap habit {i+1} once for steady calm energy"),
+            ("stat", f"Most people tracking {top} log step {i+1} wrong"),
+            ("step", f"Pair {top} cue {i+1} with water after waking"),
         ):
             fp_atom = hashlib.sha1(f"{kind}:{tx}".encode()).hexdigest()[:16]
             ex(
@@ -366,7 +368,7 @@ def main() -> int:
                 (a_id, aid, kind, tx, f"Practical shift {i+1}", top, 0.85, fp_atom, t),
             )
 
-    r_plan = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 6, "format": "reel", "days": 1})
+    r_plan = client_http.post(f"/api/accounts/{aid}/plan", json={"count": 6, "format": "reel", "days": 2})
     pdata = r_plan.json()
     created_ids = pdata.get("post_ids") or []
     check("high-volume Reel batch creates multiple unique Reels",

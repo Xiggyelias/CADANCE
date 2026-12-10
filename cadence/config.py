@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     host: str = Field("127.0.0.1", alias="CADENCE_HOST")
     port: int = Field(8080, alias="CADENCE_PORT")
     public_url: str = Field("http://localhost:8080", alias="CADENCE_PUBLIC_URL")
+    service_whatsapp: str = Field("", alias="CADENCE_SERVICE_WHATSAPP")
 
     # safety
     # Master stop. Everything outward-facing checks this before acting.
@@ -78,8 +79,9 @@ class Settings(BaseSettings):
     ad_blog_share: float = Field(0.70, alias="CADENCE_AD_BLOG_SHARE")
 
     # llm
-    # Optional model calls are off unless an operator explicitly opts in.
-    ai_enabled: bool = Field(False, alias="CADENCE_AI_ENABLED")
+    # Enabled automatically whenever an operator configures a non-offline provider + key;
+    # set CADENCE_AI_ENABLED=false explicitly to force offline mode.
+    ai_enabled: bool = Field(True, alias="CADENCE_AI_ENABLED")
     llm_provider: str = Field("offline", alias="CADENCE_LLM_PROVIDER")
     anthropic_api_key: str = Field("", alias="ANTHROPIC_API_KEY")
     anthropic_model: str = Field("claude-opus-5", alias="ANTHROPIC_MODEL")
@@ -87,7 +89,14 @@ class Settings(BaseSettings):
     openai_base_url: str = Field("https://api.openai.com/v1", alias="OPENAI_BASE_URL")
     openai_model: str = Field("gpt-4o-mini", alias="OPENAI_MODEL")
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-3.1-flash-lite", alias="GEMINI_MODEL")
+    gemini_model: str = Field("gemini-3.5-flash-lite", alias="GEMINI_MODEL")
+    # Hosted preview models go 503 for hours under load. When the configured
+    # model is benched the storyline writer walks this chain instead of silently
+    # falling back to the offline template weaver.
+    llm_model_fallbacks: str = Field(
+        "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash",
+        alias="CADENCE_LLM_MODEL_FALLBACKS",
+    )
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
 
     # Free keys from pexels.com/api and coverr.co. Only the media library fetchers
@@ -108,6 +117,13 @@ class Settings(BaseSettings):
         "", validation_alias=AliasChoices("CADENCE_HYPERFRAMES_URL", "HYPERFRAMES_URL")
     )
     hyperframes_mode: str = Field("auto", alias="CADENCE_HYPERFRAMES_MODE")
+    # Ceiling for one local HyperFrames render. A ~25s 1080x1920 Reel captured
+    # through headless Chrome takes several minutes, and longer again when the
+    # host is also encoding or fetching. Past this the renderer falls back to
+    # the builtin Pillow path, which still ships a Reel but loses the motion
+    # graphics — so raise it on a slow or busy box rather than accept the
+    # downgrade.
+    hyperframes_timeout_s: float = Field(420.0, alias="CADENCE_HYPERFRAMES_TIMEOUT_S")
     hyperframes_browser_path: str = Field(
         "",
         validation_alias=AliasChoices(

@@ -76,13 +76,15 @@ _META_HOOK = re.compile(
     r"waiting at the end|one useful detail|the practical detail is waiting)\b"
 )
 _PROMO_ONLY = re.compile(
-    r"(?i)\b(link in bio|fuller? blueprint|full guide|chapter\s+(?:one|two|three|\d+)|"
+    r"(?i)\b(link in bio|fuller? blueprint|chapter\s+(?:one|two|three|\d+)|"
     r"follow for (?:the )?(?:next )?(?:part|episode)|buy now|shop now)\b"
 )
 _INCOMPLETE_CLAUSE = re.compile(
     r"(?i)(?:^(?:if|unless|although|though)\b[^,]+[.!?]?$|"
     r"^(?:finally|moreover|furthermore|additionally|secondly|thirdly|meanwhile|however|therefore|consequently),?\s+|"
-    r"\b(?:of|with|for|to|and|or|but|consistent|regular|healthy|daily|sharp|proper|essential|effective)\.?$)"
+    r"\b(?:of|with|for|to|and|or|but|consistent|regular|healthy|daily|sharp|proper|essential|effective|"
+    r"and\s+depends|and\s+varies|can\s+(?:restore|support|help|improve|reduce|provide|prevent|build)|"
+    r"to\s+(?:support|improve|maintain|prevent|reduce|build|restore|protect))\.?$)"
 )
 
 

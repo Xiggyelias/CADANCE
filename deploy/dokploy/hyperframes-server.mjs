@@ -12,7 +12,7 @@
  * on a 2 GB container is an OOM kill, not throughput.
  */
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, mkdir, symlink, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -103,6 +103,15 @@ const server = createServer(async (req, res) => {
     const input = path.join(work, 'index.html');
     await writeFile(input, html, 'utf8');
     await mkdir(OUT_DIR, { recursive: true });
+
+    const sharedClips = process.env.CADENCE_CLIPS_DIR || path.join(OUT_DIR, 'clips');
+    try {
+      const st = await stat(sharedClips);
+      if (st.isDirectory()) {
+        await mkdir(path.join(work, 'assets'), { recursive: true });
+        await symlink(sharedClips, path.join(work, 'assets', 'clips'), 'dir');
+      }
+    } catch (_) {}
 
     const safeName = String(name).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 60) || 'render';
     const output = path.join(OUT_DIR, `${safeName}.${fmt}`);

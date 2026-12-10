@@ -524,6 +524,123 @@ def fetch_topic(
     return {"topic": eff_topic, "added": len(added), "files": added}
 
 
+PEXELS_VIDEO_SEARCH = "https://api.pexels.com/videos/search"
+PEXELS_LICENCE = "Pexels licence — free to use, credit appreciated"
+
+
+def _pick_pexels_file(hit: dict[str, Any]) -> tuple[str, int, int]:
+    """Best downloadable MP4 for one Pexels video: vertical and >=720p wins."""
+    best: tuple[str, int, int] = ("", 0, 0)
+    best_score = (-1, 0)
+    for vf in (hit.get("video_files") or []):
+        if not isinstance(vf, dict):
+            continue
+        if str(vf.get("file_type") or "").lower() not in ("video/mp4", ""):
+            continue
+        link = str(vf.get("link") or "")
+        if not link:
+            continue
+        w, h = int(vf.get("width") or 0), int(vf.get("height") or 0)
+        if h < 540:
+            continue
+        # Prefer portrait; then the smallest file that still clears 720p so a
+        # 1 GB VPS is not downloading 4K for a 720x1280 crop.
+        score = (1 if h >= w else 0, -abs(h - 1280))
+        if score > best_score:
+            best_score, best = score, (link, w, h)
+    return best
+
+
+def fetch_pexels_topic(
+    topic: str,
+    *,
+    count: int = 4,
+    api_key: str = "",
+    queries: tuple[str, ...] | list[str] | None = None,
+    allow_scenic: bool = False,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Pull up to *count* free HD Pexels video clips for *topic*.
+
+    Pexels is the second keyed provider. It matters for visual diversity far
+    more than a config entry suggests: its library is orders of magnitude
+    larger than the keyless fallback's, so most genuinely fresh footage for a
+    scene phrase comes from here once PEXELS_API_KEY is set.
+    """
+    key = (api_key or getattr(settings(), "pexels_api_key", "") or "").strip()
+    if not key:
+        raise RuntimeError("PEXELS_API_KEY is not set.")
+
+    data = _read_manifest()
+    have = {str(r.get("source_id")) for r in data["clips"] if isinstance(r, dict)}
+    eff_topic = str(topic or "general").strip().lower()
+    qs = tuple(queries) if queries else TOPIC_VIDEO_QUERIES.get(
+        eff_topic, TOPIC_VIDEO_QUERIES["general"])
+
+    added: list[str] = []
+    owns_client = client is None
+    c = client or httpx.Client(timeout=45.0, follow_redirects=True)
+    try:
+        for query in qs:
+            if len(added) >= count:
+                break
+            hits: list[dict[str, Any]] = []
+            for _try in range(2):
+                try:
+                    r = c.get(
+                        PEXELS_VIDEO_SEARCH,
+                        headers={"Authorization": key},
+                        params={"query": query, "per_page": 12,
+                                "orientation": "portrait", "size": "medium"},
+                    )
+                    if r.status_code == 429:
+                        log_event("pexels rate limit reached; leaving the rest to other providers",
+                                  level="warn", scope="videos")
+                        return {"topic": eff_topic, "added": len(added), "files": added}
+                    r.raise_for_status()
+                    hits = list(r.json().get("videos") or [])
+                    break
+                except httpx.RequestError as exc:
+                    if _try == 0:
+                        time.sleep(0.5)
+                        continue
+                    raise exc
+
+            blocker = _HARD_BLOCK_TITLE if allow_scenic else _OFF_TOPIC_TITLE
+            for hit in hits:
+                if len(added) >= count:
+                    break
+                sid = f"pex{hit.get('id')}"
+                if not hit.get("id") or sid in have:
+                    continue
+                page_url = str(hit.get("url") or "")
+                alt = str(hit.get("alt") or query)
+                if blocker.search(f"{alt} {page_url}"):
+                    continue
+                link, _w, _h = _pick_pexels_file(hit)
+                if not link:
+                    continue
+                saved = _cache_video_clip(
+                    c, topic=eff_topic, source="pexels", licence=PEXELS_LICENCE,
+                    source_id=sid, download_url=link,
+                    source_url=page_url or link,
+                    title=alt, query=str(query),
+                    duration=float(hit.get("duration") or 4.5),
+                    is_ai_generated=False,
+                    data=data, have=have,
+                )
+                if saved:
+                    added.append(saved)
+    finally:
+        if owns_client:
+            c.close()
+
+    if added:
+        log_event(f"video library: cached {len(added)} Pexels clip(s) for {eff_topic}",
+                  scope="videos")
+    return {"topic": eff_topic, "added": len(added), "files": added}
+
+
 def _rot_idx(seed: str, size: int) -> int:
     if size <= 1:
         return 0
@@ -548,6 +665,158 @@ def _is_bright_clip(row: dict[str, Any]) -> bool:
         return True
 
 
+# Words that carry no search value in a stock-footage library. Dropping them
+# is what turns an evocative scene phrase into a query that actually matches.
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "on", "at", "to", "with", "and", "or", "for",
+    "from", "into", "over", "under", "through", "across", "their", "your",
+    "his", "her", "its", "my", "our", "someone", "somebody", "person", "people",
+    "very", "really", "just", "more", "most", "own", "being", "getting",
+})
+# Adjectives and participles that stock libraries rarely tag. Kept separate
+# because they are worth dropping a tier later than stopwords, not immediately.
+_QUERY_SOFT = frozenset({
+    "dim", "dark", "bright", "soft", "slow", "quiet", "late", "early", "warm",
+    "cool", "small", "big", "long", "short", "deep", "clean", "fresh", "old",
+    "young", "busy", "tired", "exhausted", "peaceful", "calm", "gentle",
+    "heavy", "light", "empty", "full", "simple", "hidden", "sudden",
+})
+
+
+def query_variants(phrase: str, limit: int = 6) -> list[str]:
+    """Broaden one scene phrase into searches a stock library can answer.
+
+    Stock providers match on literal tags, so the imaginative phrases the story
+    writer produces ("sand slipping fingers", "dim bedroom clock") return zero
+    hits and the library never grows — which is exactly why Reels kept reusing
+    the same handful of clips. This walks from most to least specific and the
+    caller takes the first variant that returns footage, so relevance is only
+    given up as far as it has to be.
+    """
+    raw = re.sub(r"[^a-z0-9\s-]+", " ", str(phrase or "").lower())
+    words = [w for w in raw.split() if len(w) > 1]
+    if not words:
+        return []
+
+    out: list[str] = [" ".join(words)]
+
+    content = [w for w in words if w not in _QUERY_STOPWORDS]
+    if content and content != words:
+        out.append(" ".join(content))
+
+    # Pairs of content words, keeping original order (natural tag phrasing).
+    strong = [w for w in content if w not in _QUERY_SOFT] or content
+    if len(strong) >= 2:
+        out.append(" ".join(strong[:2]))
+        if len(strong) > 2:
+            out.append(" ".join(strong[-2:]))
+
+    # Single words last, most specific (longest) first — these almost always hit.
+    for w in sorted(strong, key=len, reverse=True):
+        out.append(w)
+
+    seen: list[str] = []
+    for cand in out:
+        cand = cand.strip()
+        if cand and cand not in seen:
+            seen.append(cand)
+    return seen[:limit]
+
+
+def _best_match_in_library(query: str) -> int:
+    """How well the best cached clip matches one scene phrase (0 = nothing)."""
+    if not query:
+        return 0
+    try:
+        return max((_clip_query_match(r, [query]) for r in load_library()), default=0)
+    except Exception:
+        return 0
+
+
+def _grow_pool(
+    topic: str,
+    *,
+    need: int,
+    queries: list[str] | None = None,
+    coverr_key: str = "",
+    scenic: bool = False,
+) -> list[dict[str, Any]]:
+    """Fetch new footage for *topic* from every provider that is configured.
+
+    Providers are tried in rotation rather than strictly in order, so a second
+    configured key genuinely contributes footage instead of sitting unused
+    behind a provider that already satisfied the request. Each provider is
+    independent: one failing (rate limit, outage, no key) never stops the rest.
+    """
+    base_qs = [q_str for q_str in (queries or ()) if q_str]
+    want = max(1, int(need))
+
+    pex_key = str(getattr(settings(), "pexels_api_key", "") or "").strip()
+
+    def providers_for(qs: tuple[str, ...] | None) -> list[tuple[str, Any]]:
+        out: list[tuple[str, Any]] = []
+        if coverr_key:
+            out.append((
+                "coverr",
+                lambda n, _q=qs: fetch_topic(topic, count=n, api_key=coverr_key,
+                                             queries=_q, allow_scenic=scenic or bool(_q)),
+            ))
+        if pex_key:
+            out.append((
+                "pexels",
+                lambda n, _q=qs: fetch_pexels_topic(topic, count=n, api_key=pex_key,
+                                                    queries=_q, allow_scenic=scenic or bool(_q)),
+            ))
+        # Keyless fallback, always last so keyed providers get first refusal.
+        out.append((
+            "mixkit",
+            lambda n, _q=qs: fetch_mixkit_topic(topic, count=n, queries=_q,
+                                                allow_scenic=scenic or bool(_q)),
+        ))
+        return out
+
+    # Try the scene phrase as given, then progressively broader forms. Stock
+    # libraries match literal tags, so without this the specific phrases the
+    # story writer produces return nothing at all and the pool never grows.
+    if base_qs:
+        attempts: list[tuple[str, ...]] = []
+        variant_lists = [query_variants(q_str) for q_str in base_qs]
+        for tier in range(max((len(v) for v in variant_lists), default=0)):
+            tier_qs = tuple(v[tier] for v in variant_lists if tier < len(v))
+            if tier_qs and tier_qs not in attempts:
+                attempts.append(tier_qs)
+    else:
+        attempts = [None]  # type: ignore[list-item]
+
+    for qs in attempts:
+        if want <= 0:
+            break
+        provs = providers_for(qs)
+        # Rotate the starting provider so a second configured key genuinely
+        # contributes footage instead of always queueing behind the first.
+        start = _rot_idx(f"{topic}:{'|'.join(qs or ())}", len(provs))
+        for off in range(len(provs)):
+            if want <= 0:
+                break
+            label, call = provs[(start + off) % len(provs)]
+            before = len(load_library())
+            try:
+                call(min(want, 4))
+            except Exception as exc:
+                log_event(f"{label} fetch skipped for {topic}: {exc}",
+                          level="warn", scope="videos")
+                continue
+            gained = len(load_library()) - before
+            if gained > 0:
+                want -= gained
+                log_event(
+                    f"video library: +{gained} clip(s) for {topic} via {label} "
+                    f"query {'/'.join(qs or ('topic default',))}",
+                    scope="videos",
+                )
+    return topic_clips(topic)
+
+
 def clips_for_story(
     topic: str,
     *,
@@ -568,51 +837,26 @@ def clips_for_story(
     )
 
     if auto_fetch and not is_offline:
+        # Top the pool up to the Reel's scene count first.
         if len(pool) < count:
-            need = max(count - len(pool), 2)
-            if key:
-                try:
-                    fetch_topic(
-                        eff_topic,
-                        count=min(need, 4),
-                        api_key=key,
-                        queries=(tuple(custom_qs[:4]) if custom_qs else None),
-                        allow_scenic=bool(custom_qs),
-                    )
-                    pool = topic_clips(eff_topic)
-                except Exception as exc:
-                    log_event(f"coverr auto-fetch skipped for {eff_topic}: {exc}",
-                              level="warn", scope="videos")
-            if len(pool) < count:
-                try:
-                    fetch_mixkit_topic(
-                        eff_topic,
-                        count=min(max(count - len(pool), 2), 4),
-                        queries=(tuple(custom_qs[:4]) if custom_qs else None),
-                        allow_scenic=bool(custom_qs),
-                    )
-                    pool = topic_clips(eff_topic)
-                except Exception as exc:
-                    log_event(f"mixkit auto-fetch skipped for {eff_topic}: {exc}",
-                              level="warn", scope="videos")
-        elif custom_qs:
-            # Ensure the imaginative Beat-0 opener query has a real video clip; try Coverr then keyless Mixkit.
-            all_cached = load_library()
-            best_open = max((_clip_query_match(r, [custom_qs[0]]) for r in all_cached), default=0)
-            if best_open == 0:
-                if key:
-                    try:
-                        fetch_topic(eff_topic, count=1, api_key=key, queries=(custom_qs[0],), allow_scenic=True)
-                    except Exception:
-                        pass
-                pool = topic_clips(eff_topic)
-                best_open = max((_clip_query_match(r, [custom_qs[0]]) for r in load_library()), default=0)
-                if best_open == 0:
-                    try:
-                        fetch_mixkit_topic(eff_topic, count=1, queries=(custom_qs[0],), allow_scenic=True)
-                        pool = topic_clips(eff_topic)
-                    except Exception:
-                        pass
+            pool = _grow_pool(
+                eff_topic, need=max(count - len(pool), 2),
+                queries=custom_qs[:4], coverr_key=key,
+            )
+
+        # Then make sure *every* scene's own search phrase has real footage
+        # behind it. This is what keeps visuals diverse: the story writer gives
+        # each scene a distinct phrase ("sand slipping fingers", "dim bedroom
+        # clock"), so fetching per phrase grows the library along the axis that
+        # actually varies, instead of repeatedly re-asking for the topic word.
+        # It used to fetch only for scene 0, and only when the pool was short,
+        # which is why the same handful of clips served every Reel.
+        for q_str in custom_qs[:count]:
+            if _best_match_in_library(q_str) > 0:
+                continue
+            _grow_pool(eff_topic, need=1, queries=[q_str],
+                       coverr_key=key, scenic=True)
+        pool = topic_clips(eff_topic)
 
     if len(pool) < count:
         seen_files = {str(r["file"]) for r in pool}
@@ -631,13 +875,97 @@ def clips_for_story(
     if not pool:
         return []
 
-    rot = _rot_idx(seed_key or eff_topic, len(pool))
-    rotated = [pool[(rot + i) % len(pool)] for i in range(len(pool))]
-    rotated.sort(
-        key=lambda r: (
-            1 if _is_bright_clip(r) else 0,
-            _clip_query_match(r, custom_qs) if custom_qs else 0,
-        ),
-        reverse=True,
-    )
-    return rotated[:count]
+    return _select_distinct(pool, count=count, seed_key=seed_key,
+                            queries=custom_qs, topic=eff_topic)
+
+
+def _select_distinct(
+    pool: list[dict[str, Any]],
+    *,
+    count: int,
+    seed_key: str = "",
+    queries: list[str] | None = None,
+    topic: str = "general",
+) -> list[dict[str, Any]]:
+    """Pick *count* visually distinct clips, freshest footage first.
+
+    The previous version rotated the pool and then sorted it, which threw the
+    rotation away: every Reel on a topic received the same clips in the same
+    order. Selection now works in freshness tiers read from the asset ledger —
+    footage that has never aired is offered before footage that has, and within
+    a tier the scene's own search phrase decides. A perceptual-hash check then
+    stops the same picture appearing twice in one Reel even when it arrived
+    from two providers under different ids.
+    """
+    from . import asset_ledger
+
+    qs = [q_str for q_str in (queries or []) if q_str]
+    try:
+        usage = asset_ledger.usage_map("clip")
+    except Exception:
+        usage = {}
+
+    # Make sure everything in the pool is known to the ledger, so a brand-new
+    # clip ranks as unused rather than as missing.
+    for row in pool:
+        key = str(row.get("file") or "")
+        if key and key not in usage:
+            usage[key] = {"use_count": 0, "last_used_at": 0,
+                          "phash": asset_ledger.phash_for(key, "clip")}
+
+    # A stable per-post offset so two Reels with equally fresh pools still
+    # differ, without ever overriding freshness.
+    rot = _rot_idx(seed_key or topic, len(pool))
+    ordered = [pool[(rot + i) % len(pool)] for i in range(len(pool))]
+
+    def rank(row: dict[str, Any]) -> tuple:
+        key = str(row.get("file") or "")
+        use = usage.get(key) or {}
+        return (
+            int(use.get("use_count", 0)),           # unused footage first
+            int(use.get("last_used_at", 0)),        # then longest unseen
+            -(_clip_query_match(row, qs) if qs else 0),   # then scene relevance
+            0 if _is_bright_clip(row) else 1,       # then legibility for captions
+        )
+
+    ordered.sort(key=rank)
+
+    picked: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    seen_hashes: list[str] = []
+    deferred: list[dict[str, Any]] = []
+
+    for row in ordered:
+        if len(picked) >= count:
+            break
+        key = str(row.get("file") or "")
+        if not key or key in seen_files:
+            continue
+        ph = str((usage.get(key) or {}).get("phash") or "")
+        if ph and any(asset_ledger.hamming(ph, prev) <= asset_ledger.PHASH_NEAR_DISTANCE
+                      for prev in seen_hashes):
+            # Same picture as a scene we already filled — hold it back and only
+            # use it if the pool cannot fill the Reel any other way.
+            deferred.append(row)
+            continue
+        picked.append(row)
+        seen_files.add(key)
+        if ph:
+            seen_hashes.append(ph)
+
+    # Visual relevance must not be sacrificed to uniqueness: if the pool is too
+    # small to fill every scene, repeat the freshest footage rather than
+    # shipping a short Reel.
+    for row in deferred + ordered:
+        if len(picked) >= count:
+            break
+        key = str(row.get("file") or "")
+        if key and key not in seen_files:
+            picked.append(row)
+            seen_files.add(key)
+    idx = 0
+    while len(picked) < count and picked:
+        picked.append(picked[idx % len(picked)])
+        idx += 1
+
+    return picked[:count]

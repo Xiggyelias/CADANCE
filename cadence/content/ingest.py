@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import pathlib
 import re
 import time
 from typing import Any, Iterator
@@ -623,8 +624,68 @@ def fetch_selar_product_meta(url: str) -> dict[str, Any] | None:
         "label": title[:90],
         "description": desc[:320],
         "topics": infer_product_topics(title, desc, url) or ["general"],
+        "image": extract_product_cover(raw),
         "source": "selar_product",
     }
+
+
+_COVER_META = (
+    "og:image:secure_url", "og:image", "twitter:image", "twitter:image:src",
+)
+
+
+def extract_product_cover(raw_html: str) -> str:
+    """The product's own cover artwork URL from a storefront page.
+
+    Reels promote a specific book, so the frame that names it should show that
+    book — not a generic graphic. Selar publishes the real cover as og:image.
+    """
+    for prop in _COVER_META:
+        m = re.search(
+            r'<meta[^>]+(?:property|name)=["\']' + re.escape(prop) +
+            r'["\'][^>]+content=["\']([^"\']+)["\']',
+            raw_html, re.I,
+        )
+        if m:
+            url = html.unescape(m.group(1)).strip()
+            if url.startswith("http"):
+                return url
+    return ""
+
+
+def cache_product_cover(url: str, slug: str = "") -> str:
+    """Download a cover once and return its local path ('' on failure).
+
+    Cached under the media dir so the renderer can composite real artwork
+    without fetching during a render.
+    """
+    from ..config import settings
+
+    if not url:
+        return ""
+    key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+    covers = settings().media_path / "covers"
+    try:
+        covers.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return ""
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "", str(slug or ""))[:24]
+    dest = covers / f"{safe_slug or 'book'}_{key}.jpg"
+    if dest.exists() and dest.stat().st_size > 1024:
+        return str(dest)
+    try:
+        with httpx.Client(timeout=25.0, follow_redirects=True) as c:
+            r = c.get(url, headers={"user-agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            blob = r.content
+        if len(blob) < 1024:
+            return ""
+        dest.write_bytes(blob)
+    except Exception as exc:
+        log_event(f"book cover download failed ({url[:60]}): {exc}",
+                  level="warn", scope="catalog")
+        return ""
+    return str(dest)
 
 
 def _blog_root_from_source(url: str) -> str:
@@ -667,6 +728,8 @@ def discover_catalog(account_id: int) -> list[dict[str, Any]]:
                 existing["label"] = label[:90]
             if desc and not existing.get("description"):
                 existing["description"] = desc[:320]
+            if p.get("image") and not existing.get("image"):
+                existing["image"] = str(p["image"])
             existing["topics"] = infer_product_topics(
                 existing["label"], existing.get("description", ""), url
             ) or existing.get("topics") or ["general"]
@@ -677,6 +740,7 @@ def discover_catalog(account_id: int) -> list[dict[str, Any]]:
                 "price": price,
                 "label": label[:90] or "Digital Guide",
                 "description": desc[:320],
+                "image": str(p.get("image") or ""),
                 "topics": infer_product_topics(label, desc, url) or ["general"],
             }
 
@@ -757,6 +821,27 @@ def sync_account_catalog(account_id: int, blog_url: str = "") -> dict[str, Any]:
             brand.blog_url = (root + "/") if root else str(raw_src)
     if products:
         brand.products = products[:8]
+    # Resolve each book's real cover artwork once and cache it locally, so the
+    # frame that names a book can actually show that book.
+    covers = 0
+    for prod in brand.products:
+        if prod.get("cover_path") and pathlib.Path(str(prod["cover_path"])).exists():
+            continue
+        img = str(prod.get("image") or "")
+        if not img:
+            meta = fetch_selar_product_meta(str(prod.get("url") or ""))
+            img = str((meta or {}).get("image") or "")
+            if img:
+                prod["image"] = img
+        if not img:
+            continue
+        local = cache_product_cover(img, slug=str(prod.get("label") or "")[:24])
+        if local:
+            prod["cover_path"] = local
+            covers += 1
+    if covers:
+        log_event(f"cached {covers} real book cover(s) from the storefront",
+                  scope="catalog", account_id=account_id)
     ex("UPDATE accounts SET brand_json=? WHERE id=?", (jdump(brand.to_json()), account_id))
 
     links_made = 0
