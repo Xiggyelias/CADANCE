@@ -1976,7 +1976,16 @@ def _daily_format_targets(day: dt.date, rate: float, *, story_enabled: bool) -> 
     cap = max(1, min(MAX_POSTS_PER_DAY, int(float(rate) + 0.999)))
     reserve_story = 1 if story_enabled and cap >= 2 else 0
     main_slots = max(0, cap - reserve_story)
-    carousel = int(day.weekday() in (2, 4) and main_slots >= 5)
+    # The Wednesday/Friday carousel used to need main_slots >= 5, which means
+    # posts_per_day >= 6 once a Story is reserved. The account runs at 2.0, so
+    # that test was never once true and not one carousel has been planned since
+    # the gate went in.
+    #
+    # _remaining_daily_targets fills carousel before reel precisely because this
+    # is the test slot: it is how the account learns whether the format works at
+    # all. One main slot is enough to spend on it, and on those two days that is
+    # what the slot is for - the Reels have the other five.
+    carousel = int(day.weekday() in (2, 4) and main_slots >= 1)
     reels = min(4, max(0, main_slots - carousel))
     return {"reel": reels, "carousel": carousel}
 
