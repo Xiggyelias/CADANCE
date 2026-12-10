@@ -1518,6 +1518,101 @@ check("an opening that repeats a recent one is asked again, then refused",
       _out == [] and _rep.calls == 2)
 
 
+# ---------------------------------------------------------------------------
+# The provider chain. One key is one point of failure, and Gemini answering 503
+# for an afternoon is what this is for.
+
+from cadence import llm as _llm                           # noqa: E402
+
+
+class _Cfg:
+    def __init__(self, provider="gemini", gemini="", groq="", anthropic="",
+                 openai="", base="https://api.openai.com/v1"):
+        self.ai_enabled = True
+        self.llm_provider = provider
+        self.gemini_api_key, self.groq_api_key = gemini, groq
+        self.anthropic_api_key, self.openai_api_key = anthropic, openai
+        self.openai_base_url = base
+
+
+def _chain(cfg):
+    real = _llm.settings
+    _llm.settings = lambda: cfg
+    try:
+        return _llm._provider_chain(cfg)
+    finally:
+        _llm.settings = real
+
+
+def _avail(cfg):
+    real = _llm.settings
+    _llm.settings = lambda: cfg
+    try:
+        return _llm.available()
+    finally:
+        _llm.settings = real
+
+
+check("the configured provider is tried first",
+      _chain(_Cfg("gemini", gemini="g", groq="q"))[0] == "gemini"
+      and _chain(_Cfg("groq", gemini="g", groq="q"))[0] == "groq")
+
+check("a second key becomes the fallback rather than sitting unused",
+      _chain(_Cfg("gemini", gemini="g", groq="q")) == ["gemini", "groq"])
+
+check("a configured provider with no key is skipped, not called to be refused",
+      _chain(_Cfg("gemini", groq="q")) == ["groq"])
+
+check("no keys means no chain and nothing reported as available",
+      _chain(_Cfg("gemini")) == [] and _avail(_Cfg("gemini")) is False)
+
+check("a key on any provider in the chain counts as available",
+      _avail(_Cfg("gemini", groq="q")) is True)
+
+check("offline is never put in the chain",
+      _chain(_Cfg("offline", gemini="g")) == ["gemini"])
+
+_tried: list[str] = []
+
+
+def _fail_then_work(provider, prompt, system, max_tokens, temperature):
+    _tried.append(provider)
+    if provider == "gemini":
+        raise RuntimeError("503 high demand")
+    return "from the fallback"
+
+
+_real_dispatch, _real_settings = _llm._dispatch, _llm.settings
+_llm._dispatch = _fail_then_work
+_llm.settings = lambda: _Cfg("gemini", gemini="g", groq="q")
+try:
+    _got = _llm.complete("write something")
+finally:
+    _llm._dispatch, _llm.settings = _real_dispatch, _real_settings
+
+check("a provider outage moves to the next key instead of giving up",
+      _got == "from the fallback" and _tried == ["gemini", "groq"])
+
+_all_dead: list[str] = []
+
+
+def _always_fail(provider, prompt, system, max_tokens, temperature):
+    _all_dead.append(provider)
+    raise RuntimeError("down")
+
+
+_real_dispatch, _real_settings = _llm._dispatch, _llm.settings
+_llm._dispatch = _always_fail
+_llm.settings = lambda: _Cfg("gemini", gemini="g", groq="q")
+try:
+    _none = _llm.complete("write something")
+finally:
+    _llm._dispatch, _llm.settings = _real_dispatch, _real_settings
+
+check("every provider failing returns empty so the template path still runs",
+      _none == "" and _all_dead == ["gemini", "groq"])
+
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")

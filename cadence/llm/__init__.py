@@ -34,31 +34,87 @@ def complete(prompt: str, *, system: str = "", max_tokens: int = 900,
     cfg = settings()
     if not cfg.ai_enabled:
         return ""
-    provider = cfg.llm_provider.lower()
-    try:
-        if provider == "anthropic":
-            return _anthropic(prompt, system, max_tokens, temperature)
-        if provider == "gemini":
-            s = settings()
-            return _openai(
-                prompt, system, max_tokens, temperature,
-                key=s.gemini_api_key,
-                base="https://generativelanguage.googleapis.com/v1beta/openai",
-                model=s.gemini_model,
-            )
-        if provider == "groq":
-            s = settings()
-            return _openai(
-                prompt, system, max_tokens, temperature,
-                key=s.groq_api_key,
-                base="https://api.groq.com/openai/v1",
-                model=s.groq_model,
-            )
-        if provider in ("openai", "openai_compat", "ollama"):
-            return _openai(prompt, system, max_tokens, temperature)
-    except Exception as exc:
-        log_event(f"LLM provider {provider} failed, falling back offline: {exc}",
-                  level="warn", scope="llm")
+    # Try the configured provider, then any other one that has a key. A single
+    # provider is a single point of failure, and not a theoretical one: the
+    # pinned Gemini model answered 503 "currently experiencing high demand" on
+    # every call for an afternoon, and with nowhere to go every Reel that day
+    # fell back to a stitched template script. A second key turns an outage at
+    # one vendor into a slightly different voice instead of a worse Reel.
+    for provider in _provider_chain(cfg):
+        try:
+            out = _dispatch(provider, prompt, system, max_tokens, temperature)
+        except Exception as exc:
+            log_event(f"LLM provider {provider} failed: {exc}",
+                      level="warn", scope="llm")
+            continue
+        if str(out or "").strip():
+            if provider != cfg.llm_provider.lower():
+                log_event(f"LLM answered from the {provider} fallback",
+                          scope="llm")
+            return out
+    return ""
+
+
+# Preference order for the fallback, after whatever is configured. Groq is
+# first because its free tier is an advertised product with published limits -
+# 30 requests a minute - rather than an unofficial proxy in front of someone
+# else's paid model, which is the only kind of "free API" this account can
+# actually build on.
+_FALLBACK_ORDER = ("gemini", "groq", "anthropic", "openai")
+
+
+def has_key(provider: str) -> bool:
+    """Is this provider configured well enough to be worth a call?"""
+    cfg = settings()
+    p = str(provider or "").lower()
+    if p == "anthropic":
+        return bool(cfg.anthropic_api_key)
+    if p == "gemini":
+        return bool(cfg.gemini_api_key)
+    if p == "groq":
+        return bool(cfg.groq_api_key)
+    if p in ("openai", "openai_compat"):
+        return bool(cfg.openai_api_key) or "localhost" in cfg.openai_base_url
+    if p == "ollama":
+        return True
+    return False
+
+
+def _provider_chain(cfg: Any) -> list[str]:
+    configured = str(cfg.llm_provider or "").lower()
+    # Only if it can actually answer. Keeping a keyless configured provider at
+    # the head of the chain spends a request and a round trip to be told what
+    # the config already said.
+    chain = ([configured] if configured and configured != "offline"
+             and has_key(configured) else [])
+    for p in _FALLBACK_ORDER:
+        if p != configured and has_key(p):
+            chain.append(p)
+    return chain
+
+
+def _dispatch(provider: str, prompt: str, system: str,
+              max_tokens: int, temperature: float) -> str:
+    if provider == "anthropic":
+        return _anthropic(prompt, system, max_tokens, temperature)
+    if provider == "gemini":
+        s = settings()
+        return _openai(
+            prompt, system, max_tokens, temperature,
+            key=s.gemini_api_key,
+            base="https://generativelanguage.googleapis.com/v1beta/openai",
+            model=s.gemini_model,
+        )
+    if provider == "groq":
+        s = settings()
+        return _openai(
+            prompt, system, max_tokens, temperature,
+            key=s.groq_api_key,
+            base="https://api.groq.com/openai/v1",
+            model=s.groq_model,
+        )
+    if provider in ("openai", "openai_compat", "ollama"):
+        return _openai(prompt, system, max_tokens, temperature)
     return ""
 
 
@@ -188,15 +244,7 @@ def available() -> bool:
     cfg = settings()
     if not cfg.ai_enabled:
         return False
-    p = cfg.llm_provider.lower()
-    if p == "anthropic":
-        return bool(settings().anthropic_api_key)
-    if p == "gemini":
-        return bool(settings().gemini_api_key)
-    if p == "groq":
-        return bool(settings().groq_api_key)
-    if p in ("openai", "openai_compat"):
-        return bool(settings().openai_api_key) or "localhost" in settings().openai_base_url
-    if p == "ollama":
-        return True
-    return False
+    # Any provider in the chain counts. Reporting "unavailable" because the
+    # configured one has no key, while a second key sits right there, is how a
+    # working fallback goes unused.
+    return any(has_key(p) for p in _provider_chain(cfg))
