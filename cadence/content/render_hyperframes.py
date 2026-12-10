@@ -66,6 +66,8 @@ GIF_LOOP_SLIDE_S = 1.9
 # lengths come from the spoken audio. A Reddit-style story runs ~90s and may
 # run longer; this ceiling only stops a runaway.
 MAX_REEL_S = 130.0
+# Concurrent <video> elements a headless Chrome render paints reliably.
+MAX_VIDEO_CUTS = 12
 
 
 class HyperFramesUnavailable(RuntimeError):
@@ -1100,7 +1102,13 @@ def render(
             for s in slides
         )
         est_s = max(20.0, spoken_words / 2.6)
-        want_clips = max(4, len(slides), min(18, int(round(est_s / 4.2))))
+        # Headless Chrome will not decode an unlimited number of concurrent
+        # <video> elements. At 18 the later ones silently never paint and the
+        # fallback still shows through for most of an 83-second Reel; even 16
+        # degraded over the closing cuts. Twelve renders reliably, and the
+        # remaining cuts fall to the eight distinct scene stills, so the
+        # footage still changes roughly every four seconds.
+        want_clips = max(4, min(MAX_VIDEO_CUTS, len(slides), int(round(est_s / 4.2))))
         v_clips = video_library.clips_for_story(
             topic, count=want_clips, seed_key=seed_key,
             queries=story_queries or None, auto_fetch=True,

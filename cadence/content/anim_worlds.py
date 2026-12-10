@@ -717,6 +717,9 @@ def _build_full_bleed_cinema(
         cuts = [round(i * step, 3) for i in range(n_cuts)]
 
     clips = [c for c in (video_clips or []) if c.get("file")]
+    # Never emit more video elements than a headless render will decode.
+    from .render_hyperframes import MAX_VIDEO_CUTS
+    clips = clips[:MAX_VIDEO_CUTS]
     # Place distinct real motion clips on high-leverage editorial slots while
     # alternating crisp macro/editorial photography so zero clips ever repeat.
     preferred_slots = tuple(range(0, n_cuts, 2)) + tuple(range(1, n_cuts, 2))
@@ -831,7 +834,7 @@ def build_story_scenes(
             from cadence.content import video_library
             story_queries = [str(s.get("visual_query") or "").strip() for s in slides if s.get("visual_query")]
             clips = video_library.clips_for_story(
-                topic, count=max(4, len(slides) * 2), seed_key=seed_key,
+                topic, count=max(4, min(12, len(slides) * 2)), seed_key=seed_key,
                 queries=story_queries or None, auto_fetch=False,
             )
         except Exception:

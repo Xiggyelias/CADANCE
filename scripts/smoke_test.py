@@ -2064,6 +2064,21 @@ check("voiceover narration covers every beat, book beats included",
       "slides[:3]" not in _vo_code,
       "synthesize_reel_voiceover must not drop the guide beats")
 
+# Headless Chrome stops painting <video> elements past about a dozen: the
+# later ones never appear and the fallback still shows through instead, which
+# is what made an 83-second Reel look like one kettlebell photo.
+check("a render never asks Chrome for more videos than it will paint",
+      4 <= hf_mod.MAX_VIDEO_CUTS <= 14, f"MAX_VIDEO_CUTS={hf_mod.MAX_VIDEO_CUTS}")
+_many = [{"file": f"c{i}.mp4", "duration": 4.5} for i in range(30)]
+_m_html, _m_sections = _aw_test.build_story_scenes(
+    "data_pulse", topic="wellbeing",
+    pal=_aw_test.pick_visual_palette("wellbeing", seed_key="cap"),
+    slides=_r44_slides, durs=[6.0] * 4, blog_url="b.com",
+    visual_seed="cap", video_clips=_many)
+check("extra clips are dropped rather than emitted as dead video elements",
+      _m_html.count('class="clip bg-video"') <= hf_mod.MAX_VIDEO_CUTS,
+      f"{_m_html.count('class=\"clip bg-video\"')} video elements emitted")
+
 # A first-person story must never turn into a testimonial for the product.
 check("a result claimed from the book is stripped out",
       all(story_mod._RESULT_CLAIM.sub("", s) != s for s in (
