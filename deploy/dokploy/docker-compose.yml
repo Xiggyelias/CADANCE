@@ -43,8 +43,15 @@ services:
       META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
 
       # Source-based rules are the default. Explicitly opt into AI if desired.
-      CADENCE_AI_ENABLED: "${CADENCE_AI_ENABLED:-false}"
-      CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-offline}"
+      # On by default, because off by default here silently overrode everything
+      # else. A compose default always sets the variable, so these two held the
+      # deployed container at ai_enabled=false / provider=offline no matter what
+      # the code's own defaults said - the scriptwriter could be deployed and
+      # still never be called. Turning them on costs nothing where no key is
+      # set: available() finds no provider with a key, returns False, and every
+      # Reel is built from the template exactly as before.
+      CADENCE_AI_ENABLED: "${CADENCE_AI_ENABLED:-true}"
+      CADENCE_LLM_PROVIDER: "${CADENCE_LLM_PROVIDER:-gemini}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GEMINI_MODEL: "${GEMINI_MODEL:-gemini-flash-lite-latest}"
       COVERR_API_KEY: "${COVERR_API_KEY:-}"
