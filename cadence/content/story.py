@@ -278,9 +278,9 @@ def _short_book_label(product: dict[str, Any] | None) -> str:
 
 
 
-# Hook/opening repair helpers. The scriptwriter in story_llm.py imports
-# _complete_hook from here; these are its small, self-contained
-# dependencies, kept so that module keeps working.
+# Hook/opening repair helpers. _complete_hook repairs a first frame that stops
+# mid-sentence, which the model still does often enough to matter; the rest are
+# its small, self-contained dependencies.
 _DANGLING_ANSWER = re.compile(
     r"(?i)^(?:yes|no|yep|nope|absolutely|definitely|not really|it depends)\s*[,:-]+\s*")
 
@@ -1012,7 +1012,14 @@ def craft_reel_story(
         seed_idx=seed_idx,
     )
     if llm_res and llm_res.get("slides"):
-        return llm_res["slides"]
+        # Mark them as authored. Two things downstream ask this question and
+        # both were answering it wrongly: _daily_targets skips its "best point
+        # last" reshuffle for a written arc, because moving a beat to the end
+        # of a story puts the closing ask in the middle; and run.py
+        # rewrite-queue uses it to tell a Reel the model wrote from one that
+        # predates it. Untagged, the reshuffle ran on authored stories and
+        # rewrite-queue could never accept a replacement.
+        return [{**slide, "written_by": "llm"} for slide in llm_res["slides"]]
 
     ordered = _order_atoms(atoms, hook_style)
     if len(ordered) < 2:

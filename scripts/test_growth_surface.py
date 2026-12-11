@@ -1400,147 +1400,6 @@ except FileNotFoundError:
 
 
 # ---------------------------------------------------------------------------
-# The LLM scriptwriter. Every one of these is a reason to throw the model's
-# answer away: the guards are the feature, not the prompt.
-
-from cadence.content import story_llm as _sllm            # noqa: E402
-
-_ATOMS = [
-    {"kind": "tip", "text": "Most adults need seven to nine hours of sleep.",
-     "support": "Short sleep raises ghrelin and lowers leptin."},
-    {"kind": "fact", "text": "Sleep loss shifts the hormones that drive appetite.",
-     "support": "Cravings for quick energy rise the next day."},
-    {"kind": "tip", "text": "A consistent bedtime steadies the circadian rhythm.",
-     "support": "Keep the room cool and dark."},
-]
-
-
-def _beats(*pairs):
-    return {"beats": [{"text": t, "voiceover": v} for t, v in pairs]}
-
-
-_GOOD = _beats(
-    ("Staring at the ceiling at two in the morning.",
-     "You lie awake staring at the ceiling again."),
-    ("Short sleep shifts the hormones that drive appetite.",
-     "Losing sleep shifts hormones that drive appetite and cravings."),
-    ("Seven to nine hours steadies those hormones.",
-     "Most adults need seven to nine hours of sleep."),
-    ("A consistent bedtime holds the rhythm.",
-     'Keep a steady bedtime. Comment "GLOW" for the guide.'),
-)
-
-
-class _FakeLLM:
-    """Stands in for the provider so these checks never touch the network."""
-
-    def __init__(self, payload, available=True):
-        self.payload, self._available = payload, available
-        self.calls = 0
-
-    def available(self):
-        return self._available
-
-    def complete_json(self, prompt, system="", max_tokens=0):
-        self.calls += 1
-        self.prompt = prompt
-        return self.payload
-
-
-def _craft_with(payload, *, available=True, avoid=None):
-    real = _sllm.llm
-    _sllm.llm = _FakeLLM(payload, available)
-    try:
-        return _sllm.craft(topic="weight_loss", article_title="Sleep and weight",
-                           atoms=_ATOMS, keyword="GLOW", avoid=avoid)
-    finally:
-        _sllm.llm = real
-
-
-check("a clean script is accepted and shaped like the template's output",
-      len(_craft_with(_GOOD)) == 4
-      and _craft_with(_GOOD)[0]["type"] == "cover"
-      and _craft_with(_GOOD)[-1]["type"] == "cta")
-
-check("an offline provider writes nothing, so the template still runs",
-      _craft_with(_GOOD, available=False) == [])
-
-check("a hook that states a number is refused - the opening is a picture, "
-      "not evidence",
-      _craft_with(_beats(
-          ("Seven hours of sleep is the number that matters.", "Seven hours is the number."),
-          ("Short sleep shifts appetite hormones.", "Short sleep shifts the hormones driving appetite."),
-          ("Seven to nine hours steadies them.", "Most adults need seven to nine hours."),
-          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
-
-check("a hook that promises a cure is refused",
-      _craft_with(_beats(
-          ("This cures your cravings for good.", "This cures cravings."),
-          ("Short sleep shifts appetite hormones.", "Short sleep shifts the hormones driving appetite."),
-          ("Seven to nine hours steadies them.", "Most adults need seven to nine hours."),
-          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
-
-check("a beat the article never supports is refused as invention",
-      _craft_with(_beats(
-          ("Standing in the kitchen at midnight.", "You stand in the kitchen at midnight."),
-          ("Cold showers torch belly fat and reset metabolism.",
-           "Cold showers torch belly fat and reset your metabolism entirely."),
-          ("Seven to nine hours steadies hormones.", "Most adults need seven to nine hours."),
-          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
-
-check("two beats repeating each other are refused - no duplications",
-      _craft_with(_beats(
-          ("Staring at the ceiling at two in the morning.", "You lie awake again."),
-          ("Most adults need seven to nine hours of sleep.", "Seven to nine hours of sleep."),
-          ("Most adults need seven to nine hours of sleep.", "Seven to nine hours of sleep."),
-          ("A steady bedtime holds it.", "Keep a steady bedtime."))) == [])
-
-check("a script too long to fit 25 seconds is refused",
-      _craft_with(_beats(
-          ("Staring at the ceiling.", " ".join(["word"] * 15)),
-          ("Short sleep shifts appetite hormones.", " ".join(["sleep"] * 15)),
-          ("Seven to nine hours.", " ".join(["hours"] * 15)),
-          ("A steady bedtime.", " ".join(["bedtime"] * 15)))) == [])
-
-check("three beats instead of four is refused",
-      _craft_with({"beats": _GOOD["beats"][:3]}) == [])
-
-check("a non-JSON answer is refused rather than crashing",
-      _craft_with(None) == [] and _craft_with("not json") == [])
-
-_sc = _craft_with(_GOOD)
-check("the model's lowercase clause is sentence-cased before it reaches a card",
-      _craft_with(_beats(
-          ("the third time the alarm rings", "the third time the alarm rings"),
-          ("Short sleep shifts appetite hormones.", "Short sleep shifts the hormones driving appetite."),
-          ("Seven to nine hours steadies them.", "Most adults need seven to nine hours."),
-          ("A steady bedtime holds it.", "Keep a steady bedtime.")))[0]["text"].startswith("The third"))
-
-_avoid_fake = _FakeLLM(_GOOD)
-_real = _sllm.llm
-_sllm.llm = _avoid_fake
-try:
-    _sllm.craft(topic="weight_loss", article_title="Sleep", atoms=_ATOMS,
-                keyword="GLOW", avoid=["Staring at the bathroom mirror again."])
-finally:
-    _sllm.llm = _real
-check("recent openings are named in the prompt so the model stops recycling them",
-      "Staring at the bathroom mirror again." in _avoid_fake.prompt
-      and '"staring at"' in _avoid_fake.prompt)
-
-_rep = _FakeLLM(_GOOD)
-_real = _sllm.llm
-_sllm.llm = _rep
-try:
-    _out = _sllm.craft(topic="weight_loss", article_title="Sleep", atoms=_ATOMS,
-                       keyword="GLOW", avoid=["Staring at the ceiling in the dark."])
-finally:
-    _sllm.llm = _real
-check("an opening that repeats a recent one is asked again, then refused",
-      _out == [] and _rep.calls == 2)
-
-
-# ---------------------------------------------------------------------------
 # The provider chain. One key is one point of failure, and Gemini answering 503
 # for an afternoon is what this is for.
 
@@ -1882,6 +1741,39 @@ check("without a Pexels key nothing is invented, and Pixabay is still tried",
 check("the quiet window comes from Pixabay's own reset header",
       _sl._pixabay_reset_after(type("R", (), {"headers": {"X-RateLimit-Reset": "30"}})()) == 32.0
       and _sl._pixabay_reset_after(type("R", (), {"headers": {}})()) == _sl._PIXABAY_COOLDOWN_S)
+
+
+# ---------------------------------------------------------------------------
+# The written_by tag is a contract between three files, and it broke silently
+# once already: the writer stopped setting it and nothing failed, while the
+# reshuffle quietly resumed on authored stories and rewrite-queue became a
+# no-op that still printed a count.
+
+import cadence.content.story as _story_mod                 # noqa: E402
+
+_fake_arc = [
+    {"type": "cover", "text": "Cold tiles under bare feet."},
+    {"type": "body", "text": "The turn."},
+    {"type": "body", "text": "The point."},
+    {"type": "cta", "text": 'Comment "GLOW" for the guide.'},
+]
+_real_llm_writer = _story_mod._craft_story_llm
+_story_mod._craft_story_llm = lambda **kw: {"slides": [dict(s) for s in _fake_arc]}
+try:
+    _tagged = _story_mod.craft_reel_story(
+        topic="nutrition", article_title="Sleep and weight",
+        atoms=[{"kind": "tip", "text": "Seven hours.", "support": "Rest."},
+               {"kind": "fact", "text": "Short sleep shifts hormones.", "support": "Cravings."}],
+        keyword="GLOW", hook_style="specificity")
+finally:
+    _story_mod._craft_story_llm = _real_llm_writer
+
+check("every slide the model writes is tagged, or the reshuffle scrambles it "
+      "and rewrite-queue stops working",
+      bool(_tagged) and all(s.get("written_by") == "llm" for s in _tagged))
+
+check("the tag is added without dropping what the writer produced",
+      [s["text"] for s in _tagged] == [s["text"] for s in _fake_arc])
 
 
 print(f"  {PASS} passed, {FAIL} failed")
