@@ -31,7 +31,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from .. import flags, memory, movement, pipeline, scheduler
+from .. import flags, llm, memory, movement, pipeline, scheduler
 from ..config import DEFAULT_POSTS_PER_DAY, MAX_POSTS_PER_DAY, encrypt, settings
 from ..content import atomizer, audio, captions, hashtags, ingest, strategy
 from ..content.brand import PALETTES, Brand
@@ -618,6 +618,20 @@ def api_overview(_: bool = Auth) -> Any:
 
     return {
         "accounts": out,
+        # Whether the scripts are currently being written by the model or by
+        # the offline templates. model_health already knew; nothing asked it,
+        # so a quota outage looked exactly like a normal day on the dashboard.
+        "llm": {
+            **llm.model_health(),
+            # The benching above lives in process memory, so a freshly
+            # restarted server reports nothing wrong until its first failed
+            # call. This count is written to the row when the script is made,
+            # so it survives a restart and says what actually shipped.
+            "offline_scripts": int((q1(
+                "SELECT COUNT(*) n FROM posts WHERE written_offline=1 "
+                "AND status IN ('planned','awaiting_approval','approved')"
+            ) or {"n": 0})["n"] or 0),
+        },
         "paused": flags.paused(),
         "pause_reason": flags.pause_reason(),
         "dry_run": flags.dry_run(),

@@ -869,6 +869,33 @@ V.overview = () => {
       <div><b>Instagram refused the last request</b><br>${esc(a.last_error)}</div></div>`;
   }
 
+  /* The writing quietly changes when no model answers.
+   *
+   * The offline templates still produce a complete, on-brand post with a
+   * real purchase link, so nothing looks broken here -- it is a tip script
+   * where the book story should be, and that difference was invisible. Show
+   * it while it is happening, and show what is already queued that way. */
+  const ai = o.llm || {};
+  const offlineQueued = Number(ai.offline_scripts || 0);
+  if (ai.offline || offlineQueued) {
+    const benched = Object.keys(ai.benched || {});
+    html += `<div class="banner ${ai.offline ? 'danger' : ''}" style="margin-bottom:14px">
+      <div><b>${ai.offline
+        ? 'No AI model is answering — the templates are writing'
+        : 'Some posts were written without a model'}</b><br>
+        ${ai.offline
+          ? `${benched.length
+              ? `${esc(benched.join(', '))} ${benched.length === 1 ? 'is' : 'are'} rate-limited or down.`
+              : 'No provider is configured with a key.'} New scripts are tip
+             scripts from the offline templates, not the book story.`
+          : ''}
+        ${offlineQueued
+          ? `${fmt(offlineQueued)} queued ${offlineQueued === 1 ? 'post was' : 'posts were'}
+             written that way and ${offlineQueued === 1 ? 'is' : 'are'} marked below.`
+          : ''}
+      </div></div>`;
+  }
+
   /* Today, as a day of slots.
    *
    * A row of identical pips could not tell "nothing has gone out yet" from
@@ -1050,6 +1077,7 @@ function needRow(p) {
         <span class="tag ${uncertain ? 'err' : cls}">${esc(uncertain ? 'Check Instagram' : label)}</span>
         <span class="fmt">${esc(p.format)}</span>
         ${p.review_note ? '<span class="tag wait">Source check</span>' : ''}
+        ${p.written_offline ? `<span class="tag wait" title="Every AI model was unreachable when this was written, so the offline templates wrote it. It is a sound tip script, but not the book story.">Written offline</span>` : ''}
         <span>${esc(when(p.scheduled_at))}</span>
       </div>
     </div>

@@ -109,10 +109,18 @@ def model_health() -> dict[str, Any]:
         "gemini": cfg.gemini_model, "groq": cfg.groq_model,
         "anthropic": cfg.anthropic_model, "openai": cfg.openai_model,
     }.get(cfg.llm_provider.lower(), cfg.openai_model)
+    chain = model_chain(primary)
+    providers = [p for p in _provider_chain(cfg) if has_key(p)]
     return {
         "provider": cfg.llm_provider,
-        "chain": model_chain(primary),
+        "chain": chain,
         "benched": benched,
+        # True when nothing is left to try: either no provider holds a key, or
+        # every model in the chain is sitting out. While this is true the
+        # scripts come from the offline templates, which is a real change in
+        # what gets published and was invisible before.
+        "offline": (not providers) or all(m in benched for m in chain),
+        "providers": providers,
     }
 
 

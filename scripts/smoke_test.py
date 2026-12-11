@@ -2192,6 +2192,40 @@ check("the renderer and the publisher agree where a cover lives",
       _pipe_src.count("reel_cover_path(") >= 2,
       "both sides must derive the path the same way")
 
+# When every model is rate-limited the offline templates write the script.
+# The result is complete and on-brand with a real purchase link, so the
+# dashboard showed no difference -- a quota outage looked like a normal day
+# while tip scripts went out where the book story should have been.
+_story_report = {}
+_story.craft_reel_story(
+    topic="skincare", article_title="Daily habits for skin",
+    article_excerpt="", atoms=_instructional_atoms, product=None,
+    keyword="RESET", seed_idx=329, hook_style="plain", report=_story_report)
+check("the storyteller says which path wrote the script",
+      _story_report.get("source") in ("llm", "template"),
+      "the caller cannot record what it cannot be told")
+
+_llm_src = _pl_zz.Path("cadence/llm/__init__.py").read_text(encoding="utf-8")
+check("model health says when there is nothing left to try",
+      '"offline":' in _llm_src,
+      "benched models alone do not say whether anything can still answer")
+
+_api_src = _pl_zz.Path("cadence/api/app.py").read_text(encoding="utf-8")
+check("the overview carries that health to the dashboard",
+      "llm.model_health()" in _api_src and "offline_scripts" in _api_src,
+      "benching lives in process memory, so a restarted server needs the "
+      "count written on the rows to know what shipped offline")
+
+_db_src = _pl_zz.Path("cadence/db.py").read_text(encoding="utf-8")
+check("a post records whether a model wrote it",
+      '"written_offline"' in _db_src,
+      "it has to survive a restart, so it belongs on the row")
+
+_js_src = _pl_zz.Path("cadence/web/app.js").read_text(encoding="utf-8")
+check("the dashboard shows it, on the post and at the top",
+      "written_offline" in _js_src and "o.llm" in _js_src,
+      "the whole point is that this stops being invisible")
+
 # A health account selling a clean-eating guide must not show alcohol. The
 # bundled still named for reading a nutrition label is a wine bottle in a wine
 # shop, and it reached a finished Reel; the provider-title filter cannot catch

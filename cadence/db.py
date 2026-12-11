@@ -537,6 +537,11 @@ CREATE INDEX IF NOT EXISTS idx_asset_placements_key ON asset_placements(asset_ke
 ADDED_COLUMNS: list[tuple[str, str, str]] = [
     # (table, column, definition)
     ("posts", "audio_json", "TEXT NOT NULL DEFAULT '{}'"),
+    # 1 when the script was written by the offline templates because every
+    # LLM provider was unreachable. The post is still complete and on-brand,
+    # but it is a tip script rather than the book story, and without this the
+    # dashboard showed no difference between the two.
+    ("posts", "written_offline", "INTEGER NOT NULL DEFAULT 0"),
     ("posts", "is_trial", "INTEGER NOT NULL DEFAULT 0"),
     ("posts", "loop_safe", "INTEGER NOT NULL DEFAULT 0"),
     ("posts", "recycled_from", "INTEGER DEFAULT NULL"),

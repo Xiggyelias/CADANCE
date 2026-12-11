@@ -1369,9 +1369,11 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         product = brand.product_for_topic(actual_topic)
         keyword = _keyword_for(account_id, brand, actual_topic, product)
 
+        story_report: dict[str, Any] = {}
         if fmt == "reel":
             art = q1("SELECT title, excerpt FROM articles WHERE id=?", (source_article,)) if source_article else None
             slides = story.craft_reel_story(
+                report=story_report,
                 topic=actual_topic,
                 article_title=art["title"] if art else hook_atom["text"],
                 article_excerpt=art["excerpt"] if art else "",
@@ -1588,13 +1590,15 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         post_id = ex(
             """INSERT INTO posts(account_id,arm_id,article_id,format,topic,hook_style,
                    title,caption,hashtags_json,slides_json,media_json,atom_ids_json,
-                   cta_keyword,status,scheduled_at,created_at,is_trial,story_fp)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'planned',?,?,?,?)""",
+                   cta_keyword,status,scheduled_at,created_at,is_trial,story_fp,
+                   written_offline)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'planned',?,?,?,?,?)""",
             (
                 account_id, arm["id"], hook_atom.get("article_id"), fmt, topic,
                 hook_style, post_title, copy["caption"], jdump(copy["hashtags"]),
                 jdump(slides), jdump(sorted(used_ids)), keyword,
                 scheduled_at, now(), 1 if is_trial else 0, fp,
+                1 if story_report.get("source") == "template" else 0,
             ),
         )
         ex("""UPDATE posts SET virality_json=?, virality_score=?,

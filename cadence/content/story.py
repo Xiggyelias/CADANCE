@@ -989,8 +989,14 @@ def craft_reel_story(
     prefer_article_variation: bool = True,
     hook_style: str = "plain",
     avoid: set[str] | None = None,
+    report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build a structured 4-scene continuous story Reel grounded in article atoms.
+
+    Pass `report` to learn which path wrote the script: it gets a "source" of
+    "llm" or "template". The two are not interchangeable -- the template path
+    writes a sound tip script, the model writes the book story -- and the
+    caller is the only one who can record the difference.
 
     Prefers the live LLM storyline writer when configured for genuine narrative
     flow, visual scene cues, and natural book promotion; otherwise falls back to
@@ -1012,7 +1018,11 @@ def craft_reel_story(
         seed_idx=seed_idx,
     )
     if llm_res and llm_res.get("slides"):
+        if report is not None:
+            report["source"] = "llm"
         return llm_res["slides"]
+    if report is not None:
+        report["source"] = "template"
 
     ordered = _order_atoms(atoms, hook_style)
     if len(ordered) < 2:
