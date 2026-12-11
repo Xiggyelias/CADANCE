@@ -254,7 +254,13 @@ class GraphAdapter(Adapter):
             "caption": spec.caption[:2200],
             "share_to_feed": "true" if spec.share_to_feed else "false",
         }
-        if spec.cover_file or params.get("media_type") == "REELS":
+        # cover_url is a composed still; thumb_offset only picks a frame out
+        # of the video. The field existed here but nothing was ever read from
+        # it, so every Reel took frame 0 -- the opening shot, before the hook
+        # has typed on. Prefer the cover when the renderer made one.
+        if spec.cover_file:
+            params["cover_url"] = self._public_url(spec.cover_file)
+        else:
             params["thumb_offset"] = 0
 
         # Attach Instagram-hosted audio (Audio API, June 2026). The track is

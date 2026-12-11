@@ -422,6 +422,44 @@ def _render_lock_for(post_id: int) -> threading.Lock:
 
 
 # ── stage: render ───────────────────────────────────────────────────────────
+def reel_cover_path(video_file: str) -> pathlib.Path:
+    """Where the cover still for a rendered Reel lives.
+
+    Derived from the video path rather than stored, so the renderer and the
+    publisher agree without a schema change and a re-render replaces the
+    cover alongside the file it belongs to.
+    """
+    return pathlib.Path(str(video_file)).with_suffix(".cover.jpg")
+
+
+def _write_reel_cover(video_file: str, slides, brand, topic: str,
+                      post_id: int, product) -> str:
+    """Compose the still Instagram shows for this Reel, in the grid and tab.
+
+    Without one Instagram falls back to frame 0 of the video, which here is
+    whatever the opening shot happens to be, before the hook has typed on.
+    A failure is not a failed post: the Reel publishes with that fallback.
+    """
+    try:
+        from .content import render_image
+        head = ""
+        for slide in (slides or []):
+            head = str(slide.get("text") or "").strip()
+            if head:
+                break
+        if not head:
+            return ""
+        return render_image.render_reel_cover(
+            head, brand, topic, product=product,
+            visual_seed=f"reel{post_id}",
+            out=reel_cover_path(video_file),
+        )
+    except Exception as exc:
+        log_event(f"reel cover not rendered for post {post_id}: {exc}",
+                  level="warn", scope="pipeline")
+        return ""
+
+
 def render_post(post_id: int) -> bool:
     lk = _render_lock_for(post_id)
     if not lk.acquire(blocking=False):
@@ -832,6 +870,10 @@ def _render_post_locked(post_id: int) -> bool:
         caption = f"{caption}\n\n{choice.attribution}"[:2200]
     caption = _with_scene_credits(caption, topic, slides, post_id)
 
+    if fmt == "reel" and media:
+        _write_reel_cover(media[0], slides, brand, topic, post_id,
+                          brand.product_for_topic(topic))
+
     autopilot = bool(account["autopilot"]) or flags.autopilot()
     status = "approved" if autopilot and not post["review_note"] else "awaiting_approval"
     with tx() as conn:
@@ -1232,9 +1274,15 @@ def publish_post(post_id: int) -> bool:
             (account_id,),
         )
         known_followers = int(latest_m["followers"] or 0) if latest_m else 0
+        cover_file = ""
+        if str(post["format"]) == "reel" and media:
+            cover_p = reel_cover_path(media[0])
+            if cover_p.exists():
+                cover_file = str(cover_p)
         spec = MediaSpec(
             format=post["format"],
             files=media,
+            cover_file=cover_file or None,
             caption=post["caption"],
             share_to_feed=True,
             # Only Instagram-hosted audio goes on the container; a local or pre-baked

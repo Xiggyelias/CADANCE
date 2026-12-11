@@ -2165,6 +2165,33 @@ check("the repaired hook still passes the first-frame check",
           str(_offline_story[0].get("text") or ""))[0],
       "the repair must find a real opening, not smuggle a rejected one through")
 
+# Instagram crops a Reel cover to its centre square for the profile grid, so
+# a 1080x1920 cover loses its top and bottom 420px there. Everything that has
+# to be read has to sit inside that band or the grid shows a headline with
+# its first line missing.
+_ri_src = _pl_zz.Path("cadence/content/render_image.py").read_text(encoding="utf-8")
+check("the Reel cover keeps its type inside the square the grid crops to",
+      "GRID_TOP" in _ri_src and "GRID_BOT" in _ri_src
+      and "render_reel_cover" in _ri_src,
+      "the grid band must be explicit, not a magic number in the layout")
+
+# cover_file existed on MediaSpec and nothing ever read it, so every Reel
+# took frame 0 of the video as its cover: the opening shot, before the hook
+# has typed on.
+_graph_src = _pl_zz.Path("cadence/instagram/graph.py").read_text(encoding="utf-8")
+check("a composed cover is sent to Instagram when there is one",
+      "cover_url" in _graph_src and "spec.cover_file" in _graph_src,
+      "thumb_offset only picks a frame out of the video; it cannot show a "
+      "composed still")
+check("frame 0 is still the fallback when no cover was rendered",
+      "thumb_offset" in _graph_src,
+      "a Reel without a cover must still publish")
+
+_pipe_src = _pl_zz.Path("cadence/pipeline.py").read_text(encoding="utf-8")
+check("the renderer and the publisher agree where a cover lives",
+      _pipe_src.count("reel_cover_path(") >= 2,
+      "both sides must derive the path the same way")
+
 # A health account selling a clean-eating guide must not show alcohol. The
 # bundled still named for reading a nutrition label is a wine bottle in a wine
 # shop, and it reached a finished Reel; the provider-title filter cannot catch

@@ -1205,3 +1205,94 @@ def render_reel_frames(
                               visual_seed=visual_seed)
         paths.append(save(img, _out_path(f"frame{i:02d}"), quality=92))
     return paths
+
+
+# Instagram crops a Reel cover to its centre square for the profile grid. A
+# 1080x1920 cover therefore loses its top and bottom 420px there, while the
+# Reels tab still shows the whole frame. Everything that has to be read goes
+# between these two lines; outside them is for atmosphere only.
+GRID_TOP = (STORY[1] - STORY[0]) // 2
+GRID_BOT = GRID_TOP + STORY[0]
+
+
+def render_reel_cover(
+    headline: str,
+    brand: Brand,
+    topic: str,
+    *,
+    product: dict[str, Any] | None = None,
+    visual_seed: int | str = 0,
+    out: pathlib.Path | None = None,
+) -> str:
+    """Render the still Instagram shows for a Reel, in the grid and the tab.
+
+    Without one Instagram takes frame 0 of the video, which on these Reels is
+    whatever the opening shot happens to be -- usually a dim establishing
+    frame with the hook not yet typed on. The grid is the shop window for an
+    account selling books, so it is worth composing deliberately.
+
+    The book is on the cover because the Reel is a sales story, not a tip
+    card: real cover art, the real title, and nothing claimed about it here
+    that the product page does not say.
+    """
+    pal = _dark_photo_palette(brand.palette_for(topic))
+    img = scene_backdrop_image(
+        topic, STORY, index=0, total_slides=4, scrim=(9, 12, 16),
+        scrim_alpha=0.40, visual_seed=visual_seed,
+    )
+    if img is None:
+        img = make_canvas(STORY, pal, "soft")
+    img = normalise_exposure(img)
+
+    w, h = STORY
+    inner = w - MARGIN * 2
+
+    # A photograph is never uniformly dark, so the type gets its own panel
+    # inside the grid band rather than relying on the scrim alone.
+    veil = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(veil).rounded_rectangle(
+        [(MARGIN - 34, GRID_TOP + 18), (w - MARGIN + 34, GRID_BOT - 18)],
+        radius=44, fill=(10, 13, 18, 150),
+    )
+    img = Image.alpha_composite(img.convert("RGBA"), veil).convert("RGB")
+    veil.close()
+
+    draw = ImageDraw.Draw(img)
+    chip(draw, (MARGIN, GRID_TOP + 62),
+         (topic or "health").replace("_", " ").upper(), pal, filled=True, size=27)
+    accent_rule(draw, MARGIN, GRID_TOP + 150, pal, w=104)
+
+    book_h = 250 if (product or {}).get("cover_path") else 0
+    head_box = (inner, GRID_BOT - (GRID_TOP + 210) - book_h - 60)
+    font, lines, lh = fit_text(
+        draw, cover_display_text(headline), head_box,
+        weight="bold", max_size=96, min_size=42)
+    y = draw_lines(draw, lines, MARGIN, GRID_TOP + 210, font, lh, pal.ink)
+
+    prod = product or {}
+    cover_path = str(prod.get("cover_path") or "")
+    if cover_path and pathlib.Path(cover_path).exists():
+        try:
+            with Image.open(cover_path) as src:
+                art = src.convert("RGB")
+            art.thumbnail((176, 240), Image.LANCZOS)
+            art_y = GRID_BOT - 60 - art.height
+            img.paste(art, (MARGIN, art_y))
+            ImageDraw.Draw(img).rectangle(
+                [(MARGIN, art_y), (MARGIN + art.width, art_y + art.height)],
+                outline=pal.accent, width=3)
+            tx = MARGIN + art.width + 30
+            tfont, tlines, tlh = fit_text(
+                draw, str(prod.get("label") or ""),
+                (inner - art.width - 30, art.height - 46),
+                weight="semibold", max_size=38, min_size=24)
+            ty = draw_lines(draw, tlines, tx, art_y + 4, tfont, tlh, pal.ink)
+            draw.text((tx, min(ty + 10, art_y + art.height - 34)),
+                      "in our bookstore", font=load_font(27, "medium"),
+                      fill=pal.ink_soft)
+            art.close()
+        except Exception:
+            pass
+
+    footer(draw, STORY, brand.handle, pal)
+    return save(img, out or _out_path("reelcover"))
