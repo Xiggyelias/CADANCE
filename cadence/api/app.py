@@ -460,6 +460,37 @@ async def instagram_webhook(request: Request) -> Any:
 # ══════════════════════════════════════════════════════════════════════════
 #  API
 # ══════════════════════════════════════════════════════════════════════════
+def _llm_health() -> dict[str, Any]:
+    """Provider health for the dashboard, never at the cost of the page.
+
+    Same reasoning as the counter below: this is a diagnostic riding on the
+    overview, so a provider module that throws must not take the dashboard
+    down with it.
+    """
+    try:
+        return dict(llm.model_health())
+    except Exception:
+        return {"provider": "", "chain": [], "benched": {},
+                "offline": False, "providers": []}
+
+
+def _offline_script_count() -> int:
+    """How many queued posts the offline templates wrote.
+
+    Defensive about its own column: this is a counter on the dashboard's
+    busiest endpoint, and a database that has not taken the migration yet
+    would otherwise turn a missing column into a 500 for the whole overview.
+    """
+    try:
+        row = q1(
+            "SELECT COUNT(*) n FROM posts WHERE written_offline=1 "
+            "AND status IN ('planned','awaiting_approval','approved')"
+        )
+    except Exception:
+        return 0
+    return int((row or {"n": 0})["n"] or 0)
+
+
 @app.get("/api/overview")
 def api_overview(_: bool = Auth) -> Any:
     accounts = rows_to_dicts(q("SELECT * FROM accounts ORDER BY id"))
@@ -622,15 +653,12 @@ def api_overview(_: bool = Auth) -> Any:
         # the offline templates. model_health already knew; nothing asked it,
         # so a quota outage looked exactly like a normal day on the dashboard.
         "llm": {
-            **llm.model_health(),
+            **_llm_health(),
             # The benching above lives in process memory, so a freshly
             # restarted server reports nothing wrong until its first failed
             # call. This count is written to the row when the script is made,
             # so it survives a restart and says what actually shipped.
-            "offline_scripts": int((q1(
-                "SELECT COUNT(*) n FROM posts WHERE written_offline=1 "
-                "AND status IN ('planned','awaiting_approval','approved')"
-            ) or {"n": 0})["n"] or 0),
+            "offline_scripts": _offline_script_count(),
         },
         "paused": flags.paused(),
         "pause_reason": flags.pause_reason(),
