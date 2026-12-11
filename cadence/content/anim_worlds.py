@@ -396,6 +396,17 @@ def scene_broll_cuts(
     # not one to fix by deleting the only images the pools have.
     from . import scene_library
 
+    # Top the pool up before reading it. Clips carry the motion now, but these
+    # photographs are still what a Reel falls back to, and on their own they
+    # are the built-in 27 - six to eight per topic, so an eight-cut Reel repeats
+    # itself and consecutive Reels on a topic draw from the same handful. Left
+    # to `run.py fetch-scenes`, the pool only grows when someone remembers to
+    # run it. This is quiet and cheap: it returns immediately once the pool is
+    # deep enough, when no key is set, or while a provider is rate limiting.
+    try:
+        scene_library.ensure_topic_pool(eff_topic, want=max(14, count * 2))
+    except Exception:
+        pass
     try:
         fetched = scene_library.topic_pool(eff_topic)
     except Exception:
