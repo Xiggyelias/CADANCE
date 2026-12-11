@@ -141,6 +141,23 @@ def publish_reel(account: dict[str, Any], video_path: str, title: str, caption: 
     return {"video_id": video_id, "post_id": str(finished.get("post_id") or "")}
 
 
+def page_after_reconnect(existing: str, discovered: str) -> str:
+    """Which Page id survives a reconnect.
+
+    onboard builds a candidate with page_id=str(page.get("id") or ""), so a
+    token whose response omits the Page yields an empty one. Writing that over
+    a working link is silent and expensive: queue_for_post turns an empty
+    fb_page_id into a 'blocked' row for every Reel from then on while the
+    settings page still shows cross-posting as on. Reels that went out before
+    a reconnect and none after it is exactly that failure seen from outside.
+
+    A discovered Page always wins - that is how a Page is changed - but an
+    absent one never clears what is already there.
+    """
+    found = str(discovered or "").strip()
+    return found or str(existing or "").strip()
+
+
 def queue_for_post(post: dict[str, Any], account: dict[str, Any]) -> None:
     """Queue one Facebook copy only after Instagram confirms a Reel is live."""
     if post.get("format") != "reel":

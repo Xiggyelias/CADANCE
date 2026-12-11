@@ -1776,6 +1776,42 @@ check("the tag is added without dropping what the writer produced",
       [s["text"] for s in _tagged] == [s["text"] for s in _fake_arc])
 
 
+# ---------------------------------------------------------------------------
+# Facebook cross-posting. An empty fb_page_id does not disable cross-posting -
+# it makes queue_for_post file every new Reel as 'blocked' while the settings
+# page still reads "on". Reels that went out before a reconnect and none after
+# it is that failure from the outside.
+
+from cadence.facebook import page_after_reconnect as _page_after   # noqa: E402
+
+check("a reconnect that reports no Page keeps the one already linked",
+      _page_after("1122334455", "") == "1122334455"
+      and _page_after("1122334455", None) == "1122334455"
+      and _page_after("1122334455", "   ") == "1122334455")
+
+check("a reconnect that reports a Page still changes it",
+      _page_after("1122334455", "9988776655") == "9988776655")
+
+check("with nothing linked either way the answer is empty, not invented",
+      _page_after("", "") == "" and _page_after(None, None) == "")
+
+
+# ---------------------------------------------------------------------------
+# The photo pool has to be topped up by something. This call was dropped once
+# in a merge and no test noticed: the pool simply stopped growing, which is
+# invisible until Reels start repeating the same photographs.
+
+import inspect as _inspect                                 # noqa: E402
+
+from cadence.content import anim_worlds as _aw             # noqa: E402
+
+check("something still tops the photo pool up before reading it",
+      "ensure_topic_pool" in _inspect.getsource(_aw))
+
+_aw_src = _inspect.getsource(_aw)
+check("the top-up happens before the pool is read, not after",
+      _aw_src.index("ensure_topic_pool") < _aw_src.index("fetched = scene_library.topic_pool"))
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")

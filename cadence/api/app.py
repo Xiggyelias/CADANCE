@@ -942,9 +942,25 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
     new_h = chosen.username.lstrip("@").strip().lower() if chosen.username else ""
     if new_h and not q1("SELECT 1 FROM accounts WHERE handle=? AND id!=?", (new_h, account_id)):
         ex("UPDATE accounts SET handle=? WHERE id=?", (new_h, account_id))
+    # Keep the Page unless discovery actually found one. onboard builds a
+    # candidate with page_id=str(page.get("id") or ""), so a reconnect whose
+    # response omits the Page would otherwise blank a working link - and
+    # queue_for_post turns an empty fb_page_id into a 'blocked' row for every
+    # Reel from then on, with cross-posting still showing as on. Reels that
+    # went out before the reconnect, and none after it, is what that looks
+    # like from the outside.
+    from .. import facebook as _fb
+    existing_page = str((account or {}).get("fb_page_id") or "").strip()
+    page_id = _fb.page_after_reconnect(existing_page, chosen.page_id)
+    if existing_page and not str(chosen.page_id or "").strip():
+        log_event(
+            "the reconnected token reported no Facebook Page; keeping the one "
+            "already linked so cross-posting is not silently blocked",
+            level="warn", scope="facebook", account_id=account_id,
+        )
     ex("""UPDATE accounts SET adapter='graph', ig_user_id=?, fb_page_id=?, token_enc=?,
               token_expires_at=?, status='active', last_error='' WHERE id=?""",
-       (chosen.ig_user_id, chosen.page_id, encrypt(found.token),
+       (chosen.ig_user_id, page_id, encrypt(found.token),
         found.expires_at or -1, account_id))
     invalidate(account_id)
 
