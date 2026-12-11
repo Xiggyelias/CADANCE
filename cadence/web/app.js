@@ -325,6 +325,18 @@ function systemState(o) {
       blockers.push(`@${a.handle} access token expires in ${a.token_days_left} day`
         + `${a.token_days_left === 1 ? '' : 's'}. Reconnect it in Settings.`);
     }
+    /* A blocked cross-post cannot clear itself: the Page token is missing a
+       permission, and the only thing that fixes it is a reconnect. It was
+       reported once in the log, where it scrolls away, while the Reels sat
+       waiting. Reconnecting requeues them, so say that too. */
+    const fbBlocked = Number(a.facebook_crosspost_counts?.blocked || 0);
+    if (fbBlocked) {
+      const why = String(a.facebook_block_reason || '').trim();
+      blockers.push(`@${a.handle}: ${fbBlocked} Facebook cross-post`
+        + `${fbBlocked === 1 ? '' : 's'} blocked. `
+        + `${why || 'The Page connection needs attention — reconnect it in Settings.'} `
+        + `They are queued again once that is done.`);
+    }
   }
   const stopped = !o?.scheduler?.running;
   const auto = !!o?.autopilot;

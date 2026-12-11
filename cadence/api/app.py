@@ -580,6 +580,17 @@ def api_overview(_: bool = Auth) -> Any:
                  WHERE account_id=? GROUP BY status""",
             (aid,),
         )
+        # Why the cross-posts are blocked, not just how many. The reason is
+        # the only actionable part -- a missing Page permission is fixed by
+        # reconnecting, and until now it existed solely as a log line that
+        # scrolled away while the Reels sat waiting.
+        facebook_block = q1(
+            """SELECT error FROM facebook_crossposts
+                 WHERE account_id=? AND status='blocked'
+                   AND COALESCE(error,'')!=''
+                 ORDER BY updated_at DESC LIMIT 1""",
+            (aid,),
+        )
         rendered_ready = q1(
             """SELECT COUNT(*) n FROM posts WHERE account_id=?
                 AND status IN ('ready','awaiting_approval','approved')
@@ -604,6 +615,8 @@ def api_overview(_: bool = Auth) -> Any:
             "facebook_crosspost": bool(a.get("facebook_crosspost", 1)),
             "facebook_page_linked": bool(a.get("fb_page_id")),
             "facebook_crosspost_counts": {str(r["status"]): int(r["n"]) for r in facebook_state},
+            "facebook_block_reason": (
+                str(facebook_block["error"] or "") if facebook_block else ""),
             "stories_queued": int(stories_queued["n"] or 0) if stories_queued else 0,
             "followers": followers,
             "posts_per_day": min(MAX_POSTS_PER_DAY, max(0.25, float(a.get("posts_per_day") or DEFAULT_POSTS_PER_DAY))),

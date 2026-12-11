@@ -2229,6 +2229,22 @@ check("the dashboard shows it, on the post and at the top",
       "written_offline" in _js_src and "o.llm" in _js_src,
       "the whole point is that this stops being invisible")
 
+# A blocked Facebook cross-post cannot clear itself: the Page token is
+# missing a permission and only a reconnect fixes it. It was reported once in
+# the log, where it scrolls away, while the Reels sat waiting.
+_app_src = _pl_zz.Path("cadence/api/app.py").read_text(encoding="utf-8")
+check("the overview says why cross-posting is blocked, not just how many",
+      "facebook_block_reason" in _app_src,
+      "the reason is the only actionable part")
+check("that reason is read off the row, not with .get",
+      'facebook_block["error"]' in _app_src,
+      "q1 hands back a sqlite3.Row, which has no .get -- using one would turn "
+      "a blocked cross-post into a 500 for the whole overview")
+_js2_src = _pl_zz.Path("cadence/web/app.js").read_text(encoding="utf-8")
+check("a blocked cross-post becomes a setup item",
+      "facebook_block_reason" in _js2_src and "blockers.push" in _js2_src,
+      "it belongs with the things to fix before publishing works")
+
 # A health account selling a clean-eating guide must not show alcohol. The
 # bundled still named for reading a nutrition label is a wine bottle in a wine
 # shop, and it reached a finished Reel; the provider-title filter cannot catch
