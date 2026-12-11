@@ -2154,6 +2154,12 @@ check("a story still comes back when every strong atom is an instruction",
       len(_offline_story) >= 4,
       "the template path returned %d beats; an LLM outage must degrade the "
       "queue, not stop it" % len(_offline_story))
+check("a repaired opening is never a bare subordinate clause",
+      not (_story._SUBORDINATOR.search(str(_offline_story[0].get("text") or ""))
+           and "," not in str(_offline_story[0].get("text") or "")),
+      "cutting at a word budget can leave 'If you find yourself hungry.' with "
+      "no main clause to land on")
+
 check("the repaired hook still passes the first-frame check",
       bool(_offline_story) and _story.psych_hooks.first_frame_ok(
           str(_offline_story[0].get("text") or ""))[0],

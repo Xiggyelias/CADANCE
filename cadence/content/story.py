@@ -1142,8 +1142,23 @@ def craft_reel_story(
     if not hook or not psych_hooks.first_frame_ok(hook)[0]:
         seen_subjects = {str(hook_subject or "").strip().lower()}
         for cand_raw in [str(a.get("text") or "") for a in ordered] + [str(article_title or "")]:
-            cand_subject = _short_clause(
-                cand_raw.strip(), max_words=13, punctuate=True, grace=0)
+            # Stopping at a word budget can cut "If you find yourself
+            # constantly hungry, try protein first" down to its dependent
+            # clause, and a first frame that is only an "If..." has no main
+            # clause to land on. Take enough of the sentence to carry one:
+            # a subordinate opener needs the comma and what follows it.
+            cand_subject = ""
+            for budget in (13, 17, 22, 28):
+                attempt_subject = _short_clause(
+                    cand_raw.strip(), max_words=budget, punctuate=True, grace=0)
+                if not attempt_subject:
+                    continue
+                cand_subject = attempt_subject
+                if not (_SUBORDINATOR.search(attempt_subject)
+                        and "," not in attempt_subject):
+                    break
+            if _SUBORDINATOR.search(cand_subject) and "," not in cand_subject:
+                continue
             key = cand_subject.strip().lower()
             if not cand_subject or key in seen_subjects:
                 continue
