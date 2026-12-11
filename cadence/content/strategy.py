@@ -1369,11 +1369,9 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
         product = brand.product_for_topic(actual_topic)
         keyword = _keyword_for(account_id, brand, actual_topic, product)
 
-        story_report: dict[str, Any] = {}
         if fmt == "reel":
             art = q1("SELECT title, excerpt FROM articles WHERE id=?", (source_article,)) if source_article else None
             slides = story.craft_reel_story(
-                report=story_report,
                 topic=actual_topic,
                 article_title=art["title"] if art else hook_atom["text"],
                 article_excerpt=art["excerpt"] if art else "",
@@ -1598,7 +1596,10 @@ def build_post(account_id: int, brand: Brand, arm: dict[str, Any],
                 hook_style, post_title, copy["caption"], jdump(copy["hashtags"]),
                 jdump(slides), jdump(sorted(used_ids)), keyword,
                 scheduled_at, now(), 1 if is_trial else 0, fp,
-                1 if story_report.get("source") == "template" else 0,
+                # The storyteller tags what it writes; anything untagged came
+                # from the offline templates, which is the distinction the
+                # dashboard needs to show.
+                0 if any(s.get("written_by") == "llm" for s in slides) else 1,
             ),
         )
         ex("""UPDATE posts SET virality_json=?, virality_score=?,

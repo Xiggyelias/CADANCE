@@ -278,9 +278,9 @@ def _short_book_label(product: dict[str, Any] | None) -> str:
 
 
 
-# Hook/opening repair helpers. The scriptwriter in story_llm.py imports
-# _complete_hook from here; these are its small, self-contained
-# dependencies, kept so that module keeps working.
+# Hook/opening repair helpers. _complete_hook repairs a first frame that stops
+# mid-sentence, which the model still does often enough to matter; the rest are
+# its small, self-contained dependencies.
 _DANGLING_ANSWER = re.compile(
     r"(?i)^(?:yes|no|yep|nope|absolutely|definitely|not really|it depends)\s*[,:-]+\s*")
 
@@ -989,14 +989,8 @@ def craft_reel_story(
     prefer_article_variation: bool = True,
     hook_style: str = "plain",
     avoid: set[str] | None = None,
-    report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build a structured 4-scene continuous story Reel grounded in article atoms.
-
-    Pass `report` to learn which path wrote the script: it gets a "source" of
-    "llm" or "template". The two are not interchangeable -- the template path
-    writes a sound tip script, the model writes the book story -- and the
-    caller is the only one who can record the difference.
 
     Prefers the live LLM storyline writer when configured for genuine narrative
     flow, visual scene cues, and natural book promotion; otherwise falls back to
@@ -1018,11 +1012,16 @@ def craft_reel_story(
         seed_idx=seed_idx,
     )
     if llm_res and llm_res.get("slides"):
-        if report is not None:
-            report["source"] = "llm"
-        return llm_res["slides"]
-    if report is not None:
-        report["source"] = "template"
+        # Mark them as authored. Three things downstream ask this question
+        # and two were answering it wrongly: _daily_targets skips its "best
+        # point last" reshuffle for a written arc, because moving a beat to
+        # the end of a story puts the closing ask in the middle; run.py
+        # rewrite-queue uses it to tell a Reel the model wrote from one that
+        # predates it; and the planner records it on the row so the dashboard
+        # can say which posts the offline templates wrote. Untagged, the
+        # reshuffle ran on authored stories and rewrite-queue could never
+        # accept a replacement.
+        return [{**slide, "written_by": "llm"} for slide in llm_res["slides"]]
 
     ordered = _order_atoms(atoms, hook_style)
     if len(ordered) < 2:

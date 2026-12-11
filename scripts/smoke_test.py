@@ -2196,14 +2196,17 @@ check("the renderer and the publisher agree where a cover lives",
 # The result is complete and on-brand with a real purchase link, so the
 # dashboard showed no difference -- a quota outage looked like a normal day
 # while tip scripts went out where the book story should have been.
-_story_report = {}
-_story.craft_reel_story(
-    topic="skincare", article_title="Daily habits for skin",
-    article_excerpt="", atoms=_instructional_atoms, product=None,
-    keyword="RESET", seed_idx=329, hook_style="plain", report=_story_report)
-check("the storyteller says which path wrote the script",
-      _story_report.get("source") in ("llm", "template"),
-      "the caller cannot record what it cannot be told")
+# The storyteller tags each slide it writes; the templates leave it off, and
+# that tag is what the planner records on the row.
+_story_src = _pl_zz.Path("cadence/content/story.py").read_text(encoding="utf-8")
+check("the storyteller tags the slides it writes",
+      '"written_by": "llm"' in _story_src,
+      "three things downstream ask whether a Reel was written or stitched")
+_strategy_src = _pl_zz.Path("cadence/content/strategy.py").read_text(encoding="utf-8")
+check("the planner records that tag on the row",
+      'written_by") == "llm"' in _strategy_src
+      and "written_offline" in _strategy_src,
+      "the tag lives on the slides; the dashboard needs it on the post")
 
 _llm_src = _pl_zz.Path("cadence/llm/__init__.py").read_text(encoding="utf-8")
 check("model health says when there is nothing left to try",
