@@ -1798,6 +1798,92 @@ for _d in (_tmp_scenes, _seed_target):
     _shutil.rmtree(_d, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Two sources. One vendor refusing should cost a Reel nothing, because the
+# Pexels fetcher has been in this file all along and the top-up never used it.
+
+class _TwoKeys:
+    def __init__(self, real, pixabay="px-key", pexels="pe-key"):
+        self._real, self._px, self._pe = real, pixabay, pexels
+
+    def __getattr__(self, name):
+        if name == "pixabay_api_key":
+            return self._px
+        if name == "pexels_api_key":
+            return self._pe
+        return getattr(self._real, name)
+
+
+def _with_sources(*, pixabay_result, pexels_added, kind=None, **keys):
+    """Run ensure_topic_pool with both fetchers stubbed; report who was asked."""
+    calls = {"pixabay": 0, "pexels": 0, "pexels_count": None}
+
+    def fake_pixabay(topic, **kw):
+        calls["pixabay"] += 1
+        if isinstance(pixabay_result, Exception):
+            raise pixabay_result
+        return dict(pixabay_result)
+
+    def fake_pexels(topic, **kw):
+        calls["pexels"] += 1
+        calls["pexels_count"] = kw.get("count")
+        return {"topic": topic, "added": pexels_added, "files": []}
+
+    real_px, real_pe, real_vid = (_sl.fetch_topic_pixabay, _sl.fetch_topic,
+                                  _sl.fetch_topic_videos)
+    real_settings, real_pool = _sl.settings, _sl.topic_pool
+    _sl.fetch_topic_pixabay, _sl.fetch_topic = fake_pixabay, fake_pexels
+    _sl.fetch_topic_videos = fake_pexels
+    _sl.settings = lambda: _TwoKeys(real_settings(), **keys)
+    _sl.topic_pool = lambda *a, **k: []          # an empty pool, so it tops up
+    _sl._pixabay_quiet_until = 0.0
+    try:
+        got = _sl.ensure_topic_pool("fitness", want=8,
+                                    kind=kind or _sl.KIND_IMAGE)
+    finally:
+        (_sl.fetch_topic_pixabay, _sl.fetch_topic,
+         _sl.fetch_topic_videos) = real_px, real_pe, real_vid
+        _sl.settings, _sl.topic_pool = real_settings, real_pool
+        _sl._pixabay_quiet_until = 0.0
+    return got, calls
+
+
+_ok, _c = _with_sources(pixabay_result={"added": 8, "throttled": False}, pexels_added=5)
+check("when Pixabay supplies the lot, Pexels is not asked and not billed",
+      _ok == 8 and _c["pexels"] == 0)
+
+_fell, _c = _with_sources(
+    pixabay_result={"added": 0, "throttled": True, "reset_after": 20.0},
+    pexels_added=6)
+check("a rate-limited Pixabay falls through to Pexels instead of giving up",
+      _fell == 6 and _c["pexels"] == 1)
+
+_part, _c = _with_sources(
+    pixabay_result={"added": 3, "throttled": True, "reset_after": 20.0},
+    pexels_added=5)
+check("the fallback asks only for the shortfall, not the whole pool again",
+      _part == 8 and _c["pexels_count"] == 5)
+
+_broke, _c = _with_sources(pixabay_result=RuntimeError("boom"), pexels_added=4)
+check("Pixabay raising is survivable, and Pexels still runs",
+      _broke == 4 and _c["pexels"] == 1)
+
+_novideo, _c = _with_sources(
+    pixabay_result={"added": 0, "throttled": True, "reset_after": 20.0},
+    pexels_added=2, kind=_sl.KIND_VIDEO)
+check("a video top-up falls back to the Pexels video fetcher",
+      _novideo == 2 and _c["pexels"] == 1)
+
+_nokey, _c = _with_sources(pixabay_result={"added": 0, "throttled": True},
+                           pexels_added=9, pexels="")
+check("without a Pexels key nothing is invented, and Pixabay is still tried",
+      _nokey == 0 and _c["pixabay"] == 1 and _c["pexels"] == 0)
+
+check("the quiet window comes from Pixabay's own reset header",
+      _sl._pixabay_reset_after(type("R", (), {"headers": {"X-RateLimit-Reset": "30"}})()) == 32.0
+      and _sl._pixabay_reset_after(type("R", (), {"headers": {}})()) == _sl._PIXABAY_COOLDOWN_S)
+
+
 print(f"  {PASS} passed, {FAIL} failed")
 if FAILURES:
     print("\n  Failures:")

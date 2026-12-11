@@ -86,6 +86,25 @@ TOPIC_QUERIES: dict[str, tuple[str, ...]] = {
 _seeded = False
 
 
+def _pixabay_reset_after(response: Any) -> float:
+    """Seconds until the window clears, from Pixabay's own header.
+
+    The API publishes X-RateLimit-Reset, so there is no need to guess at how
+    long to stay quiet. A missing or unparseable header falls back to the
+    fixed wait, which is only a little longer than the window itself.
+    """
+    try:
+        raw = (getattr(response, "headers", None) or {}).get("X-RateLimit-Reset")
+        if raw is None:
+            return float(_PIXABAY_COOLDOWN_S)
+        secs = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return float(_PIXABAY_COOLDOWN_S)
+    # Clamped: a header of 0 would mean no wait at all, and a silly value
+    # would park the library for the rest of the day.
+    return max(5.0, min(secs + 2.0, 300.0))
+
+
 def _scenes_dir() -> pathlib.Path:
     """The writable scene directory, seeded once from the packaged one.
 
@@ -556,6 +575,7 @@ def fetch_topic_pixabay(
         str(topic).strip().lower(), TOPIC_QUERIES["general"])
     added: list[str] = []
     throttled = False
+    reset_after = float(_PIXABAY_COOLDOWN_S)
     owns_client = client is None
     c = client or httpx.Client(timeout=60.0)
     try:
@@ -575,7 +595,9 @@ def fetch_topic_pixabay(
                           params=params)
                 if r.status_code == _PIXABAY_RATE_LIMIT_STATUS:
                     throttled = True
-                    log_event("pixabay rate limit reached; stopping this run",
+                    reset_after = _pixabay_reset_after(r)
+                    log_event("pixabay rate limit reached; stopping this run, "
+                              f"clear in {reset_after:.0f}s",
                               level="warn", scope="scenes")
                     break
                 r.raise_for_status()
@@ -619,8 +641,9 @@ def fetch_topic_pixabay(
                     # and still filled no pool.
                     if blob.status_code == _PIXABAY_RATE_LIMIT_STATUS:
                         throttled = True
+                        reset_after = _pixabay_reset_after(blob)
                         log_event("pixabay rate limit hit while downloading; "
-                                  "stopping this run and keeping what landed",
+                                  f"stopping this run, clear in {reset_after:.0f}s",
                                   level="warn", scope="scenes")
                         break
                     blob.raise_for_status()
@@ -670,7 +693,7 @@ def fetch_topic_pixabay(
                   scope="scenes")
     return {"topic": topic, "added": len(added), "files": added,
             "kind": KIND_VIDEO if want_video else KIND_IMAGE,
-            "throttled": throttled}
+            "throttled": throttled, "reset_after": reset_after}
 
 
 def ensure_topic_pool(topic: str, *, want: int = 14, kind: str = KIND_IMAGE,
@@ -692,26 +715,52 @@ def ensure_topic_pool(topic: str, *, want: int = 14, kind: str = KIND_IMAGE,
         have = 0
     if have >= want:
         return 0
-    key = ""
-    try:
-        key = str(getattr(settings(), "pixabay_api_key", "") or "").strip()
-    except Exception:
-        key = ""
-    if not key:
-        return 0
     global _pixabay_quiet_until
-    if time.monotonic() < _pixabay_quiet_until:
-        return 0
-    try:
-        res = fetch_topic_pixabay(topic, count=min(want - have, 10), kind=kind,
-                                  api_key=key, client=client)
-        if res.get("throttled"):
-            _pixabay_quiet_until = time.monotonic() + _PIXABAY_COOLDOWN_S
-        return int(res.get("added") or 0)
-    except Exception as exc:
-        log_event(f"pixabay top-up skipped for {topic}: {exc}",
-                  level="warn", scope="scenes")
-        return 0
+    cfg = settings()
+    pixabay_key = str(getattr(cfg, "pixabay_api_key", "") or "").strip()
+    pexels_key = str(getattr(cfg, "pexels_api_key", "") or "").strip()
+    short_by = max(1, want - have)
+    added = 0
+
+    # Pixabay first, unless it has just refused. Its published limit is 100
+    # requests in 60 seconds, which six posts a day never approaches - the
+    # refusals came from bursting, not from a daily budget - so a wait of about
+    # a minute is all that is ever needed before it is worth asking again.
+    if pixabay_key and time.monotonic() >= _pixabay_quiet_until:
+        try:
+            res = fetch_topic_pixabay(topic, count=min(short_by, 10), kind=kind,
+                                      api_key=pixabay_key, client=client)
+            added += int(res.get("added") or 0)
+            if res.get("throttled"):
+                wait = float(res.get("reset_after") or _PIXABAY_COOLDOWN_S)
+                _pixabay_quiet_until = time.monotonic() + wait
+        except Exception as exc:
+            log_event(f"pixabay top-up skipped for {topic}: {exc}",
+                      level="warn", scope="scenes")
+
+    # Pexels second, and only for what Pixabay did not supply. Two sources is
+    # the difference between a refusal costing this Reel its variety and
+    # costing nothing: the fetcher has been here all along and nothing called
+    # it. Its free tier is 200 requests an hour, a different budget from a
+    # different vendor, so one being out does not imply the other is.
+    if added < short_by and pexels_key:
+        try:
+            if str(kind).strip().lower() == KIND_VIDEO:
+                res = fetch_topic_videos(topic, count=min(short_by - added, 6),
+                                         api_key=pexels_key, client=client)
+            else:
+                res = fetch_topic(topic, count=min(short_by - added, 10),
+                                  api_key=pexels_key, client=client)
+            gained = int(res.get("added") or 0)
+            if gained:
+                log_event(f"topped {topic} up from Pexels ({gained}) after "
+                          f"Pixabay supplied {added}", scope="scenes")
+            added += gained
+        except Exception as exc:
+            log_event(f"pexels top-up skipped for {topic}: {exc}",
+                      level="warn", scope="scenes")
+
+    return added
 
 
 def credits_for(files: Any) -> list[str]:
