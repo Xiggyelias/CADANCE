@@ -320,22 +320,21 @@ function barRow(label, value, max, gold = false) {
  * is three facts and no answer. */
 function systemState(o) {
   const blockers = (o?.config_gaps || []).slice();
+  const warnings = [];
   for (const a of o?.accounts || []) {
     if (a.token_days_left !== null && a.token_days_left !== undefined && a.token_days_left <= 7) {
       blockers.push(`@${a.handle} access token expires in ${a.token_days_left} day`
         + `${a.token_days_left === 1 ? '' : 's'}. Reconnect it in Settings.`);
     }
-    /* A blocked cross-post cannot clear itself: the Page token is missing a
-       permission, and the only thing that fixes it is a reconnect. It was
-       reported once in the log, where it scrolls away, while the Reels sat
-       waiting. Reconnecting requeues them, so say that too. */
+    /* A blocked Facebook cross-post does NOT stop Instagram publishing, so treat
+       it as a visible warning instead of marking the whole system blocked. */
     const fbBlocked = Number(a.facebook_crosspost_counts?.blocked || 0);
     if (fbBlocked) {
       const why = String(a.facebook_block_reason || '').trim();
-      blockers.push(`@${a.handle}: ${fbBlocked} Facebook cross-post`
+      warnings.push(`@${a.handle}: ${fbBlocked} Facebook cross-post`
         + `${fbBlocked === 1 ? '' : 's'} blocked. `
         + `${why || 'The Page connection needs attention — reconnect it in Settings.'} `
-        + `They are queued again once that is done.`);
+        + `Instagram publishing continues normally; reconnect to re-queue them.`);
     }
   }
   const stopped = !o?.scheduler?.running;
@@ -346,31 +345,36 @@ function systemState(o) {
       say: o.pause_reason
         ? `Nothing is being sent. Reason given: ${o.pause_reason}`
         : 'Nothing is being sent. Planning and rendering carry on, so the queue keeps filling.',
-      blockers };
+      blockers, warnings };
   }
   if (stopped) {
     return { key: 'scheduler-off', tone: 'is-alarm', mark: 'stop', badge: 'Not running',
       say: 'The background scheduler is stopped, so nothing is rendering or publishing. Restart the Cadence service.',
-      blockers };
+      blockers, warnings };
   }
   if (o?.dry_run) {
     return { key: 'preview', tone: '', mark: 'prep', badge: 'Rehearsing',
       say: 'Posts are being written and rendered, but nothing reaches Instagram. Switch to Live when you are happy with what is in the queue.',
-      blockers };
+      blockers, warnings };
   }
   if (blockers.length) {
     return { key: 'blocked', tone: 'is-alarm', mark: 'stop', badge: 'Live · blocked',
       say: `Live, but ${blockers.length} thing${blockers.length === 1 ? '' : 's'} would stop a publish from working. Fix ${blockers.length === 1 ? 'it' : 'them'} below.`,
-      blockers };
+      blockers, warnings };
+  }
+  if (warnings.length) {
+    return { key: auto ? 'auto-warn' : 'manual-warn', tone: 'is-idle', mark: 'prep', badge: 'Live · FB warning',
+      say: `Instagram is publishing normally, but ${warnings.length} Facebook warning${warnings.length === 1 ? '' : 's'} need attention below.`,
+      blockers, warnings };
   }
   if (auto) {
     return { key: 'auto', tone: '', mark: 'live', badge: 'Live · on its own',
       say: 'Publishing on schedule without asking. Posts that trip a source check still wait for you.',
-      blockers };
+      blockers, warnings };
   }
   return { key: 'manual', tone: 'is-idle', mark: 'prep', badge: 'Live · you approve',
     say: 'Posts are prepared and then wait for your approval. Nothing goes out until you say so.',
-    blockers };
+    blockers, warnings };
 }
 
 /* The setup items, as a list you can act on rather than a banner you learn to
@@ -378,17 +382,31 @@ function systemState(o) {
    them daily is noise — it stays collapsed unless something is actually
    stopping publishing. */
 function setupNotes(st, forceOpen = false) {
-  const list = [...new Set(st.blockers)];
-  if (!list.length) return '';
-  const open = forceOpen || st.mark === 'stop';
-  return `<details class="card" ${open ? 'open' : ''} style="margin-bottom:14px">
-    <summary style="cursor:pointer;font-weight:580;font-size:13.5px;color:var(--alarm)">
-      ${list.length} thing${list.length === 1 ? '' : 's'} to fix before publishing can work
-    </summary>
-    <ul style="margin:12px 0 0 18px;color:var(--muted);font-size:12.5px;line-height:1.65">
-      ${list.map((x) => `<li>${esc(x)}</li>`).join('')}
-    </ul>
-  </details>`;
+  const list = [...new Set(st.blockers || [])];
+  const warns = [...new Set(st.warnings || [])];
+  const parts = [];
+  if (list.length) {
+    const open = forceOpen || st.mark === 'stop';
+    parts.push(`<details class="card" ${open ? 'open' : ''} style="margin-bottom:14px">
+      <summary style="cursor:pointer;font-weight:580;font-size:13.5px;color:var(--alarm)">
+        ${list.length} thing${list.length === 1 ? '' : 's'} to fix before publishing can work
+      </summary>
+      <ul style="margin:12px 0 0 18px;color:var(--muted);font-size:12.5px;line-height:1.65">
+        ${list.map((x) => `<li>${esc(x)}</li>`).join('')}
+      </ul>
+    </details>`);
+  }
+  if (warns.length) {
+    parts.push(`<details class="card" ${forceOpen ? 'open' : ''} style="margin-bottom:14px">
+      <summary style="cursor:pointer;font-weight:580;font-size:13.5px;color:var(--accent)">
+        ${warns.length} warning${warns.length === 1 ? '' : 's'} (Instagram still publishes)
+      </summary>
+      <ul style="margin:12px 0 0 18px;color:var(--muted);font-size:12.5px;line-height:1.65">
+        ${warns.map((x) => `<li>${esc(x)}</li>`).join('')}
+      </ul>
+    </details>`);
+  }
+  return parts.join('');
 }
 
 /* An absent number must not look like a measured one. Reel views with nothing

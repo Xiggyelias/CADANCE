@@ -16,6 +16,8 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+      args:
+        INSTALL_KOKORO: "${INSTALL_KOKORO:-0}"
     restart: unless-stopped
 
     environment:
@@ -77,10 +79,13 @@ services:
       CADENCE_HYPERFRAMES_URL: "${CADENCE_HYPERFRAMES_URL:-http://hyperframes:8787}"
       CADENCE_GENERATE_GIF: "${CADENCE_GENERATE_GIF:-true}"
 
-      # Neural storyteller narration (`edge-tts` / optional OpenAI TTS)
+      # Neural storyteller narration (local Kokoro-82M af_heart when INSTALL_KOKORO=1,
+      # else clean fallback to edge-tts or optional OpenAI TTS)
       CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-true}"
       CADENCE_VOICEOVER_PROVIDER: "${CADENCE_VOICEOVER_PROVIDER:-auto}"
       CADENCE_VOICEOVER_VOICE: "${CADENCE_VOICEOVER_VOICE:-}"
+      CADENCE_KOKORO_MODEL_PATH: "${CADENCE_KOKORO_MODEL_PATH:-/opt/kokoro/kokoro-v1.0.fp16.onnx}"
+      CADENCE_KOKORO_VOICES_PATH: "${CADENCE_KOKORO_VOICES_PATH:-/opt/kokoro/voices-v1.0.bin}"
 
       # Optional autonomous Meta Ads & CAPI (defaults stay simulated & paused)
       META_AD_ACCOUNT_ID: "${META_AD_ACCOUNT_ID:-}"

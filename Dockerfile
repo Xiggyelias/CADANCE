@@ -40,6 +40,18 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Optional local Kokoro-82M (af_heart) TTS. Stored in /opt/kokoro so a mounted
+# /app/data volume does not hide the model weights on redeploy.
+ARG INSTALL_KOKORO=0
+RUN if [ "$INSTALL_KOKORO" = "1" ]; then \
+      pip install --no-cache-dir kokoro-onnx soundfile \
+      && mkdir -p /opt/kokoro \
+      && curl -fsSL -o /opt/kokoro/kokoro-v1.0.fp16.onnx \
+           "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.fp16.onnx" \
+      && curl -fsSL -o /opt/kokoro/voices-v1.0.bin \
+           "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" ; \
+    fi
+
 # Inter, for slides that look designed rather than defaulted.
 RUN mkdir -p cadence/assets/fonts && \
     (curl -fsSL -o /tmp/inter.zip \
