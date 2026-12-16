@@ -1063,7 +1063,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             img = render_cta(
                 brand, topic, size=STORY, headline=text, keyword=keyword,
                 instruction=support,
-                keyword_label=f"COMMENT {keyword.upper()} ON THE REEL",
+                keyword_label="LINK IN BIO →",
                 visual_seed=visual_seed,
             )
         else:
@@ -1102,7 +1102,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             y = draw_lines(draw, slines, margin + 8, y, sfont, slh, draw_pal.ink_soft)
         if keyword:
             chip(draw, (margin + 8, y + 36),
-                 f"COMMENT {keyword.upper()} FOR THE GUIDE ↓", draw_pal, filled=True, size=32)
+                 "GET THE GUIDE · LINK IN BIO →", draw_pal, filled=True, size=31)
         footer(draw, STORY, brand.handle, draw_pal)
         return save(bg, _out_path("story"))
 
@@ -1136,7 +1136,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             y = draw_lines(draw, slines, margin + 8, y, sfont, slh, draw_pal.ink_soft)
         if keyword:
             chip(draw, (margin + 8, y + 36),
-                 f"COMMENT {keyword.upper()} ON THIS REEL →", draw_pal, filled=True, size=31)
+                 "LINK IN BIO →", draw_pal, filled=True, size=31)
         footer(draw, STORY, brand.handle, draw_pal)
         return save(bg, _out_path("story"))
 
@@ -1154,7 +1154,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
             y = draw_lines(draw, slines[:3], margin + 8, y, sfont, slh, draw_pal.ink_soft)
         if keyword:
             chip(draw, (margin + 8, min(h - 370, y + 52)),
-                 f"COMMENT {keyword.upper()} BELOW ↓", draw_pal, filled=True, size=34)
+                 "LINK IN BIO →", draw_pal, filled=True, size=32)
         footer(draw, STORY, brand.handle, draw_pal)
         return save(bg, _out_path("story"))
 
@@ -1171,7 +1171,7 @@ def render_story_frame(text: str, brand: Brand, topic: str, *, keyword: str = ""
     if keyword:
         y += 48
         chip(draw, (margin, min(y, h - 420)),
-             f"COMMENT {keyword.upper()} ON THE REEL ↓", draw_pal, filled=True, size=34)
+             "GET THE GUIDE · LINK IN BIO →", draw_pal, filled=True, size=32)
     footer(draw, STORY, brand.handle, draw_pal)
     return save(bg, _out_path("story"))
 
@@ -1294,5 +1294,11 @@ def render_reel_cover(
         except Exception:
             pass
 
-    footer(draw, STORY, brand.handle, pal)
+    # Put @handle top-right on Reel covers — Instagram overlays the bottom-left
+    # view counter right over footer()'s baseline on the Reels tab.
+    if brand.handle:
+        hf = load_font(26, "medium")
+        htxt = f"@{brand.handle.lstrip('@')}"
+        hw = text_size(draw, htxt, hf)[0]
+        draw.text((w - MARGIN - hw, GRID_TOP - 46), htxt, font=hf, fill=pal.ink_soft)
     return save(img, out or _out_path("reelcover"))

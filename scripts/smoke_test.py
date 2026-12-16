@@ -2366,6 +2366,23 @@ check("story._is_overused_trope catches a reworded mode-collapse metaphor",
       and not story_mod._is_overused_trope("She turns off the alarm clock at 5am.")
       and not story_mod._is_overused_trope("A dry clay bowl drinks every drop."))
 
+# ── Kokoro-82M voiceover, scratch-free mix & anti-fluff script checks ────────
+check("Kokoro-82M voiceover maps clean local studio voices & word timings",
+      vo_mod._pick_kokoro_voice("skincare") == "af_heart"
+      and vo_mod._pick_kokoro_voice("fitness") == "af_heart"
+      and vo_mod._rate_to_speed("+5%") == 1.05
+      and len(vo_mod._estimate_word_timings("Drink water before coffee.", 2.0)) == 4
+      and vo_mod._estimate_word_timings("Drink water before coffee.", 2.0)[-1]["end"] <= 2.0)
+check("cut SFX white-noise generator is disabled to prevent scratching",
+      _rv_test._build_cut_sfx_wav(_tmp / "noop.sfx.wav", 4.0, [0.5, 1.5, 2.5]) is None)
+check("story writer enforces ANTI-FLUFF GATE and concise substance beats",
+      "ANTI-FLUFF GATE" in _story_src
+      and "105-135 spoken words" in _story_src
+      and "THE FIX" in _story_src)
+_cov_src = _pl_zz.Path("cadence/content/render_image.py").read_text(encoding="utf-8")
+check("Reel cover places @handle top-right above Instagram view counter",
+      "GRID_TOP - 46" in _cov_src)
+
 section("Memory guard")
 
 from cadence import memory   # noqa: E402

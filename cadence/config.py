@@ -151,6 +151,8 @@ class Settings(BaseSettings):
     voiceover_enabled: bool = Field(True, alias="CADENCE_VOICEOVER_ENABLED")
     voiceover_provider: str = Field("auto", alias="CADENCE_VOICEOVER_PROVIDER")
     voiceover_voice: str = Field("", alias="CADENCE_VOICEOVER_VOICE")
+    kokoro_model_path: str = Field("", alias="CADENCE_KOKORO_MODEL_PATH")
+    kokoro_voices_path: str = Field("", alias="CADENCE_KOKORO_VOICES_PATH")
 
     # private adapter
     enable_private_adapter: bool = Field(False, alias="CADENCE_ENABLE_PRIVATE_ADAPTER")

@@ -756,20 +756,15 @@ def _render_post_locked(post_id: int) -> bool:
 
             def _attach_reel_audio(mp4_path: str) -> str:
                 if vo_plan.ok and vo_plan.audio_path:
-                    cues = render_hyperframes.resolve_visual_cues(
-                        list(vo_plan.scene_durations or []),
-                        list(vo_plan.word_events or []),
-                    )
                     if use_preview_bed and bed_path:
                         choice.baked_music = True
-                    # Let trending groove sit audibly around phrases while sidechain pockets it under speech
-                    bed_gain = max(0.20, min(0.28, choice.audio_volume / 100.0 + 0.16))
+                    # Let trending groove sit smoothly around phrases while soft ducking pockets it under speech
+                    bed_gain = max(0.18, min(0.28, choice.audio_volume / 100.0 + 0.14))
                     return render_video.mix_voiceover_and_music(
                         mp4_path,
                         vo_plan.audio_path,
                         music_path=(bed_path if use_preview_bed else None),
                         music_volume=bed_gain,
-                        cut_times=list(cues["cut_times"]),
                     )
                 if bed_path and use_preview_bed:
                     choice.baked_music = True

@@ -271,10 +271,10 @@ def _short_book_label(product: dict[str, Any] | None) -> str:
         return ""
     # Trim subtitles after colons cleanly and break only at whole-word boundaries
     head = raw.split(":", 1)[0].strip()
-    if len(head) <= 52:
+    if len(head) <= 68:
         return head
-    clipped = head[:52].rsplit(" ", 1)[0].strip()
-    return clipped or head[:52].strip()
+    clipped = head[:68].rsplit(" ", 1)[0].strip()
+    return clipped or head[:68].strip()
 
 
 
@@ -681,46 +681,38 @@ def _craft_story_llm(
     book_label = _short_book_label(product)
     kw = str(keyword or "").strip().upper()
     avoid_list = sorted(list(avoid or ()))[:10]
-    frame = _STORY_PSYCH_FRAMES[(seed_idx + len(article_title)) % len(_STORY_PSYCH_FRAMES)]
 
     system = (
-        "You are a storyteller writing first-person Reddit-style confessional posts, read aloud "
-        "as ~90-second Instagram Reels for a health and habits channel. The voice is one ordinary "
-        "person telling you what happened to them: plain, specific, a little self-deprecating, "
-        "present-tense where it helps. Think r/getdisciplined or r/decidingtobebetter -- the texture "
-        "of a real post, with small concrete details (the time on the clock, the third coffee, the "
-        "excuse they used). NEVER open with mode-collapsed metaphor clichés ('cold engine', 'paper "
-        "dam', 'leaky bucket') -- a Reddit post opens with a situation, not a metaphor. "
-        "HARD RULES, no exceptions. The narrator may own the PROBLEM and the REALISATION. The "
-        "narrator must NEVER claim a result from the book or from any change: no weight lost, no "
-        "skin cleared, no energy fixed, no 'three weeks later', no before/after, no numbers of "
-        "pounds or weeks, no diagnosis, no cure, no 'it changed my life'. The story ends at the "
-        "point of deciding to learn more, NOT at an outcome. The book is a guide the narrator is "
-        "turning to, never a thing that has already worked for them. Describe only what a guide of "
-        "that title plainly covers. No 'buy now', no 'link in bio' inside the narration."
+        "You are a sharp, plain-spoken health & habits scriptwriter for short Instagram Reels "
+        "(~35-48 seconds, 100-135 spoken words total). Every sentence MUST teach a real, specific "
+        "fact, mechanism, mistake, or actionable step pulled straight from the verified source points. "
+        "NO filler diary padding, NO fortune-cookie clichés ('consistency is key', 'one small step', "
+        "'learning helps me make informed decisions', 'I thought I was making healthy choices'), "
+        "NO pseudo-science buzzwords ('dopamine rebound' misused for sleep, 'reset your hormones'), "
+        "and NO unrelated metaphors ('cold engine', 'rusted gear', 'lighthouse', 'paper dam', 'ships'). "
+        "HARD RULES: Keep first-person framing honest — the narrator owns the everyday problem and "
+        "shares what they learned from the source facts, NEVER claiming a fake before/after result "
+        "from the guide (no pounds lost, no skin cleared, no 'weeks later', no 'changed my life', "
+        "no diagnosis, no cure). No 'buy now' or 'link in bio' filler inside the body beats."
     )
 
     book_instruction = (
-        f'Beats 3-4 bring in "{book_label}" as the practical guide this exact character needs, '
-        f'and Beat 5 invites the purchase. Name the book in full once, say plainly what kind of '
-        f'help it gives for THIS problem, and never promise an outcome.'
+        f'Beat 4 names "{book_label}" once, plainly states what practical chapters/steps it maps out '
+        f'for THIS exact problem, and never promises an outcome.'
         if book_label
-        else "Beats 3-5 land the practical resource and close the story."
+        else "Beat 4 summarizes the practical framework covered in our guide."
     )
 
     avoid_block = (
-        f"Avoid repeating OR recycling the central metaphor/nouns from these recent hooks:\n"
+        "Avoid repeating these recent opening hooks or their core situation:\n"
         + "\n".join(f"  - {h}" for h in avoid_list)
         if avoid_list else ""
     )
 
-    prompt = f"""Write ONE seamless, transportive 4-scene storytelling Reel script grounded strictly in the source facts below.
+    prompt = f"""Write ONE tight, high-signal, zero-fluff Instagram Reel script (100-135 spoken words total) grounded strictly in the verified source facts below.
 
 Topic: {topic}
-Creative Angle: {frame['name']}
-Transport Opening Rule: {frame['transport']}
-Psychology Snap-Back Rule: {frame['psychology']}
-Narrative Style: {hook_style}
+Narrative Angle: {hook_style}
 Article title: {article_title}
 Article context: {article_excerpt[:300]}
 Verified source points:
@@ -728,51 +720,55 @@ Verified source points:
 
 {avoid_block}
 
-STEP 1 — VERBALIZED SAMPLING ("candidates", 3 entries, low-probability creative tail):
-Generate 3 radically different FIRST-PERSON opening lines, the kind that opens a Reddit post (`probability` between 0.05 and 0.14). Every one must be something a real person says about themselves. NO metaphors, NO similes, NO "like a ...", NO scene-setting about ships, towels, clay, engines or weather:
-- Candidate 1 (The Admission): something slightly embarrassing they finally admit. e.g. "I told everyone I was a morning person. I was lying."
-- Candidate 2 (The Thing I Blamed): the wrong thing they blamed for years. e.g. "For two years I blamed my job for how tired I was."
-- Candidate 3 (The Small Humiliating Moment): one concrete moment that gave it away. e.g. "I fell asleep in a meeting I had called."
+STEP 1 — VERBALIZED SAMPLING ("candidates", 3 entries, concrete & specific):
+Draft 3 distinct, blunt, scroll-stopping opening lines (`probability` between 0.05 and 0.14). Each must name a concrete real-life moment or specific mistake — ZERO metaphors, ZERO similes, ZERO vague generalizations:
+- Candidate 1 (The Specific Contradiction): e.g. "I drank three coffees before noon and still crashed at two."
+- Candidate 2 (The Wrong Culprit): e.g. "I blamed my desk job for my 3 PM crash. It was breakfast."
+- Candidate 3 (The Label / Number Shock): e.g. "I read the sugar grams on my healthy yogurt and stopped eating."
 Each candidate has keys: `"angle"`, `"probability"`, `"hook"`, `"visual"`.
-The `"hook"` MUST start with "I", "My", "We", "For", "Everyone", "Nobody" or a similar personal opening, and MUST NOT contain "like a", "as if", or any comparison to an object.
 
 STEP 2 — SELECT & EXPAND THE SHARPEST WINNER ("selected"):
-Pick the candidate that reads most like a real post someone would actually write, then expand ONLY that winner into `"selected"` as a SEVEN-BEAT first-person story of roughly 90 seconds:
-1. BEAT 0 — THE LINE THAT STOPS THE SCROLL (0-6s): the post's opening confession, and it must OPEN A LOOP. State the admission and withhold the reason, so the viewer is left holding one specific unanswered question. First person, no metaphor, no greeting. e.g. "I told everyone I was a morning person. I was lying." (unanswered: why was she pretending?) or "I set twelve alarms and ignored every one. It was not laziness." (unanswered: then what was it?)
-2. BEAT 1 — WHO I AM AND WHAT MY DAYS LOOK LIKE (6-22s): the ordinary setup, in concrete daily detail drawn from the source facts.
-3. BEAT 2 — HOW IT GOT WORSE (22-40s): the spiral. What I kept doing, the excuses I made, what it started costing me. Specific, not abstract.
-4. BEAT 3 — THE MOMENT IT BECAME UNDENIABLE (40-55s): the small embarrassing moment that made me stop pretending. One scene, concrete.
-5. BEAT 4 — WHAT I ACTUALLY LEARNED (55-70s): the misconception I had, corrected by the source facts, and {book_instruction}
-6. BEAT 5 — WHAT THE GUIDE COVERS (70-82s): what kind of practical help it lays out for THIS problem. Only what a guide of that title plainly covers. No promises.
-7. BEAT 6 — CLOSE THE LOOP, THEN INVITE (82-95s): FIRST answer the exact question BEAT 0 left hanging, in one plain sentence that reuses the hook's own words, so the post lands where it started. THEN the warm, direct, honest invitation to get the guide from the bookstore. Not hypey. A story that never returns to its opening line reads as an advert stapled to an anecdote.
-CRITICAL: the story ends at deciding to learn, NOT at a result. Never say the book worked, fixed, cured or changed anything for the narrator.
-8. Beat lengths in `"selected"` (total narration 215-250 spoken words, ~90 seconds):
-   - "hook": the opening confession, first person (6-14 words, <= 76 chars, grammatically complete).
-   - "hook_vo": the same line spoken (7-15 words).
-   - "character_text": on-screen line for the setup (5-12 words).
-   - "character_vo": spoken setup, concrete daily detail (34-44 words, two [pause] marks).
-   - "struggle_text": on-screen line for the spiral (5-12 words).
-   - "struggle_vo": spoken spiral, what I kept doing and what it cost (38-48 words, two [pause] marks).
-   - "breaking_text": on-screen line for the undeniable moment (5-12 words).
-   - "breaking_vo": spoken breaking point, one concrete scene (32-42 words, one [pause]).
-   - "book_text": on-screen line for what I learned (5-12 words).
-   - "book_vo": spoken realisation plus the guide I turned to (34-44 words, one [pause]).
-   - "value_text": on-screen line on what the guide covers (5-12 words).
-   - "value_vo": spoken description of the practical help (26-34 words, one [pause]).
-   - "cta_text": on-screen purchase invitation (5-12 words).
-   - "close_loop": the spoken answer to the question BEAT 0 left open, reusing the hook's own words (8-16 words, first person, no claim about a result).
-   - "cta_vo": spoken invitation (14-20 words, [pause] before the invite).
-   - "visual_queries": Array of 7 short concrete stock-video search phrases (2-3 words each) matching each beat in order.
+Pick the candidate with the sharpest concrete tension (NOT generic diary prose), then expand it into `"selected"` as a high-density 6-beat Reel where **every single sentence earns its second**:
+
+1. BEAT 0 — HOOK (0-4s): First-person or crisp plain observation that must OPEN A LOOP — state the specific contradiction and withhold the exact reason so the viewer wants the answer. Zero greeting, zero metaphor.
+2. BEAT 1 — THE REAL CAUSE (4-12s): Skip throat-clearing ("here is what my day looked like"). State the exact cause-and-effect mechanism from the source facts in plain English.
+3. BEAT 2 — WHAT BACKFIRES (12-20s): Name the specific everyday mistake or habit that quietly makes the problem worse, using concrete detail from the source.
+4. BEAT 3 — ONE REAL FIX TODAY (20-30s): Give ONE immediately usable, concrete action/swap from the source facts (specific food, timing, duration, or step) so the viewer gets real value worth saving even if they never buy.
+5. BEAT 4 — HONEST GUIDE BRIDGE (30-39s): {book_instruction}
+6. BEAT 5 — CLOSE THE LOOP, THEN INVITE (34-41s): First answer the exact question Beat 0 left hanging in one crisp sentence reusing the hook's own key words. Then end naturally saying "link in bio" (e.g., "Grab it via the link in bio."). Do NOT say "bookstore" aloud.
+
+ANTI-FLUFF GATE (apply before returning):
+- Cut any sentence that says nothing new if deleted ("I realized I needed to change", "This matters more than people think", "Small steps add up").
+- Every spoken beat MUST carry at least one concrete noun, number, timing, food, body signal, or action from the verified source points.
+- Never claim a personal before/after result from buying or reading the guide.
+
+Beat lengths in `"selected"` (target 105-135 spoken words total across ALL beats):
+   - "hook": concrete opening line (6-13 words, <= 74 chars, grammatically complete).
+   - "hook_vo": exact spoken opening (7-14 words).
+   - "character_text": short on-screen line for the REAL CAUSE (5-10 words).
+   - "character_vo": spoken plain-English cause-and-effect (16-24 words, one [pause] max).
+   - "struggle_text": short on-screen line for WHAT BACKFIRES (5-10 words).
+   - "struggle_vo": spoken specific mistake & consequence (16-24 words, one [pause] max).
+   - "breaking_text": short on-screen line for THE CONCRETE FIX (5-10 words).
+   - "breaking_vo": spoken actionable step the viewer can apply today (18-26 words, one [pause] max).
+   - "book_text": short on-screen line naming the real guide (5-10 words).
+   - "book_vo": spoken honest bridge to the guide (14-22 words, zero fake results).
+   - "value_text": leave empty string "" (avoid repeating the book pitch twice).
+   - "value_vo": leave empty string "".
+   - "cta_text": short natural invite ending with "link in bio" (5-9 words).
+   - "close_loop": crisp 1-sentence answer closing Beat 0's open question, reusing hook words (8-14 words, no result claim).
+   - "cta_vo": short natural invite naming the guide and saying "link in bio" (9-15 words).
+   - "visual_queries": Array of 6 concrete stock-video search phrases (2-3 words each) matching each beat visually.
 
 Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."""
 
     for _attempt in range(2):
-        temp = 0.90 if _attempt == 0 else 0.72
+        temp = 0.78 if _attempt == 0 else 0.62
         extra_note = (
             "" if _attempt == 0
-            else "\n\nIMPORTANT: Pick a completely fresh metaphor (NEVER use engine, dam, bucket, clock, or soil), keep 'hook' <= 10 words and <= 60 characters, grammatically complete, zero medical claims."
+            else "\n\nIMPORTANT: Zero metaphors, zero diary filler, keep every beat concrete and sourced from the verified points, keep 'hook' <= 12 words and <= 70 characters, grammatically complete, zero medical or result claims."
         )
-        data = llm.complete_json(prompt + extra_note, system=system, max_tokens=3000, temperature=temp)
+        data = llm.complete_json(prompt + extra_note, system=system, max_tokens=2000, temperature=temp)
         if not isinstance(data, dict):
             continue
 
@@ -873,7 +869,7 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
         cta_t = _route_to_store(cta_t)
         value_vo = _route_to_store(value_vo)
         if not _MENTIONS_PURCHASE_ROUTE.search(cta_vo):
-            cta_vo = f"{cta_vo.rstrip('.')}. Tap the bookstore link in our bio."
+            cta_vo = f"{cta_vo.rstrip('.')}. Tap the link in bio."
         # Close the loop the hook opened, then invite. A callback that reaches
         # back to nothing in the opening line is not a callback, so it is
         # dropped rather than read out: a non-sequitur before the invitation
@@ -940,15 +936,13 @@ Return strictly valid JSON with top-level keys `"candidates"` and `"selected"`."
                 "visual_query": vqs[0],
                 "visual_spec": visual_spec,
             },
-            _body(1, "THE PERSON", char_t, char_vo, vqs[1], "mistake"),
-            _body(2, "THE STRUGGLE", strug_t, strug_vo, vqs[2], "mistake"),
+            _body(1, "THE CAUSE", char_t, char_vo, vqs[1], "mistake"),
+            _body(2, "WHAT BACKFIRES", strug_t, strug_vo, vqs[2], "mistake"),
         ]
         if break_t and break_vo:
-            slides.append(_body(3, "THE MOMENT", break_t, break_vo, vqs[3], "mistake"))
-        # Beats 3 and 4 are the guide. They only exist when the model answered
-        # in the six-beat shape; a 4-beat answer still renders, one beat shorter.
+            slides.append(_body(3, "THE FIX", break_t, break_vo, vqs[3], "tip"))
         if book_t and book_vo:
-            slides.append(_body(len(slides), "WHAT I LEARNED", book_t, book_vo,
+            slides.append(_body(len(slides), "THE GUIDE", book_t, book_vo,
                                 vqs[min(4, len(vqs) - 1)], "tip", product))
         if value_t and value_vo:
             slides.append(_body(len(slides), "WHAT IT COVERS", value_t, value_vo,

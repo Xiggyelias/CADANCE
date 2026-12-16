@@ -39,8 +39,7 @@ _TOPIC_POOL: dict[str, list[str]] = {
         "fitness_mat.jpg",
         "fitness_home.jpg",
         "fitness_heavy.jpg",
-        "fatloss_shift.jpg",
-        "energy_light.jpg",
+        "fatloss_burnout.jpg",
     ],
     "energy": [
         "energy_desk.jpg",
@@ -49,7 +48,6 @@ _TOPIC_POOL: dict[str, list[str]] = {
         "wellbeing_tea.jpg",
         "energy_dark.jpg",
         "fitness_trail.jpg",
-        "nutrition_yogurt.jpg",
         "wellbeing_twilight.jpg",
     ],
     "nutrition": [
@@ -57,6 +55,7 @@ _TOPIC_POOL: dict[str, list[str]] = {
         "nutrition_prep_clean.jpg",
         "nutrition_hook_bowl.jpg",
         "nutrition_plate.jpg",
+        "fatloss_shift.jpg",
         "nutrition_slump.jpg",
         "energy_desk.jpg",
     ],

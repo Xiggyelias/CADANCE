@@ -30,6 +30,7 @@ PAUSE_RE = re.compile(r"\[pause\]", re.I)
 
 # Flagship multilingual neural storytellers chosen for warm chest tone,
 # authentic conversational flow, and zero metallic synth artifacting.
+# Kept as Edge defaults for backward compatibility when Kokoro assets are absent.
 TOPIC_VOICES: dict[str, str] = {
     "skincare":    "en-US-AvaMultilingualNeural",
     "weight_loss": "en-US-AvaMultilingualNeural",
@@ -40,6 +41,20 @@ TOPIC_VOICES: dict[str, str] = {
     "general":     "en-US-AndrewMultilingualNeural",
 }
 
+# Kokoro-82M (kokoro-v1.0.fp16.onnx) flagship natural voice (`af_heart`)
+KOKORO_TOPIC_VOICES: dict[str, str] = {
+    "skincare":    "af_heart",
+    "weight_loss": "af_heart",
+    "nutrition":   "af_heart",
+    "fitness":     "af_heart",
+    "energy":      "af_heart",
+    "wellbeing":   "af_heart",
+    "general":     "af_heart",
+}
+
+_KOKORO_LOCK = __import__("threading").Lock()
+_KOKORO_CACHE: dict[tuple[str, str], Any] = {}
+
 _VOICE_FALLBACKS: dict[str, str] = {
     "en-US-AvaMultilingualNeural": "en-US-AvaNeural",
     "en-US-EmmaMultilingualNeural": "en-US-EmmaNeural",
@@ -47,40 +62,31 @@ _VOICE_FALLBACKS: dict[str, str] = {
     "en-US-AndrewMultilingualNeural": "en-US-AndrewNeural",
 }
 
-# Natural pace. Every beat used to be pushed 7-10% faster than the voice's own
-# speed, which is what made a finished Reel feel hurried: the words arrived
-# before the idea in them had anywhere to go. Edge's neural voices already read
-# at about 150 words a minute, which is faster than anybody explains something
-# out loud, so there was nothing left to gain by pushing and a lot to lose.
-DEFAULT_RATE = "+0%"
+# Natural, engaging Reels cadence — quick enough to hold attention without
+# rushing ideas, eliminating sluggish dead air between beats.
+DEFAULT_RATE = "+5%"
 
-# Breath inside a beat, between phrases split on [pause].
-PAUSE_GAP_S = 0.20
+# Crisp breath inside a beat, between phrases split on [pause].
+PAUSE_GAP_S = 0.14
 
-# A silent beat before the first word. Long enough to read a hook, short enough
-# that nobody feels the film stall.
-LEAD_IN_S = 0.8
+# Tight opening beat so frame 0 reads clearly and speech starts smoothly.
+LEAD_IN_S = 0.35
 
-# The pause between one idea finishing and the next starting. This was 0.10s --
-# a tenth of a second, which is not a pause at all, it is a join. An instruction
-# about somebody's sleep or their blood sugar needs a moment to be absorbed
-# before the next claim arrives, and that moment is the whole difference between
-# a film that teaches and one that recites.
-BEAT_GAP_S = 0.48
+# Natural transition gap between beats (tightened from 0.48s to remove drag).
+BEAT_GAP_S = 0.20
 
-# After the call to action. A quarter-second gave the viewer no time to act on
-# "comment BLUEPRINT" before the loop restarted and the hook spoke over it.
-END_TAIL_S = 0.95
+# Clean finish tail after "link in bio" before the loop resets.
+END_TAIL_S = 0.48
 
-# Scene by scene: a little lift to open, then easing off through the substance so
-# the turn and the payoff land, then an unhurried invitation. The body beats sit
-# slightly *under* natural pace on purpose -- they carry the part a viewer is
-# meant to remember, and nothing about them is improved by speed.
+# Scene-by-scene conversational flow for af_heart (~1.04x-1.08x natural speed):
+# slight lift on the hook, brisk steady body beats, warm confident close.
 _BEAT_PROSODY: tuple[tuple[str, str], ...] = (
-    ("+1%", "+0Hz"),
-    ("-1%", "-1Hz"),
-    ("+0%", "+1Hz"),
-    ("-1%", "+0Hz"),
+    ("+8%", "+0Hz"),
+    ("+5%", "-1Hz"),
+    ("+6%", "+0Hz"),
+    ("+5%", "+1Hz"),
+    ("+6%", "+0Hz"),
+    ("+4%", "+0Hz"),
 )
 
 
@@ -110,26 +116,170 @@ def enabled() -> bool:
     ).lower() != "off"
 
 
+def resolve_kokoro_paths() -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Locate local Kokoro-82M ONNX model (`kokoro-v1.0.fp16.onnx`) and voice pack."""
+    from ..config import ROOT
+
+    cfg = settings()
+    explicit_m = str(getattr(cfg, "kokoro_model_path", "") or "").strip()
+    explicit_v = str(getattr(cfg, "kokoro_voices_path", "") or "").strip()
+    base = ROOT / "data" / "models" / "kokoro"
+    model_cands = [
+        pathlib.Path(explicit_m) if explicit_m else None,
+        base / "kokoro-v1.0.fp16.onnx",
+        base / "kokoro-v1.0.onnx",
+    ]
+    voice_cands = [
+        pathlib.Path(explicit_v) if explicit_v else None,
+        base / "voices-v1.0.bin",
+    ]
+    m_path = next((p for p in model_cands if p and p.exists() and p.stat().st_size > 1_000_000), None)
+    v_path = next((p for p in voice_cands if p and p.exists() and p.stat().st_size > 100_000), None)
+    return m_path, v_path
+
+
+def kokoro_available() -> bool:
+    import importlib.util
+
+    if importlib.util.find_spec("kokoro_onnx") is None or importlib.util.find_spec("soundfile") is None:
+        return False
+    m_path, v_path = resolve_kokoro_paths()
+    return m_path is not None and v_path is not None
+
+
+def _get_kokoro_engine() -> Any:
+    m_path, v_path = resolve_kokoro_paths()
+    if m_path is None or v_path is None:
+        raise RuntimeError("Kokoro model files not found")
+    key = (str(m_path.resolve()), str(v_path.resolve()))
+    with _KOKORO_LOCK:
+        cached = _KOKORO_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import onnxruntime as rt  # type: ignore
+        from kokoro_onnx import Kokoro  # type: ignore
+
+        opts = rt.SessionOptions()
+        # 4 intra-op threads gave ~3.3x faster RTF than int8 and beat 6 threads on CPU sync
+        opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2)))
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = rt.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess = rt.InferenceSession(str(m_path), opts, providers=["CPUExecutionProvider"])
+        engine = Kokoro.from_session(sess, str(v_path))
+        _KOKORO_CACHE[key] = engine
+        return engine
+
+
+def _estimate_word_timings(clean_text: str, duration_s: float) -> list[dict[str, Any]]:
+    """Syllable/character-weighted word timing alignment when model lacks duration tensor."""
+    raw_words = [w for w in clean_text.split() if w.strip()]
+    if not raw_words or duration_s <= 0:
+        return []
+    weights: list[float] = []
+    for w in raw_words:
+        core = re.sub(r"[^A-Za-z0-9]", "", w)
+        sylls = max(1, len(re.findall(r"[aeiouyAEIOUY]+", core)))
+        punct_pad = 0.85 if w.endswith((".", "!", "?")) else (0.45 if w.endswith((",", ";", ":", "—")) else 0.0)
+        weights.append(max(0.8, sylls * 0.85 + len(core) * 0.10 + punct_pad))
+    total_w = sum(weights) or 1.0
+    t = 0.0
+    out: list[dict[str, Any]] = []
+    for w, wt in zip(raw_words, weights):
+        span = (wt / total_w) * duration_s
+        token = w.strip(".,!?;:\"'—()[]{}") or w
+        out.append({"text": token, "start": round(t, 4), "end": round(t + span * 0.94, 4)})
+        t += span
+    return out
+
+
+def _pick_kokoro_voice(topic: str = "general", explicit: str = "") -> str:
+    if explicit and explicit[:3] in ("af_", "am_", "bf_", "bm_"):
+        return explicit
+    return KOKORO_TOPIC_VOICES.get(topic, KOKORO_TOPIC_VOICES["general"])
+
+
+def _rate_to_speed(rate: str) -> float:
+    m = re.match(r"([+-]?\d+)%", str(rate or "").strip())
+    if not m:
+        return 1.0
+    return max(0.82, min(1.18, 1.0 + int(m.group(1)) / 100.0))
+
+
+def _synthesize_kokoro_chunk(
+    text: str, *, voice: str = "af_heart", speed: float = 1.0
+) -> tuple[pathlib.Path, list[dict[str, Any]], float]:
+    """Synthesize warm 24kHz PCM WAV via local Kokoro-82M (`kokoro-v1.0.fp16.onnx`)."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        raise ValueError("empty speech chunk")
+
+    m_path, _ = resolve_kokoro_paths()
+    m_tag = m_path.name if m_path else "kokoro"
+    spd = round(max(0.82, min(1.18, float(speed))), 2)
+    lang = "en-gb" if voice.startswith(("bf_", "bm_")) else "en-us"
+    key = hashlib.sha256(
+        json.dumps({"p": "kokoro", "m": m_tag, "v": voice, "s": spd, "sp": 0.14, "cp": 0.07, "t": clean}, sort_keys=True).encode()
+    ).hexdigest()[:24]
+    cdir = _cache_dir()
+    wav_p = cdir / f"{key}.wav"
+    meta_p = cdir / f"{key}.json"
+
+    if wav_p.exists() and wav_p.stat().st_size > 400 and meta_p.exists():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            dur = float(meta.get("duration") or 0) or _ffprobe_duration(wav_p)
+            if dur > 0.05:
+                return wav_p, list(meta.get("words") or []), dur
+        except Exception:
+            pass
+
+    import numpy as np  # type: ignore
+    import soundfile as sf  # type: ignore
+
+    engine = _get_kokoro_engine()
+    samples, sr = engine.create(
+        clean, voice=voice, speed=spd, lang=lang, trim=True,
+        sentence_pause=0.14, clause_pause=0.07,
+    )
+    # Soft cosine fade edges eliminate clicks when concatenating phrases
+    arr = np.asarray(samples, dtype=np.float32).ravel()
+    fade_n = min(int(sr * 0.015), max(1, len(arr) // 8))
+    if fade_n > 1 and len(arr) > fade_n * 2:
+        arr[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        arr[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+    sf.write(str(wav_p), arr, sr, subtype="PCM_16")
+    dur = round(float(len(arr)) / float(sr), 4)
+    words = _estimate_word_timings(clean, dur)
+    meta_p.write_text(
+        json.dumps({"duration": dur, "words": words}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return wav_p, words, dur
+
+
 def health() -> dict[str, Any]:
     """Report voiceover configuration and available TTS engines without network calls."""
     import importlib.util
 
     cfg = settings()
+    has_kokoro = kokoro_available()
     has_edge = importlib.util.find_spec("edge_tts") is not None
     has_openai = bool(str(getattr(cfg, "openai_api_key", "") or "").strip())
     prov = str(getattr(cfg, "voiceover_provider", "auto") or "auto").lower()
     active = enabled() and (
-        (prov == "edge" and has_edge)
+        (prov == "kokoro" and has_kokoro)
+        or (prov == "edge" and has_edge)
         or (prov == "openai" and has_openai)
-        or (prov == "auto" and (has_edge or has_openai))
+        or (prov == "auto" and (has_kokoro or has_edge or has_openai))
     )
     return {
         "enabled": enabled(),
         "provider": prov,
         "ready": active,
+        "kokoro_onnx": has_kokoro,
         "edge_tts": has_edge,
         "openai_tts": has_openai,
-        "default_voice": pick_voice("general"),
+        "default_voice": (_pick_kokoro_voice("general") if (prov in ("auto", "kokoro") and has_kokoro) else pick_voice("general")),
     }
 
 
@@ -279,16 +429,30 @@ def _synthesize_openai_chunk(
 
 def _synth_phrase(
     text: str, *, voice: str, provider: str, rate: str = DEFAULT_RATE, pitch: str = "+0Hz"
-) -> tuple[pathlib.Path, list[dict[str, Any]], float]:
+) -> tuple[pathlib.Path, list[dict[str, Any]], float, str]:
+    if provider in ("kokoro", "auto") and kokoro_available():
+        k_voice = _pick_kokoro_voice("general", voice)
+        try:
+            p, w, d = _synthesize_kokoro_chunk(text, voice=k_voice, speed=_rate_to_speed(rate))
+            return p, w, d, "kokoro"
+        except Exception as exc:
+            log_event(f"kokoro synthesis failed, falling back: {exc}", level="warn", scope="render")
+            if provider == "kokoro":
+                raise
     if provider == "openai" and settings().openai_api_key.strip():
         try:
-            return _synthesize_openai_chunk(text)
+            p, w, d = _synthesize_openai_chunk(text)
+            return p, w, d, "openai"
         except Exception:
             pass
     try:
-        return _synthesize_edge_chunk(text, voice=voice, rate=rate, pitch=pitch)
+        edge_v = voice if "Neural" in voice else pick_voice("general")
+        p, w, d = _synthesize_edge_chunk(text, voice=edge_v, rate=rate, pitch=pitch)
+        return p, w, d, "edge"
     except Exception:
-        return _synthesize_edge_chunk(text, voice=voice, rate=DEFAULT_RATE, pitch="+0Hz")
+        edge_v = voice if "Neural" in voice else pick_voice("general")
+        p, w, d = _synthesize_edge_chunk(text, voice=edge_v, rate=DEFAULT_RATE, pitch="+0Hz")
+        return p, w, d, "edge"
 
 
 def synthesize_reel_voiceover(
@@ -300,8 +464,8 @@ def synthesize_reel_voiceover(
 ) -> VoiceoverPlan:
     """Synthesize compelling per-beat voiceover and stitch exact timeline gaps.
 
-    Visual scene transitions in HyperFrames lock straight onto `scene_durations`,
-    so the narrator always finishes each beat cleanly without cutoffs or rush.
+    Prefers local Kokoro-82M (`kokoro-v1.0.fp16.onnx`) when installed for silky
+    24kHz flow with zero MP3 artifacts, falling back cleanly to Edge Neural TTS.
     """
     if not enabled() or not slides:
         return VoiceoverPlan(ok=False)
@@ -311,7 +475,14 @@ def synthesize_reel_voiceover(
         return VoiceoverPlan(ok=False)
 
     provider = str(getattr(settings(), "voiceover_provider", "auto") or "auto").lower()
-    chosen_voice = voice or pick_voice(topic)
+    use_kokoro = provider in ("kokoro", "auto") and kokoro_available()
+    explicit_voice = voice or str(getattr(settings(), "voiceover_voice", "") or "").strip()
+    chosen_voice = (
+        _pick_kokoro_voice(topic, explicit_voice)
+        if use_kokoro
+        else (explicit_voice or pick_voice(topic))
+    )
+    active_provider = "kokoro" if use_kokoro else ("openai" if provider == "openai" else "edge")
     # Narrate every beat. Taking slides[:3] plus the CTA left the two beats that
     # introduce the book unspoken, and returned four scene durations for a
     # six-beat story -- which the renderer could not match, so it fell back to
@@ -351,9 +522,10 @@ def synthesize_reel_voiceover(
             s_rate, s_pitch = _BEAT_PROSODY[min(s_idx, len(_BEAT_PROSODY) - 1)]
             for p_idx, phrase in enumerate(parts):
                 p_pitch = s_pitch
-                mp3_p, words, dur = _synth_phrase(
+                mp3_p, words, dur, used_prov = _synth_phrase(
                     phrase, voice=chosen_voice, provider=provider, rate=s_rate, pitch=p_pitch,
                 )
+                active_provider = used_prov
                 segments_for_ffmpeg.append((mp3_p, dur))
                 for w in words:
                     word_events.append({
@@ -391,8 +563,11 @@ def synthesize_reel_voiceover(
         for idx, (seg_path, seg_dur) in enumerate(segments_for_ffmpeg):
             if seg_path is not None:
                 cmd += ["-i", str(seg_path)]
+                fo_st = max(0.0, seg_dur - 0.018)
                 f_parts.append(
-                    f"[{idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]"
+                    f"[{idx}:a]aresample=44100,"
+                    f"afade=t=in:st=0:d=0.012,afade=t=out:st={fo_st:.3f}:d=0.016,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]"
                 )
             else:
                 cmd += [
@@ -418,14 +593,14 @@ def synthesize_reel_voiceover(
             scene_durations[-1] = max(2.2, round(scene_durations[-1] + delta, 3))
 
         log_event(
-            f"synthesized AI voiceover ({chosen_voice}, {real_total:.2f}s, {len(word_events)} words)",
-            scope="render", voice=chosen_voice,
+            f"synthesized AI voiceover ({active_provider}:{chosen_voice}, {real_total:.2f}s, {len(word_events)} words)",
+            scope="render", voice=chosen_voice, provider=active_provider,
         )
         return VoiceoverPlan(
             ok=True,
             audio_path=str(out_wav),
             voice=chosen_voice,
-            provider=("openai" if provider == "openai" else "edge"),
+            provider=active_provider,
             total_duration_s=round(real_total, 3),
             scene_durations=scene_durations,
             word_events=word_events,

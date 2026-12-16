@@ -839,51 +839,9 @@ def _build_cut_sfx_wav(
     duration_s: float,
     cut_times: list[float],
 ) -> pathlib.Path | None:
-    """Synthesize subtle tactile film-cut swish + warm low tap cues at visual cuts."""
-    import math
-    import random as _rnd
-    import struct
-    import wave
-
-    sr = 44100
-    n_total = max(sr, int(duration_s * sr))
-    buf = [0.0] * n_total
-    rng = _rnd.Random(42)
-
-    for idx, ct in enumerate(cut_times):
-        if ct < 0 or ct >= duration_s - 0.15:
-            continue
-        c_i = int(ct * sr)
-        # Soft sub-thud (95Hz -> 48Hz pitch envelope) + airy whoosh across ~140ms
-        win = int(0.16 * sr)
-        start = max(0, c_i - int(0.06 * sr))
-        end = min(n_total, start + win)
-        amp = 0.22 if idx == 0 else 0.17
-        last_n = 0.0
-        for s in range(start, end):
-            u = (s - start) / max(1, win)
-            env = math.sin(u * math.pi) * (1.0 - 0.45 * u)
-            freq = 92.0 - 44.0 * u
-            sub = math.sin(2.0 * math.pi * freq * (u * 0.16)) * 0.72
-            # One-pole low-passed noise swish
-            raw_n = rng.uniform(-1.0, 1.0)
-            last_n = last_n * 0.86 + raw_n * 0.14
-            buf[s] += amp * env * (sub + last_n * 0.55)
-
-    try:
-        with wave.open(str(out_wav), "wb") as wf:
-            wf.setnchannels(2)
-            wf.setsampwidth(2)
-            wf.setframerate(sr)
-            raw_frames = bytearray()
-            for v in buf:
-                clamped = max(-0.92, min(0.92, v))
-                iv = int(clamped * 32767)
-                raw_frames += struct.pack("<hh", iv, iv)
-            wf.writeframes(bytes(raw_frames))
-        return out_wav
-    except Exception:
-        return None
+    """Deprecated no-op: synthetic white-noise cut bursts caused audible scratching."""
+    del out_wav, duration_s, cut_times
+    return None
 
 
 def mix_voiceover_and_music(
@@ -894,12 +852,13 @@ def mix_voiceover_and_music(
     music_volume: float = 0.20,
     cut_times: list[float] | None = None,
 ) -> str:
-    """Master AI voiceover + subtle cut SFX + sidechain-ducked background music onto an MP4.
+    """Master AI voiceover + smooth sidechain-ducked background music onto an MP4.
 
-    Applies broadcast vocal shaping on speech (`highpass=85`, `lowpass=11000`,
-    presence compression), sidechain-ducks ambient music beneath active speech,
-    fades the resolve tail out smoothly, and normalizes to Instagram's `-14 LUFS`.
+    Uses gentle studio EQ (no harsh sibilance boosts, no white-noise cut SFX),
+    single-stage final `-14 LUFS` normalization, and soft-knee ducking so the
+    narration and music flow seamlessly together.
     """
+    del cut_times  # kept for backwards signature compatibility; scratching SFX disabled
     vid = pathlib.Path(video_path)
     vo = pathlib.Path(voiceover_path)
     if not vid.exists() or not vo.exists() or not ffmpeg_available():
@@ -908,38 +867,27 @@ def mix_voiceover_and_music(
     dur = probe(str(vid)).get("duration_s", 0.0) or probe(str(vo)).get("duration_s", 0.0) or 14.0
     has_bgm = bool(music_path and pathlib.Path(music_path).exists())
     bgm_offset = best_music_offset(str(music_path), dur) if has_bgm else 0.0
-    sfx_p: pathlib.Path | None = None
-    if cut_times:
-        sfx_p = _build_cut_sfx_wav(vid.with_suffix(".sfx.wav"), dur, list(cut_times))
 
     tmp = vid.with_suffix(".vomix.mp4")
     threads = max(1, settings().ffmpeg_threads)
     fade_out_at = max(0.0, dur - 0.85)
-    bgm_vol = max(0.18, min(0.45, float(music_volume)))
+    bgm_vol = max(0.14, min(0.36, float(music_volume)))
 
     cmd = [settings().ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-i", str(vid), "-i", str(vo)]
     idx_bgm = None
-    idx_sfx = None
-    next_idx = 2
     if has_bgm:
         cmd += ["-stream_loop", "-1", *(["-ss", f"{bgm_offset:.2f}"] if bgm_offset >= 0.5 else []), "-i", str(music_path)]
-        idx_bgm = next_idx
-        next_idx += 1
-    if sfx_p and sfx_p.exists():
-        cmd += ["-i", str(sfx_p)]
-        idx_sfx = next_idx
-        next_idx += 1
+        idx_bgm = 2
 
-    # Broadcast voice-clarity shaping + vocal pocket carve on BGM so upbeat
-    # hip-hop/afrobeat grooves smoothly while narration stays warm and intelligible.
+    # Warm, smooth broadcast voice shaping — avoids harsh 3k-8kHz spikes and
+    # aggressive pumping that made narration feel scratchy on phone speakers.
     vo_chain = (
         f"[1:a]aresample=44100,"
-        f"highpass=f=82,lowpass=f=12500,"
-        f"equalizer=f=165:t=q:w=1.1:g=1.4,"
-        f"equalizer=f=240:t=q:w=1.2:g=-1.6,"
-        f"equalizer=f=3000:t=q:w=1.2:g=2.2,"
-        f"equalizer=f=7500:t=q:w=0.9:g=1.5,"
-        f"acompressor=threshold=-17dB:ratio=2.4:attack=12:release=180:makeup=2.2,"
+        f"highpass=f=75,lowpass=f=11800,"
+        f"equalizer=f=160:t=q:w=1.0:g=1.2,"
+        f"equalizer=f=260:t=q:w=1.2:g=-1.4,"
+        f"equalizer=f=3600:t=q:w=1.4:g=-1.0,"
+        f"acompressor=threshold=-18dB:ratio=2.0:attack=18:release=220:makeup=1.6,"
         f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
         f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
     )
@@ -950,24 +898,16 @@ def mix_voiceover_and_music(
         parts.append(
             f"[{idx_bgm}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
             f"highpass=f=45,"
-            f"equalizer=f=95:t=q:w=0.9:g=1.5,"
-            f"equalizer=f=1200:t=q:w=1.0:g=-2.5,"
-            f"loudnorm=I=-15.0:TP=-1.5:LRA=9,"
-            f"volume={bgm_vol:.3f},afade=t=in:st=0:d=0.25,"
-            f"afade=t=out:st={fade_out_at:.3f}:d=0.80,"
+            f"equalizer=f=95:t=q:w=0.9:g=1.2,"
+            f"equalizer=f=1400:t=q:w=1.0:g=-2.8,"
+            f"volume={bgm_vol:.3f},afade=t=in:st=0:d=0.40,"
+            f"afade=t=out:st={fade_out_at:.3f}:d=0.85,"
             f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bgm]"
         )
-        parts.append("[bgm][vo_sc]sidechaincompress=threshold=0.025:ratio=2.4:attack=30:release=320[bgm_ducked]")
+        parts.append("[bgm][vo_sc]sidechaincompress=threshold=0.03:ratio=2.0:attack=60:release=420[bgm_ducked]")
         mix_inputs.append("[bgm_ducked]")
     else:
         parts.append(f"{vo_chain}[vo_mix]")
-
-    if idx_sfx is not None:
-        parts.append(
-            f"[{idx_sfx}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
-            f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[sfx]"
-        )
-        mix_inputs.append("[sfx]")
 
     if len(mix_inputs) > 1:
         parts.append(
@@ -988,8 +928,6 @@ def mix_voiceover_and_music(
         str(tmp),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if sfx_p and sfx_p.exists():
-        sfx_p.unlink(missing_ok=True)
     if proc.returncode == 0 and tmp.exists() and tmp.stat().st_size > 1000:
         tmp.replace(vid)
     elif tmp.exists():

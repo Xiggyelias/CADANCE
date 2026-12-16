@@ -261,11 +261,11 @@ def compose_offline(
                 line += f" (${float(price):.2f})"
             except (TypeError, ValueError):
                 pass
-        cta = line + " through the bookstore link in my profile." + follow
+        cta = line + " — link in bio." + follow
     elif cta_keyword:
         cta = f'Comment "{cta_keyword}" and I\'ll send you the full guide.' + follow
     else:
-        cta = "Read the full article and find the guides through the link in my profile." + follow
+        cta = "Read the full article and guides via the link in bio." + follow
 
     parts = [hook, ""]
     if body_lines:
@@ -333,7 +333,7 @@ def compose_llm(
         f" Follow @{handle} for more simple, source-based stories."
         if handle else " Follow for more simple, source-based stories."
     )
-    offer = "Read the full article and find the guides through the link in the profile."
+    offer = "Find the full guide via the link in bio."
 
     prompt = f"""Write one Instagram caption.
 
@@ -363,9 +363,17 @@ Return JSON: {{"hook": "...", "body": "...", "cta": "..."}}"""
     if not isinstance(data, dict) or not data.get("hook"):
         return None
 
+    head_clean = str(headline or data.get("hook", "")).strip()
+    body_clean = str(data.get("body", "")).strip()
+    # Strip duplicated leading sentence when the LLM echoes the headline into body
+    norm_head = re.sub(r"\W+", " ", head_clean.lower()).strip()
+    if norm_head and body_clean:
+        first_sent = re.split(r"(?<=[.!?])\s+", body_clean, maxsplit=1)
+        if first_sent and re.sub(r"\W+", " ", first_sent[0].lower()).strip() == norm_head:
+            body_clean = first_sent[1].strip() if len(first_sent) > 1 else ""
     pieces = [
-        str(headline or data.get("hook", "")).strip(), "",
-        str(data.get("body", "")).strip(), "",
+        head_clean, "",
+        body_clean, "",
         offer + follow_line,
     ]
     if brand.disclaimer:
@@ -412,9 +420,9 @@ def ensure_purchase_block(result: dict[str, Any],
 
     head = name.split(":")[0].strip()
     if head and head.lower() not in body.lower():
-        body = body.rstrip() + f"\n\nThe guide is {name}{price_txt} — through the bookstore link in my profile."
+        body = body.rstrip() + f"\n\nThe guide is {name}{price_txt} — link in bio."
     elif price_txt and price_txt.strip("() ") not in body:
-        body = body.rstrip() + f"\n\n{name}{price_txt} — bookstore link in my profile."
+        body = body.rstrip() + f"\n\n{name}{price_txt} — link in bio."
     if url and url not in body:
         body = body.rstrip() + f"\n\nDirect link: {url}"
 
