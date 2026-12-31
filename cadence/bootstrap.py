@@ -52,8 +52,10 @@ def ensure_from_env(*, run_sync: bool = False) -> dict[str, Any]:
             from .instagram import onboard
 
             found = onboard.connect(token, handle=handle)
-            if found.candidates and not found.error:
-                chosen = found.candidates[0]
+            chosen, problem = onboard.choose(found, username=handle, ig_user_id=ig_id)
+            if problem and not found.error:
+                log_event(f"bootstrap: {problem}", level="warn", scope="bootstrap")
+            if chosen and not found.error:
                 ig_id = ig_id or chosen.ig_user_id
                 page_id = page_id or chosen.page_id
                 if chosen.username:

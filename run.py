@@ -993,10 +993,15 @@ def cmd_connect(token: str, handle: str = "", *, probe_only: bool = False) -> in
               "run this again.\n")
         return 1
 
-    chosen = d.candidates[0]
     if len(d.candidates) > 1 and not handle:
-        print(f"\n  More than one account is reachable. Taking @{chosen.username}; "
-              f"pass --handle to pick another.")
+        print("\n  More than one account is reachable. Run this again with "
+              "--handle USERNAME to say which one.\n")
+        return 1
+    mine = q1("SELECT * FROM accounts WHERE lower(handle)=?", (handle.lstrip("@").lower(),)) if handle else None
+    chosen, problem = onboard.choose(d, username=handle, ig_user_id=str(mine["ig_user_id"] or "") if mine else "")
+    if chosen is None:
+        print(f"\n  {problem}\n")
+        return 1
 
     want = (handle.lstrip("@") or chosen.username or "").lower()
     row = q1("SELECT * FROM accounts WHERE lower(handle)=?", (want,))
@@ -1021,9 +1026,14 @@ def cmd_connect(token: str, handle: str = "", *, probe_only: bool = False) -> in
         return 1
 
     account_id = int(row["id"])
+    other = q1("SELECT handle FROM accounts WHERE ig_user_id=? AND id!=?", (chosen.ig_user_id, account_id))
+    if other:
+        print(f"\n  @{chosen.username} is already connected to @{other['handle']} in Cadence. "
+              f"Nothing was changed.\n")
+        return 1
     ex("""UPDATE accounts SET adapter='graph', ig_user_id=?, fb_page_id=?, token_enc=?,
               token_expires_at=?, status='active', last_error='' WHERE id=?""",
-       (chosen.ig_user_id, chosen.page_id, encrypt(d.token), d.expires_at, account_id))
+       (chosen.ig_user_id, chosen.page_id, encrypt(d.token), d.expires_at or -1, account_id))
     invalidate(account_id)
 
     # Verify through the same adapter the scheduler will use, so a connection
@@ -1358,6 +1368,7 @@ def cmd_test() -> int:
         root / "scripts" / "smoke_test.py",
         root / "scripts" / "test_ads_gif_hyperframes.py",
         root / "scripts" / "test_growth_surface.py",
+        root / "scripts" / "test_studio.py",
     ]
     for suite in suites:
         print(f"\n==> Running {suite.name}\n")
@@ -1365,6 +1376,19 @@ def cmd_test() -> int:
         if rc != 0:
             return rc
     print("\n  All test suites passed.\n")
+    return 0
+
+
+def cmd_studio_sync() -> int:
+    """Queue finished Pick One Reels and hand back measured results."""
+    from cadence import studio
+
+    init_db()
+    if not studio.studio_accounts():
+        print('  No studio account has a "handle" yet. Add one in prototypes/pick_one/accounts.json.')
+        return 1
+    report = studio.sync()
+    print(f"  {report['accounts']} account(s): {report['queued']} Reels queued, {report['results']} results returned")
     return 0
 
 
@@ -1376,6 +1400,7 @@ COMMANDS = {
     "import-scenes": cmd_import_scenes,
     "dm-rules": cmd_dm_rules,
     "ads-plan": cmd_ads_plan, "ads-optimize": cmd_ads_optimize, "ads-status": cmd_ads_status,
+    "studio-sync": cmd_studio_sync,
     "test": cmd_test,
 }
 

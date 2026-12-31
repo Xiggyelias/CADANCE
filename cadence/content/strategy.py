@@ -15,6 +15,7 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .. import studio
 from ..config import MAX_POSTS_PER_DAY
 from ..db import ex, jdump, jload, log_event, now, q, q1
 from ..instagram import effective_capabilities, ratelimit
@@ -1965,7 +1966,7 @@ def recycle_post(account_id: int, brand: Brand, original: dict[str, Any],
 def recycle_winners(account_id: int, brand: Brand, limit: int = 2) -> int:
     """Fill a missing scheduled slot with a winner, without adding extra posts."""
     account_row = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
-    if not account_row:
+    if not account_row or studio.studio_id(account_row):
         return 0
     account = dict(account_row)
     rate = min(MAX_POSTS_PER_DAY, max(0.25, float(account.get("posts_per_day") or MAX_POSTS_PER_DAY)))
@@ -2076,7 +2077,7 @@ def plan_ahead(account_id: int, brand: Brand, days: int = 3,
                per_day: float | None = None) -> int:
     """Top up the next days to four Reels and the Wednesday/Friday test slot."""
     account_row = q1("SELECT * FROM accounts WHERE id=?", (account_id,))
-    if not account_row:
+    if not account_row or studio.studio_id(account_row):
         return 0
     account = dict(account_row)
     rate = per_day if per_day is not None else float(account.get("posts_per_day") or MAX_POSTS_PER_DAY)
@@ -2165,6 +2166,8 @@ def generate_batch(
     )
     queued_before = int(pending["n"]) if pending else 0
     queue_target = min(requested_target, max(0, queue_limit - queued_before))
+    if studio.is_studio_account(account_id):
+        queue_target = 0          # its Reels come from the game studio, never from the writer
     target = queue_target
     if target <= 0:
         return {

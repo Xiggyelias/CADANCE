@@ -254,6 +254,33 @@ def connect(token: str, *, handle: str = "") -> Discovery:
     return d
 
 
+def choose(d: Discovery, *, username: str = "", ig_user_id: str = "",
+           taken: dict[str, str] | None = None) -> tuple[Candidate | None, str]:
+    """The Instagram account to attach, or None and the reason.
+
+    One Facebook login often reaches several Instagram accounts. Taking the
+    first one would publish one brand's posts on another brand's account, so
+    anything short of a clear match is refused. `taken` maps the Instagram ids
+    already used by other Cadence accounts to their handles.
+    """
+    taken = taken or {}
+    wanted = username.strip().lstrip("@").lower()
+    pick = next((c for c in d.candidates if wanted and c.username.lower() == wanted), None)
+    if pick is None and ig_user_id:            # already connected once, since renamed on Instagram
+        pick = next((c for c in d.candidates if c.ig_user_id == ig_user_id), None)
+    if pick is None and len(d.candidates) == 1:
+        pick = d.candidates[0]
+    if pick is None:
+        names = ", ".join("@" + (c.username or "?") for c in d.candidates) or "none"
+        return None, (f"This token reaches several Instagram accounts ({names}) and none is "
+                      f"@{wanted or '?'}. Say which one this is and try again.")
+    if pick.ig_user_id in taken:
+        return None, (f"@{pick.username} is already connected to @{taken[pick.ig_user_id]} in Cadence. "
+                      "Enter the username of the account you meant, and check that its Facebook Page "
+                      "was ticked when the token was made.")
+    return pick, ""
+
+
 def describe(d: Discovery) -> str:
     """A report a human can act on, not a dump of fields."""
     lines: list[str] = []

@@ -12,12 +12,13 @@ pile up behind itself: missed runs collapse into one.
 from __future__ import annotations
 
 import atexit
+import datetime as dt
 from typing import Any
 
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from . import flags, pipeline
+from . import flags, pipeline, studio
 from .config import settings
 from .db import log_event
 
@@ -58,6 +59,8 @@ JOBS: list[dict[str, Any]] = [
      "desc": "Refresh blog-first and book-sales ad funnels"},
     {"id": "backup", "executor": "heavy",       "fn": pipeline.job_backup,       "minutes": 1440,
      "desc": "Back up the database"},
+    {"id": "studio", "executor": "heavy", "fn": studio.job_studio, "minutes": 360, "first": 5,
+     "desc": "Make and queue game Reels, and return their results"},
     {"id": "housekeeping", "executor": "heavy", "fn": pipeline.job_housekeeping, "minutes": 720,
      "desc": "Sweep old media, checkpoint the database"},
 ]
@@ -120,6 +123,8 @@ def start() -> BackgroundScheduler:
             # A publish that was due while a render ran must still fire, so
             # the time-critical jobs get a longer grace than the default.
             misfire_grace_time=job.get("grace", 600),
+            # Most jobs wait one full interval; "first" starts a long one soon after a deploy.
+            **({"next_run_time": dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=job["first"])} if "first" in job else {}),
         )
 
     sched.start()

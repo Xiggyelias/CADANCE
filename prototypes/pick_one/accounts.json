@@ -1,0 +1,9 @@
+{
+  "_comment": "One entry per Instagram account. Each has its own brain, races, look and queue. 'seed' must differ, so two accounts can never make the same race. 'handle' can stay empty: connecting the account in Cadence fills in its real Instagram name.",
+  "accounts": [
+    {"id": "pick_one", "name": "Pick One", "handle": "", "enabled": true, "format": "league", "start": "2027-01-04", "seed": 0, "first_week": "hand",
+     "look": 0, "tags": "#pickone #marblerace #simulation #satisfying"},
+    {"id": "flag_fight", "name": "Flag Fight", "handle": "", "enabled": true, "format": "cup", "start": "2027-01-04", "seed": 1,
+     "look": 3, "tags": "#countries #flags #marblerace #simulation"}
+  ]
+}

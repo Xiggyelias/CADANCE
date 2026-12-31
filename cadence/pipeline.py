@@ -22,7 +22,7 @@ import traceback
 import datetime as dt
 from typing import Any
 
-from . import flags, mongo_sync
+from . import flags, mongo_sync, studio
 from .config import decrypt, settings
 from .content import (atomizer, audio, ingest, render_hyperframes,
                       render_image, render_video, voiceover)
@@ -466,6 +466,9 @@ def render_post(post_id: int) -> bool:
         log_event(f"render_post({post_id}) skipped duplicate concurrent call", level="debug", scope="render")
         return False
     try:
+        post = q1("SELECT * FROM posts WHERE id=?", (post_id,))
+        if post and studio.is_studio(post):
+            return studio.restore(post)
         return _render_post_locked(post_id)
     finally:
         lk.release()
@@ -1111,7 +1114,13 @@ def publish_post(post_id: int) -> bool:
     from .content import captions, strategy
     slides = jload(post["slides_json"], [])
     caption = str(post["caption"] or "")
-    duplicate = strategy.recent_duplicate_of(account_id, post_id)
+    # A studio Reel arrives finished, with its own identity check at import. The text
+    # checks below judge written posts, and "repairing" one would replace the game.
+    studio_reel = studio.is_studio(post)
+    if studio_reel and int(post["scheduled_at"] or 0) < now() - studio.LATE_S:
+        studio.drop_late(account_id)
+        return False
+    duplicate = None if studio_reel else strategy.recent_duplicate_of(account_id, post_id)
     if duplicate:
         duplicate_id = int(duplicate["id"])
         reason = f"Held as a repeat of post {duplicate_id}; revise the story or skip this copy."
@@ -1121,7 +1130,7 @@ def publish_post(post_id: int) -> bool:
         log_event(reason, level="warn", scope="review", account_id=account_id, post_id=post_id)
         return False
 
-    if not flags.dry_run() and post["format"] != "story":
+    if not flags.dry_run() and post["format"] != "story" and not studio_reel:
         ig_sync = reconcile_instagram_state(account, force=False, max_age_s=30)
         hk_title = _norm_ig_hook(str(post["title"] or ""))
         hk_slide = _norm_ig_hook(
@@ -1166,11 +1175,14 @@ def publish_post(post_id: int) -> bool:
 
     media = jload(post["media_json"], [])
     if not media or any(not pathlib.Path(str(m)).exists() for m in media):
+        if studio_reel:
+            studio.restore(post)
+            return False
         ex("UPDATE posts SET status='planned', media_json='[]', gif_path='', error='' WHERE id=?", (post_id,))
         log_event(f"media missing on disk for post {post_id}; queued for re-render", level="warn", scope="pipeline", post_id=post_id)
         return False
 
-    if post["format"] == "reel":
+    if post["format"] == "reel" and not studio_reel:
         from .content import virality
         issues = virality.editorial_issues(slides, caption)
         if issues:
@@ -1264,6 +1276,11 @@ def publish_post(post_id: int) -> bool:
             elif not (not flags.dry_run() and choice.baked_music):
                 attach_audio_id = choice.audio_id
 
+        song = studio.choose_song(post, account, adapter) if studio_reel else None
+        if song:
+            choice = audio.AudioChoice.from_json(song)
+            attach_audio_id = choice.audio_id
+
         latest_m = q1(
             "SELECT followers FROM account_metrics WHERE account_id=? ORDER BY captured_at DESC LIMIT 1",
             (account_id,),
@@ -1276,7 +1293,7 @@ def publish_post(post_id: int) -> bool:
                 cover_file = str(cover_p)
         spec = MediaSpec(
             format=post["format"],
-            files=media,
+            files=[song["file"]] if song else media,
             cover_file=cover_file or None,
             caption=post["caption"],
             share_to_feed=True,
@@ -1290,10 +1307,24 @@ def publish_post(post_id: int) -> bool:
                 and caps.get("trial_reels", False)
                 and known_followers >= 1000
             ),
-            # Cadence draws every frame itself, so this is simply true.
-            is_ai_generated=True,
+            # Cadence draws every frame itself, so this is simply true. Studio
+            # games are drawn by a physics program with no AI model involved.
+            is_ai_generated=not studio_reel,
         )
-        result = adapter.publish(spec)
+        try:
+            result = adapter.publish(spec)
+        except AuthError:
+            raise
+        except PublishError as exc:
+            if not song or exc.code == "publish_uncertain":
+                raise
+            # A song can be withdrawn between choosing and publishing. The Reel still goes out, with its own soundtrack.
+            log_event(f"could not use “{choice.title}” ({exc}); publishing with the game's own sound",
+                      level="warn", scope="studio", account_id=account_id, post_id=post_id)
+            song, spec.audio_id, spec.files = None, "", media
+            result = adapter.publish(spec)
+        if song:
+            ex("UPDATE posts SET audio_json=? WHERE id=?", (jdump({k: v for k, v in song.items() if k != "file"}), post_id))
     except AuthError as exc:
         ex("UPDATE accounts SET status='error', last_error=? WHERE id=?",
            (str(exc)[:300], account_id))
@@ -1535,9 +1566,12 @@ def job_watchdog() -> dict[str, Any]:
     for account in active_accounts():
         account_id = int(account["id"])
         rate = float(account["posts_per_day"] or 6.0)
+        games = bool(studio.studio_id(account))
+        if games:
+            studio.drop_late(account_id)
 
         # Auto-heal legacy or over-flagged awaiting_approval / review_note posts on autopilot
-        if bool(account.get("autopilot")) or flags.autopilot():
+        if not games and (bool(account.get("autopilot")) or flags.autopilot()):
             held_rows = q(
                 """SELECT * FROM posts
                     WHERE account_id=? AND format='reel'
@@ -1598,7 +1632,7 @@ def job_watchdog() -> dict[str, Any]:
                 ORDER BY scheduled_at ASC""",
             (account_id, cutoff),
         )
-        if not overdue:
+        if not overdue or games:     # a game Reel belongs to its day; it goes out late or not at all
             continue
 
         # Give them fresh slots ahead of the queue rather than letting them
@@ -1685,6 +1719,8 @@ def job_measure(limit: int = 25) -> dict[str, Any]:
 def job_funnel() -> dict[str, Any]:
     totals = {"seen": 0, "sent": 0}
     for account in active_accounts():
+        if studio.studio_id(account):
+            continue             # no book messages to people playing a game
         try:
             res = dm.scan_and_fulfil(account)
             totals["seen"] += res["seen"]
@@ -1698,6 +1734,8 @@ def job_funnel() -> dict[str, Any]:
 def job_triage() -> dict[str, Any]:
     totals = {"classified": 0, "replied": 0, "flagged": 0}
     for account in active_accounts():
+        if studio.studio_id(account):
+            continue             # the stock replies are written for blog readers
         try:
             res = engage.triage(account)
             for k in totals:

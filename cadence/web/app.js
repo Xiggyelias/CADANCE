@@ -3281,6 +3281,8 @@ const UI = {
       graph
         ? field('access_token', 'Access token', { type: 'password', required: true,
             hint: 'Short-lived is fine — it gets exchanged for a long-lived one.' }) +
+          field('username', 'Instagram username', { value: a.handle, required: true,
+            hint: 'The account to connect here, exactly as it appears on Instagram.' }) +
           field('ig_user_id', 'Instagram Business account ID',
             { hint: 'Optional. Discovered automatically.' }) +
           field('fb_page_id', 'Facebook Page ID', { hint: 'Optional. Discovered automatically.' })
@@ -3293,7 +3295,7 @@ const UI = {
         const r = manual
           ? await API.post(`/api/accounts/${a.id}/connect`, { adapter: a.adapter, ...d })
           : await API.post(`/api/accounts/${a.id}/connect-token`,
-                           { access_token: d.access_token });
+                           { access_token: d.access_token, username: d.username });
         toast(`Connected${r.username ? ' @' + r.username : ''} — ${fmt(r.followers)} followers`);
         if (r.audio_note) toast(r.audio_note, r.audio_ok ? 'ok' : 'warn');
         if (a.facebook_crosspost && r.facebook_crosspost_ready === false) {

@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     # that has not buffered renders as a black frame rather than an error, so
     # this is not a flag to turn on blind.
     scene_video: bool = Field(False, alias="CADENCE_SCENE_VIDEO")
+    # Make and queue the Pick One game Reels on the scheduler.
+    studio: bool = Field(False, alias="CADENCE_STUDIO")
+    studio_dir: str = Field("output/pick_one", alias="CADENCE_STUDIO_DIR")
     groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
 
     # media

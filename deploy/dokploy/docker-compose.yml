@@ -79,6 +79,11 @@ services:
       CADENCE_HYPERFRAMES_URL: "${CADENCE_HYPERFRAMES_URL:-http://hyperframes:8787}"
       CADENCE_GENERATE_GIF: "${CADENCE_GENERATE_GIF:-true}"
 
+      # Game studio. Its Reels and what its brain has learned must be on the volume,
+      # or every deploy would wipe them (and /app itself is not writable).
+      CADENCE_STUDIO: "${CADENCE_STUDIO:-false}"
+      CADENCE_STUDIO_DIR: "${CADENCE_STUDIO_DIR:-/app/data/studio}"
+
       # Neural storyteller narration (local Kokoro-82M af_heart when INSTALL_KOKORO=1,
       # else clean fallback to edge-tts or optional OpenAI TTS)
       CADENCE_VOICEOVER_ENABLED: "${CADENCE_VOICEOVER_ENABLED:-true}"

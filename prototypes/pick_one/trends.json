@@ -1,0 +1,12 @@
+{
+  "_comment": "Events the brain may theme Reels around. MM-DD repeats every year; YYYY-MM-DD happens once. Wording avoids official tournament names, which are trademarks.",
+  "events": [
+    {"name": "New Year", "from": "01-01", "to": "01-03", "title": "FIRST PICK OF THE YEAR", "line": "First pick of the new year. Make it count.", "bg": [24, 18, 44], "accent": [255, 214, 90]},
+    {"name": "Valentine's Day", "from": "02-12", "to": "02-14", "title": "PICK YOUR VALENTINE", "line": "Pick your Valentine before the round starts.", "bg": [44, 10, 28], "accent": [255, 110, 160]},
+    {"name": "Africa Day", "from": "05-24", "to": "05-26", "game": "flags", "set": "africa", "title": "AFRICA DAY", "sub": "Last flag inside wins", "line": "Africa Day. 12 flags, one winner."},
+    {"name": "Africa's football summer", "from": "2027-06-19", "to": "2027-07-17", "game": "flags", "set": "africa", "title": "WHO RULES AFRICA?", "sub": "Last flag inside wins", "line": "It is Africa's football summer. Who are you backing?", "source": "https://en.wikipedia.org/wiki/2027_Africa_Cup_of_Nations"},
+    {"name": "Women's football summer", "from": "2027-06-24", "to": "2027-07-25", "game": "flags", "set": "world", "title": "BACK YOUR COUNTRY", "sub": "Last flag inside wins", "line": "The world is playing in Brazil. Who are you backing?", "source": "https://sportsflux.org/football-calendar-2027/"},
+    {"name": "Halloween", "from": "10-28", "to": "10-31", "title": "WHO SURVIVES?", "line": "Halloween round. Only one makes it out.", "bg": [28, 12, 6], "accent": [255, 140, 40]},
+    {"name": "Christmas", "from": "12-22", "to": "12-25", "title": "UNWRAP A WINNER", "line": "Unwrap this round. Pick yours before it starts.", "bg": [8, 34, 24], "accent": [255, 90, 90]}
+  ]
+}

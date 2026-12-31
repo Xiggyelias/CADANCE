@@ -833,6 +833,11 @@ def api_update_account(account_id: int, payload: dict = Body(...), _: bool = Aut
     return {"ok": True}
 
 
+def _instagram_ids_in_use(account_id: int) -> dict[str, str]:
+    return {str(r["ig_user_id"]): str(r["handle"]) for r in q(
+        "SELECT ig_user_id,handle FROM accounts WHERE id!=? AND COALESCE(ig_user_id,'')!=''", (account_id,))}
+
+
 @app.post("/api/accounts/{account_id}/connect")
 def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> Any:
     """Store credentials and verify them against Instagram."""
@@ -845,6 +850,9 @@ def api_connect(account_id: int, payload: dict = Body(...), _: bool = Auth) -> A
 
     if adapter_name == "graph":
         if payload.get("ig_user_id"):
+            owner = _instagram_ids_in_use(account_id).get(str(payload["ig_user_id"]).strip())
+            if owner:
+                raise HTTPException(409, f"That Instagram account is already connected to @{owner} in Cadence.")
             updates.append(("ig_user_id", str(payload["ig_user_id"]).strip()))
         if payload.get("fb_page_id"):
             updates.append(("fb_page_id", str(payload["fb_page_id"]).strip()))
@@ -944,14 +952,18 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
     if not token:
         raise HTTPException(400, "access_token required")
 
-    found = onboard.connect(token, handle=str(account["handle"] or ""))
+    username = str(payload.get("username") or account["handle"] or "")
+    found = onboard.connect(token, handle=username)
     if found.error:
         raise HTTPException(400, found.error)
     if found.missing:
         raise HTTPException(400, "The token is missing permissions Cadence needs: "
                                  + ", ".join(found.missing))
 
-    chosen = found.candidates[0]
+    chosen, problem = onboard.choose(found, username=username, ig_user_id=str(account["ig_user_id"] or ""),
+                                     taken=_instagram_ids_in_use(account_id))
+    if chosen is None:
+        raise HTTPException(409, problem)
     new_h = chosen.username.lstrip("@").strip().lower() if chosen.username else ""
     if new_h and not q1("SELECT 1 FROM accounts WHERE handle=? AND id!=?", (new_h, account_id)):
         ex("UPDATE accounts SET handle=? WHERE id=?", (new_h, account_id))
@@ -963,7 +975,7 @@ def api_connect_token(account_id: int, payload: dict = Body(...), _: bool = Auth
     # went out before the reconnect, and none after it, is what that looks
     # like from the outside.
     from .. import facebook as _fb
-    existing_page = str((account or {}).get("fb_page_id") or "").strip()
+    existing_page = str(account["fb_page_id"] or "").strip()
     page_id = _fb.page_after_reconnect(existing_page, chosen.page_id)
     if existing_page and not str(chosen.page_id or "").strip():
         log_event(
